@@ -1,0 +1,10 @@
+.venv/
+.env
+.env.*
+.ecosystem.json
+__pycache__/
+.pytest_cache/
+*.pyc
+.bot-proposals/
+node_modules/
+.DS_Store
