@@ -21,11 +21,16 @@ from better_call_bot.action_gate import (
     evaluate_action_verdict,
     verify_verdict_alignment,
 )
-from better_call_bot.adapters import GoogleEcosystemAdapter, WorkspaceTarget, resolve_adapter
+from better_call_bot.adapters import GoogleEcosystemAdapter, WorkspaceTarget, resolve_adapter, resolve_inbox_dir
 from better_call_bot.adapters.base import _resolve_safe_dir_path, derive_repo_slug
 from better_call_bot.gates import dispatch, github_trigger, stop_policy
 from better_call_bot.linter import LintError
-from better_call_bot.scheduler import render_schedule
+from better_call_bot.scheduler import (
+    _assert_no_symlinks,
+    inspect_antigravity_sidecars,
+    install_antigravity_sidecar,
+    render_schedule,
+)
 from better_call_bot.spec import BOT_NAME_RE, BotSpec, BotSpecError, RepoConfig, load_bot_spec, load_repo_config
 from better_call_bot.storage import bundler, locking, worktree
 from better_call_bot.workers import (
@@ -1384,32 +1389,94 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    if args.render != "antigravity-sidecar":
+        if args.install:
+            print("Error: --install is only supported with --render antigravity-sidecar.", file=sys.stderr)
+            return 1
+        repo_path = str(Path(args.repo or ".").resolve())
+        rendered = render_schedule(
+            args.render,
+            repo_path=repo_path,
+            bot_name=args.bot,
+            cron=args.cron,
+            tz=args.tz,
+            wake=args.wake,
+            hub_repo=args.hub_repo,
+        )
+        print(rendered, end="")
+        return 0
+
+    all_repos = True if (args.repo is None and not args.all_repos) else bool(args.all_repos)
+    raw_repo = args.repo or "."
+    _assert_no_symlinks(Path(raw_repo), label="repo_path")
+    repo_dir = _resolve_safe_dir_path(raw_repo, label="repo_path")
+    adapter = resolve_adapter(repo_dir, mode=_resolve_cli_adapter_mode(args))
+    if all_repos:
+        targets = adapter.discover_workspaces()
+        workspace_paths = [str(t.repo_path) for t in targets] if targets else [str(repo_dir)]
+        inbox_paths: list[str] = []
+        for t in targets:
+            ib = adapter.resolve_inbox_dir(t) if adapter.name == "standalone" else resolve_inbox_dir(t)  # type: ignore[attr-defined]
+            inbox_paths.append(str(ib))
+        if not inbox_paths:
+            inbox_paths = [str(repo_dir / ".bcb" / "inbox")]
+    else:
+        target = _select_repo_target(adapter, repo_dir)
+        workspace_paths = [str(repo_dir)]
+        ib = adapter.resolve_inbox_dir(target) if adapter.name == "standalone" else resolve_inbox_dir(target)  # type: ignore[attr-defined]
+        inbox_paths = [str(ib)]
+
     rendered = render_schedule(
-        args.render,
-        repo_path=str(Path(args.repo).resolve()),
+        "antigravity-sidecar",
+        repo_path=str(repo_dir),
         bot_name=args.bot,
         cron=args.cron,
+        tz=args.tz,
         wake=args.wake,
         hub_repo=args.hub_repo,
+        all_repos=all_repos,
+        workspace_paths=workspace_paths,
+        inbox_paths=inbox_paths,
     )
-    print(rendered, end="")
+    if args.install:
+        cfg_dir = Path(args.config_dir) if args.config_dir is not None else None
+        install_info = install_antigravity_sidecar(
+            payload_json=rendered,
+            config_dir=cfg_dir,
+            sidecar_id=args.sidecar_id,
+        )
+        print(json.dumps(install_info, indent=2))
+    else:
+        print(rendered, end="")
     return 0
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
-    repo = Path(args.repo).resolve()
-    hub_dir_path = Path(args.hub_dir) if args.hub_dir is not None else None
-    result = watcher.run_watch_tick(
-        repo,
-        wake=args.wake,
-        hub_repo=args.hub_repo,
-        hub_dir=hub_dir_path,
-        allow_public_hub=bool(args.allow_public_hub),
-        dry_run=bool(args.dry_run),
-        adapter_mode=_resolve_cli_adapter_mode(args),
-    )
+    _assert_no_symlinks(Path(args.repo), label="repo_root")
+    repo = _resolve_safe_dir_path(args.repo, label="repo_root")
+    hub_dir_path = _resolve_safe_dir_path(args.hub_dir, label="hub_dir") if args.hub_dir is not None else None
+    if getattr(args, "all_repos", False):
+        result = watcher.run_watch_all_repos(
+            repo,
+            wake=args.wake,
+            hub_repo=args.hub_repo,
+            hub_dir=hub_dir_path,
+            allow_public_hub=bool(args.allow_public_hub),
+            dry_run=bool(args.dry_run),
+            adapter_mode=_resolve_cli_adapter_mode(args),
+        )
+    else:
+        result = watcher.run_watch_tick(
+            repo,
+            wake=args.wake,
+            hub_repo=args.hub_repo,
+            hub_dir=hub_dir_path,
+            allow_public_hub=bool(args.allow_public_hub),
+            dry_run=bool(args.dry_run),
+            adapter_mode=_resolve_cli_adapter_mode(args),
+        )
     print(json.dumps(result, indent=2))
-    return 1 if result.get("status") == "error" else 0
+    return 1 if result.get("status") in ("error", "partial_error") else 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -1486,11 +1553,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     targets = adapter.discover_workspaces()
     adapter_warnings = list(getattr(adapter, "last_exceptions", []))
 
+    sidecar_dir_arg = getattr(args, "sidecar_dir", None)
+    sidecar_checks = inspect_antigravity_sidecars(
+        sidecar_dir=Path(sidecar_dir_arg) if sidecar_dir_arg is not None else None
+    )
+    issues.extend(sidecar_checks.get("errors", []))
+
     report: dict[str, Any] = {
         "repo": str(repo),
         "adapter": adapter.name,
         "workspaces_discovered": len(targets),
         "adapter_warnings": adapter_warnings,
+        "sidecar_checks": sidecar_checks,
         "git": git_proc.stdout.strip() if git_proc.returncode == 0 else "missing",
         "specs_checked": checked_specs,
         "stale_leases": stale_leases,
@@ -1566,13 +1640,20 @@ def build_parser() -> argparse.ArgumentParser:
         ],
     )
     p_sched.add_argument("--bot", default="default")
-    p_sched.add_argument("--repo", default=".")
+    p_sched.add_argument("--repo", default=None)
+    p_sched.add_argument("--all-repos", action="store_true")
     p_sched.add_argument("--cron", default="30 1 * * *")
-    p_sched.add_argument("--wake", choices=["none", "review"], default="none")
+    p_sched.add_argument("--tz", default="UTC")
+    p_sched.add_argument("--wake", choices=["none", "review", "ide"], default="none")
     p_sched.add_argument("--hub-repo", default=None)
+    p_sched.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    p_sched.add_argument("--install", action="store_true")
+    p_sched.add_argument("--config-dir", default=None)
+    p_sched.add_argument("--sidecar-id", default="better-call-bot-watch")
 
     p_watch = sub.add_parser("watch", help="Run bounded ETag hub watch tick and optional Mode 2 wake.")
     p_watch.add_argument("--repo", default=".")
+    p_watch.add_argument("--all-repos", action="store_true")
     p_watch.add_argument("--wake", choices=["none", "review", "ide"], default="none")
     p_watch.add_argument("--hub-repo", default=None)
     p_watch.add_argument("--hub-dir", default=None)
@@ -1583,6 +1664,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Validate Git, locks, specs, and ToS compliance.")
     p_doc.add_argument("--repo", default=".")
     p_doc.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    p_doc.add_argument("--sidecar-dir", default=None)
 
     return parser
 

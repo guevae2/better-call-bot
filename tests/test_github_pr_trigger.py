@@ -227,14 +227,14 @@ def test_yaml_template_antigravity_sidecar_quiet_and_review(tmp_path: Path, monk
         "CRON_TZ=UTC */15 * * * *",
         "/usr/local/bin/uv",
         "--project",
-        str(tmp_path),
+        str(Path(__file__).resolve().parents[1]),
         "run",
         "--python",
         "3.12",
         "bcb",
         "watch",
         "--repo",
-        str(tmp_path),
+        str(tmp_path.resolve()),
         "--wake",
         "none",
     ]
@@ -251,7 +251,10 @@ def test_yaml_template_antigravity_sidecar_quiet_and_review(tmp_path: Path, monk
     assert review_doc["builtin"] == "schedule"
     assert review_doc["display_name"] == "Better Call Bot Auto-Handoff"
     assert review_doc["restart_policy"] == "always"
-    assert review_doc["agent_permissions"]["mode"] == "review"
+    perms = review_doc["agent_permissions"]
+    assert perms["workspace_uris"] == [tmp_path.resolve().as_uri()]
+    assert f"read_file({(tmp_path.resolve() / '.bot-proposals').as_posix()})" in perms["access_grants"]
+    assert "mcp(better-call-bot_bcb/open_bcb_dashboard)" in perms["access_grants"]
     assert review_doc["args"][0] == "CRON_TZ=UTC */5 * * * *"
     assert review_doc["args"][-2:] == ["--hub-repo", "org/private-hub"]
 
@@ -798,7 +801,9 @@ def test_cli_schedule_render_new_targets(tmp_path: Path, capsys: pytest.CaptureF
         == 0
     )
     sidecar = json.loads(capsys.readouterr().out)
-    assert sidecar["builtin"] == "schedule" and sidecar["agent_permissions"]["mode"] == "review"
+    assert sidecar["builtin"] == "schedule"
+    assert sidecar["agent_permissions"]["workspace_uris"] == [tmp_path.resolve().as_uri()]
+    assert "mcp(better-call-bot_bcb/open_bcb_dashboard)" in sidecar["agent_permissions"]["access_grants"]
 
     assert cli.main(["schedule", "--render", "windows-task", "--bot", "default", "--repo", str(tmp_path)]) == 0
     assert "<Task" in capsys.readouterr().out

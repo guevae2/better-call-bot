@@ -1,4 +1,4 @@
-# Better Call Bot (`BCB`) — `v1.1.0` Architecture Guide
+# Better Call Bot (`BCB`) — `v1.1.1` Architecture Guide
 
 Better Call Bot (`BCB`) is a standalone, `$0.00/mo`-capable Git repository worker engine with deterministic 3-gate governance, locked `git worktree` sandboxes, a native MCP App Morning Review UI, and an optional `GoogleEcosystemAdapter`.
 
@@ -120,7 +120,7 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 
 ---
 
-## 7. Security Matrix (`G1`–`G13`)
+## 7. Security Matrix (`G1`–`G14`)
 
 | ID | Guardrail | Enforcement Mechanism |
 | :--- | :--- | :--- |
@@ -137,6 +137,7 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 | **G11** | Single-claim CAS lock | `claim_inbox_task_atomic()` combines intra-host `AtomicFileLock` with non-force bare-remote Git fast-forward CAS (`0` duplicate runs). |
 | **G12** | GitHub trigger & sidecar lock | `gates/github_trigger.py` restricts triggers to `OWNER`/`COLLABORATOR` same-repo non-bot events (`0` `pull_request_target`, `0` `${{` in `run:`). |
 | **G13** | Zero-secret UI config & TOCTOU | `upsert_bot` / `update_repo_config` forbid credential keys, bind `prior_*_sha256` against TOCTOU, and archive to `.bcb/spec-history/old/`. |
+| **G14** | Sidecar install & permission lock | `antigravity-sidecar` enforces strict read-only `agent_permissions` (`workspace_uris` + zero-wildcard `access_grants`), validates IANA `CRON_TZ`, archives prior `sidecar.json` to `old/`, and never writes `<config_dir>/config.json` or `user_config.json`. |
 
 ---
 
@@ -144,5 +145,6 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 
 - **Zero-Cost Local Inference (`local_http`):** Runs against loopback `/v1/chat/completions` servers (`127.0.0.1` / `::1`, e.g., `llama.cpp` or Ollama) within `max_tokens_per_execution` and `hourly_token_cap` bounds.
 - **Zero-Cost Co-Pilot (`mode: semi` + `ide`):** Stages read-only investigation drafts for IDE review without spawning unattended LLM loops.
-- **Zero-Cost Scheduling (`bcb schedule`):** Emits opt-in `systemd --user`, `launchd`, `/schedule`, or GitHub Actions (`permissions: contents: read`) templates without auto-installing background services.
+- **Zero-Cost Scheduling (`bcb schedule`):** Emits opt-in `systemd --user`, `launchd`, `/schedule`, GitHub Actions (`permissions: contents: read`), Windows Task XML, or global `--all-repos` Antigravity sidecar (`bcb schedule --render antigravity-sidecar --wake review --tz <IANA> --install`) templates without auto-enabling services or touching `<config_dir>/config.json`.
+- **Zero-Write Watch (`bcb watch --all-repos`):** Shares `1` GitHub ETag check per tick across discovered workspaces while still scanning local `.bot-proposals/` and inbox tasks under `HTTP 304`, isolates per-repo locks/errors, enforces `0` disk writes under `--dry-run`, and formats `agentapi new-conversation --title=<title> -- <prompt>` with absolute `repo=<abs_path>` anchoring.
 - **Bounded Optional API (`official_api`):** Public `https://` API endpoints enforce `cost_cap_usd <= 2.00` per execution before every turn.

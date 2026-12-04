@@ -102,7 +102,7 @@ proposal without mutating the primary branch.
      `.bcb/pr-drafts/` fallback, or `.bot-proposals/old/` zero-delete
      archiving, and appending an entry to `.bcb/audit.jsonl`.
 
-## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.1.0`)
+## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.1.1`)
 
 - **Stage Progress & Auto-Heal:** Each Fleet card displays the 6-node
   lifecycle track (`pulling_inbox` -> `worktree` -> `running_tests` ->
@@ -117,6 +117,14 @@ proposal without mutating the primary branch.
     `.bcb/config.yaml`. Switching to `mode: auto` switches `ide` to
     `local_http` (`127.0.0.1` / `::1`); `official_api` reads strictly from the
     host `BCB_API_KEY` environment variable.
-- **Zero-Token Watch & Schedules:** Run `bcb watch --repo . --wake none` (or
-  `--wake review` for consolidated `agentapi` pointer wakes) and render
-  templates with `bcb schedule --render <target>`.
+- **Zero-Token Watch & Global Sidecar (`v1.1.1` / `G14`):**
+  - Run `bcb watch --all-repos --wake none` (or `--wake review --dry-run` to
+    preview exact `agentapi new-conversation --title=... -- <prompt>` commands
+    with zero disk writes). Remote `HTTP 304` still scans local
+    `.bot-proposals/` and inbox tasks.
+  - Render or safely install the single global multi-repo sidecar via
+    `bcb schedule --render antigravity-sidecar --wake review --tz <IANA> --install`
+    (archives prior `sidecar.json` to `old/`, emits strict read-only
+    `agent_permissions` with `0` wildcards, and never writes
+    `<config_dir>/config.json` or `user_config.json`; inspect anytime with
+    `bcb doctor --repo .`).

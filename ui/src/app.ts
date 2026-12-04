@@ -592,7 +592,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 async function startDashboard(root: HTMLElement): Promise<void> {
-  const app = new App({ name: "Better Call Bot", version: "1.1.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Better Call Bot", version: "1.1.1" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;

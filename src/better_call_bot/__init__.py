@@ -54,6 +54,15 @@ from better_call_bot.spec import (
     load_repo_config,
     resolve_mode,
 )
+from better_call_bot.scheduler import (
+    ScheduleTarget,
+    inspect_antigravity_sidecars,
+    install_antigravity_sidecar,
+    render_schedule,
+    resolve_antigravity_config_dir,
+    validate_cron_expression,
+    validate_iana_timezone,
+)
 from better_call_bot.watcher import (
     HUB_REPO_RE,
     MAX_POINTER_PROMPT_CHARS,
@@ -62,6 +71,7 @@ from better_call_bot.watcher import (
     build_agentapi_pointer_prompt,
     check_github_hub_etag,
     invoke_agentapi_wake,
+    run_watch_all_repos,
     run_watch_tick,
 )
 
@@ -85,6 +95,7 @@ __all__ = [
     "MAX_WATCH_RESPONSE_BYTES",
     "RepoConfig",
     "ResourceLimits",
+    "ScheduleTarget",
     "StandaloneAdapter",
     "TaskValidationError",
     "TriggerConfig",
@@ -106,6 +117,8 @@ __all__ = [
     "discover_inbox_tasks",
     "enforce_trigger_verdict_paths",
     "evaluate_action_verdict",
+    "inspect_antigravity_sidecars",
+    "install_antigravity_sidecar",
     "invoke_agentapi_wake",
     "load_bot_spec",
     "load_repo_config",
@@ -113,12 +126,17 @@ __all__ = [
     "parse_and_authorize_github_event",
     "parse_inline_or_file_task",
     "refresh_project_snapshot",
+    "render_schedule",
     "resolve_adapter",
+    "resolve_antigravity_config_dir",
     "resolve_inbox_dir",
     "resolve_mode",
+    "run_watch_all_repos",
     "run_watch_tick",
+    "validate_cron_expression",
+    "validate_iana_timezone",
     "validate_task_against_verdict",
     "verify_verdict_alignment",
 ]
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"

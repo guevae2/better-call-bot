@@ -11,7 +11,8 @@ import subprocess
 import sys
 import pytest
 
-from better_call_bot import cli, dispatcher, watcher
+from better_call_bot import cli, dispatcher, mcp_server, scheduler, watcher
+from better_call_bot.linter import validate_markdown_note
 from better_call_bot.storage import locking
 
 
@@ -329,12 +330,16 @@ def test_watch_tick_mode1_quiet_vs_mode2_consolidated_wake_and_idempotency(
     calls = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
     assert len(calls) == 1
     argv = calls[0]["argv"]
-    assert argv[:2] == ["new-conversation", "--title"]
-    assert len(argv[2]) <= 80 and not argv[2].startswith("-")
-    assert all(0x20 <= ord(ch) <= 0x7E for ch in argv[2])
-    assert argv[3] == "--"
-    sent_prompt = argv[4]
+    assert argv[0] == "new-conversation"
+    assert argv[1].startswith("--title=")
+    title_val = argv[1].split("=", 1)[1]
+    assert len(title_val) <= 80 and not title_val.startswith("-")
+    assert all(0x20 <= ord(ch) <= 0x7E for ch in title_val)
+    assert argv[2] == "--"
+    sent_prompt = argv[3]
     assert calls[0]["cwd"] == str(repo.resolve())
+    assert f"repo={repo.resolve().as_posix()}" in sent_prompt
+    assert "kind=mixed" in sent_prompt
     assert "SECRET UNTRUSTED TITLE" not in sent_prompt
     assert ".bot-proposals/prop-w-1" in sent_prompt
     assert calls[0]["project_id"] == "proj-xyz-123"
@@ -354,6 +359,7 @@ def test_invoke_agentapi_wake_missing_binary_and_nonzero_exit_no_ledger(
     ledger_path = repo / ".bcb" / "wake-ledger.jsonl"
     sha = hashlib.sha256(b"payload").hexdigest()
 
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     unavail = watcher.invoke_agentapi_wake(
         repo,
@@ -403,6 +409,21 @@ def test_watch_tick_nonblocking_lock_and_etag_304_short_circuit(tmp_path: Path) 
     def etag_304(_method: str, _url: str, _headers: dict[str, str], _timeout: float):
         return 304, {"ETag": '"e-304"'}, b""
 
+    res_304_quiet = watcher.run_watch_tick(
+        repo,
+        wake="none",
+        hub_repo="org/hub",
+        adapter_mode="standalone",
+        etag_request_fn=etag_304,
+    )
+    assert res_304_quiet["status"] == "quiet"
+    assert res_304_quiet["proposals_pending"] == 1
+    assert res_304_quiet["etag_check"]["changed"] is False
+
+    # When local .bot-proposals/ is empty, 304 returns idle_not_modified
+    import shutil as _shutil
+
+    _shutil.rmtree(repo / ".bot-proposals" / "prop-1")
     res_304 = watcher.run_watch_tick(
         repo,
         wake="review",
@@ -751,4 +772,1032 @@ def test_watch_tick_isolates_invalid_inbox_tasks_and_claim_exec_id_dedup(tmp_pat
     assert woken_res["inbox_tasks_pending"] == 1
     assert len(woken_res["invalid_inbox_tasks"]) == 2
     assert woken_res["pointer_paths"] == [".bcb/inbox/good-task-20261204-1203.md"]
+
+
+# =============================================================================
+# Phase 5D Tests (>= 24): Sidecar Permissions, Decoupled 304, Zero-Write Dry-Run,
+# Multi-Repo Watch, Argv/Fallback Hardening, G14 Safe Install, Doctor, & Locks
+# =============================================================================
+
+
+def _snapshot_tree_sha256(root: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if ".git/" in rel or rel == ".git":
+            continue
+        if p.is_symlink():
+            snap[rel] = f"SYMLINK:{os.readlink(p)}"
+        elif p.is_dir():
+            snap[rel] = "DIR"
+        elif p.is_file():
+            snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return snap
+
+
+# --- FR-P5D-01: TZ validation, global default, IDE labels, read-only grants ---
+
+
+def test_p5d_tz_validation_accepts_iana_and_rejects_offsets_or_abbreviations() -> None:
+    assert scheduler.validate_iana_timezone("UTC") == "UTC"
+    assert scheduler.validate_iana_timezone("Asia/Manila") == "Asia/Manila"
+    assert scheduler.validate_iana_timezone("America/Argentina/Buenos_Aires") == "America/Argentina/Buenos_Aires"
+
+    for bad_tz in (
+        "",
+        " ",
+        " UTC",
+        "Asia/Manila ",
+        "Asia/Manila\n",
+        "PST",
+        "EST",
+        "GMT",
+        "+08:00",
+        "-05:00",
+        "UTC+8",
+        "Etc/GMT+8",
+        "posix/Asia/Manila",
+        "Mars/Olympus",
+        "Asia/Manila;rm -rf /",
+    ):
+        with pytest.raises(ValueError):
+            scheduler.validate_iana_timezone(bad_tz)
+
+
+def test_p5d_sidecar_schema_defaults_all_repos_when_repo_omitted_and_single_repo_opt_in(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+    capsys.readouterr()
+
+    # A1: Omitting --repo defaults to global --all-repos mode
+    assert cli.main(["schedule", "--render", "antigravity-sidecar", "--adapter", "standalone"]) == 0
+    global_doc = json.loads(capsys.readouterr().out)
+    assert global_doc["display_name"] == "Better Call Bot Auto-Sync"
+    assert "agent_permissions" not in global_doc
+    assert "--all-repos" in global_doc["args"]
+    assert global_doc["args"][0].startswith("CRON_TZ=UTC ")
+    proj_idx = global_doc["args"].index("--project")
+    assert Path(global_doc["args"][proj_idx + 1]).name == "better-call-bot"
+
+    # Explicit --repo without --all-repos renders single-repo mode
+    assert (
+        cli.main(
+            [
+                "schedule",
+                "--render",
+                "antigravity-sidecar",
+                "--repo",
+                str(tmp_path),
+                "--adapter",
+                "standalone",
+            ]
+        )
+        == 0
+    )
+    single_doc = json.loads(capsys.readouterr().out)
+    assert "--all-repos" not in single_doc["args"]
+    assert "--repo" in single_doc["args"]
+    repo_idx = single_doc["args"].index("--repo")
+    assert single_doc["args"][repo_idx + 1] == str(tmp_path.resolve())
+
+
+def test_p5d_sidecar_schema_ide_labels_and_strict_readonly_agent_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+    ws = tmp_path / "repo-ide"
+    ws.mkdir()
+
+    ide_doc = json.loads(
+        scheduler.render_schedule(
+            "antigravity-sidecar",
+            repo_path=str(ws),
+            wake="ide",
+            tz="America/New_York",
+            cron="*/10 * * * *",
+        )
+    )
+    assert ide_doc["display_name"] == "Better Call Bot IDE Wake"
+    assert "IDE wake" in ide_doc["description"]
+    assert ide_doc["args"][0] == "CRON_TZ=America/New_York */10 * * * *"
+    perms = ide_doc["agent_permissions"]
+    assert set(perms.keys()) == {"workspace_uris", "access_grants"}
+    for legacy in ("mode", "allow_new_conversation", "pointer_prompt_only"):
+        assert legacy not in perms
+    assert perms["workspace_uris"] == [ws.resolve().as_uri()]
+    grants = perms["access_grants"]
+    assert f"read_file({(ws.resolve() / '.bot-proposals').as_posix()})" in grants
+    assert f"read_file({(ws.resolve() / '.bcb' / 'inbox').as_posix()})" in grants
+    assert "mcp(better-call-bot_bcb/open_bcb_dashboard)" in grants
+    assert "command(bcb status)" in grants
+    assert "command(bcb review --list)" in grants
+    assert "command(bcb review --show)" in grants
+    assert all("*" not in g and "write_file(" not in g for g in grants)
+
+
+def test_p5d_sidecar_schema_rejects_wildcards_root_read_and_write_grants(tmp_path: Path) -> None:
+    for bad_grant in (
+        "command(*)",
+        "read_file(*)",
+        "read_file(/)",
+        "write_file(/tmp/out)",
+        "write_file(*)",
+        "mcp(*)",
+        "mcp(better-call-bot_bcb/*)",
+        "command(bcb status; rm -rf /)",
+        "command(bcb status && id)",
+        "command(sh -c id)",
+        "command(bcb review --apply)",
+        f"read_file({tmp_path}/../etc/passwd)",
+        "read_file(relative/path)",
+        "unknown(foo)",
+    ):
+        with pytest.raises(ValueError):
+            scheduler._validate_access_grants([bad_grant])
+
+    mcp_only = json.loads(
+        scheduler.render_schedule(
+            "antigravity-sidecar",
+            repo_path=str(tmp_path),
+            wake="review",
+            grant_profile="mcp_only",
+        )
+    )
+    assert mcp_only["agent_permissions"]["access_grants"] == ["mcp(better-call-bot_bcb/open_bcb_dashboard)"]
+
+    plus_dry = json.loads(
+        scheduler.render_schedule(
+            "antigravity-sidecar",
+            repo_path=str(tmp_path),
+            wake="review",
+            grant_profile="read_plus_dry_run",
+        )
+    )
+    assert "command(bcb watch --dry-run)" in plus_dry["agent_permissions"]["access_grants"]
+
+
+def test_p5d_sidecar_schema_multi_workspace_and_custom_tz_cron_tz(tmp_path: Path) -> None:
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    inbox_b = tmp_path / "hub" / "projects" / "repo-b" / "inbox"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    inbox_b.mkdir(parents=True)
+
+    doc = json.loads(
+        scheduler.render_schedule(
+            "antigravity-sidecar",
+            repo_path=str(repo_a),
+            all_repos=True,
+            tz="Asia/Manila",
+            cron="*/5 * * * *",
+            wake="review",
+            workspace_paths=[repo_a, repo_b, repo_a],
+            inbox_paths=[repo_a / ".bcb" / "inbox", inbox_b],
+        )
+    )
+    assert doc["args"][0] == "CRON_TZ=Asia/Manila */5 * * * *"
+    assert "--all-repos" in doc["args"]
+    uris = doc["agent_permissions"]["workspace_uris"]
+    assert uris == [repo_a.resolve().as_uri(), repo_b.resolve().as_uri()]
+    grants = doc["agent_permissions"]["access_grants"]
+    assert f"read_file({(repo_a.resolve() / '.bot-proposals').as_posix()})" in grants
+    assert f"read_file({(repo_b.resolve() / '.bot-proposals').as_posix()})" in grants
+    assert f"read_file({inbox_b.resolve().as_posix()})" in grants
+
+
+# --- FR-P5D-02: Decoupled ETag 304 vs local discovery ---
+
+
+def test_p5d_304_still_scans_local_proposal_and_inbox(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    locking.atomic_write_json(
+        repo / ".bcb" / "etag-cache.json",
+        {"version": 1, "repos": {"org/hub": {"etag": '"e-304"', "private_verified": True}}},
+    )
+
+    def etag_304(_method: str, _url: str, _headers: dict[str, str], _timeout: float):
+        return 304, {"ETag": '"e-304"'}, b""
+
+    capture = tmp_path / "calls.jsonl"
+    fake_bin = _write_fake_agentapi(tmp_path / "fake-agentapi", capture)
+
+    # Empty local -> idle_not_modified
+    empty_res = watcher.run_watch_tick(
+        repo, wake="review", hub_repo="org/hub", adapter_mode="standalone",
+        etag_request_fn=etag_304, agentapi_bin=str(fake_bin),
+    )
+    assert empty_res["status"] == "idle_not_modified"
+    assert empty_res["woken"] is False
+    assert not capture.exists()
+
+    # Local proposal staged under 304 -> still scans local and wakes
+    _stage_minimal_proposal(repo, "prop-local-304")
+    prop_res = watcher.run_watch_tick(
+        repo, wake="review", hub_repo="org/hub", adapter_mode="standalone",
+        etag_request_fn=etag_304, agentapi_bin=str(fake_bin),
+    )
+    assert prop_res["status"] == "woken"
+    assert prop_res["woken"] is True
+    assert prop_res["proposals_pending"] == 1
+    assert prop_res["etag_check"]["changed"] is False
+
+    # Adding local inbox task under 304 triggers mixed consolidated wake
+    _write_inbox_note(repo / ".bcb" / "inbox", "fix-304-20261204-1200.md")
+    mixed_res = watcher.run_watch_tick(
+        repo, wake="review", hub_repo="org/hub", adapter_mode="standalone",
+        etag_request_fn=etag_304, agentapi_bin=str(fake_bin),
+    )
+    assert mixed_res["status"] == "woken"
+    assert mixed_res["wake_result"]["kind"] == "mixed"
+
+
+def test_p5d_304_still_scans_local_quiet_mode(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _write_inbox_note(repo / ".bcb" / "inbox", "task-304-20261204-1201.md")
+    locking.atomic_write_json(
+        repo / ".bcb" / "etag-cache.json",
+        {"version": 1, "repos": {"org/hub": {"etag": '"e1"', "private_verified": True}}},
+    )
+    res = watcher.run_watch_tick(
+        repo,
+        wake="none",
+        hub_repo="org/hub",
+        adapter_mode="standalone",
+        etag_request_fn=lambda *_a: (304, {"ETag": '"e1"'}, b""),
+    )
+    assert res["status"] == "quiet"
+    assert res["inbox_tasks_pending"] == 1
+    assert res["etag_check"]["changed"] is False
+
+
+# --- FR-P5D-03: Zero-disk-mutation --dry-run ---
+
+
+def test_p5d_dry_run_zero_disk_fresh_repo_and_seeded_caches(tmp_path: Path) -> None:
+    # 1. Fresh repo with NO .bcb/ dir
+    fresh = tmp_path / "fresh"
+    _init_git_repo(fresh)
+    _stage_minimal_proposal(fresh, "prop-dry-1")
+    before_fresh = _snapshot_tree_sha256(fresh)
+
+    capture = tmp_path / "calls.jsonl"
+    fake_bin = _write_fake_agentapi(tmp_path / "fake-agentapi", capture)
+
+    res_fresh = watcher.run_watch_tick(
+        fresh,
+        wake="review",
+        hub_repo="org/hub",
+        allow_public_hub=True,
+        dry_run=True,
+        adapter_mode="standalone",
+        etag_request_fn=lambda *_a: (200, {"ETag": '"new-etag"'}, b"{}"),
+        agentapi_bin=str(fake_bin),
+    )
+    assert res_fresh["status"] == "dry_run"
+    assert res_fresh["woken"] is False
+    assert not (fresh / ".bcb").exists()
+    assert not capture.exists()
+    assert _snapshot_tree_sha256(fresh) == before_fresh
+    wr = res_fresh["wake_result"]
+    assert wr["cmd"][0] == str(fake_bin)
+    assert wr["cmd"][1] == "new-conversation"
+    assert wr["cmd"][2].startswith("--title=")
+    assert wr["cmd"][3] == "--"
+    assert f"repo={fresh.resolve().as_posix()}" in wr["prompt"]
+    assert wr["cwd"] == str(fresh.resolve())
+
+    # 2. Seeded etag-cache.json & wake-ledger.jsonl remain byte-identical on HTTP 200 dry-run
+    seeded = tmp_path / "seeded"
+    _init_git_repo(seeded)
+    _stage_minimal_proposal(seeded, "prop-dry-2")
+    locking.atomic_write_json(
+        seeded / ".bcb" / "etag-cache.json",
+        {"version": 1, "repos": {"org/hub": {"etag": '"old-etag"', "private_verified": True}}},
+    )
+    (seeded / ".bcb" / "wake-ledger.jsonl").write_text("", encoding="utf-8")
+    before_seeded = _snapshot_tree_sha256(seeded)
+
+    res_seeded = watcher.run_watch_tick(
+        seeded,
+        wake="review",
+        hub_repo="org/hub",
+        dry_run=True,
+        adapter_mode="standalone",
+        etag_request_fn=lambda *_a: (200, {"ETag": '"newer-etag"'}, b"{}"),
+        agentapi_bin=str(fake_bin),
+    )
+    assert res_seeded["status"] == "dry_run"
+    assert _snapshot_tree_sha256(seeded) == before_seeded
+
+
+def test_p5d_dry_run_zero_disk_all_repos_and_corrupt_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r1 = tmp_path / "repo1"
+    r2 = tmp_path / "repo2"
+    _init_git_repo(r1)
+    _init_git_repo(r2)
+    _stage_minimal_proposal(r1, "prop-a")
+    (r1 / ".bcb").mkdir()
+    (r1 / ".bcb" / "etag-cache.json").write_text("{corrupt", encoding="utf-8")
+    (r1 / ".bcb" / "wake-ledger.jsonl").write_text("{bad\n", encoding="utf-8")
+
+    reg = tmp_path / "projects.json"
+    reg.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "repo-one": {"tag": "RO", "repo": str(r1)},
+                    "repo-two": {"tag": "RT", "repo": str(r2)},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_PATH", str(reg))
+
+    snap1 = _snapshot_tree_sha256(r1)
+    snap2 = _snapshot_tree_sha256(r2)
+    all_res = watcher.run_watch_all_repos(
+        r1,
+        wake="review",
+        hub_repo="org/hub",
+        allow_public_hub=True,
+        dry_run=True,
+        etag_request_fn=lambda *_a: (200, {"ETag": '"e200"'}, b"{}"),
+        agentapi_bin="agentapi",
+    )
+    assert all_res["status"] == "ok"
+    assert all_res["workspaces_scanned"] == 2
+    assert all_res["woken_count"] == 0
+    assert _snapshot_tree_sha256(r1) == snap1
+    assert _snapshot_tree_sha256(r2) == snap2
+    assert not (r2 / ".bcb").exists()
+
+
+# --- FR-P5D-04: Multi-repo watch & CLI --all-repos ---
+
+
+def test_p5d_watch_all_repos_shared_etag_lock_isolation_and_consolidated_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r_idle = tmp_path / "repo-idle"
+    r_locked = tmp_path / "repo-locked"
+    r_pending = tmp_path / "repo-pending"
+    for r in (r_idle, r_locked, r_pending):
+        _init_git_repo(r)
+    _stage_minimal_proposal(r_pending, "prop-p1")
+    _write_inbox_note(r_pending / ".bcb" / "inbox", "task-p1-20261204-1200.md")
+
+    reg = tmp_path / "projects.json"
+    reg.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "repo-idle": {"tag": "RI", "repo": str(r_idle)},
+                    "repo-locked": {"tag": "RL", "repo": str(r_locked)},
+                    "repo-pending": {"tag": "RP", "repo": str(r_pending)},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_PATH", str(reg))
+
+    etag_calls: list[str] = []
+
+    def fake_req(_method: str, url: str, _headers: dict[str, str], _timeout: float):
+        etag_calls.append(url)
+        if url.endswith("/repos/org/hub"):
+            return 200, {}, json.dumps({"private": True}).encode("utf-8")
+        return 200, {"ETag": '"shared-1"'}, b"{}"
+
+    capture = tmp_path / "calls.jsonl"
+    fake_bin = _write_fake_agentapi(tmp_path / "fake-agentapi", capture)
+
+    with locking.AtomicFileLock(r_locked / ".bcb" / ".watch.lock"):
+        res = watcher.run_watch_all_repos(
+            r_idle,
+            wake="review",
+            hub_repo="org/hub",
+            etag_request_fn=fake_req,
+            agentapi_bin=str(fake_bin),
+        )
+
+    assert res["workspaces_scanned"] == 3
+    assert res["woken_count"] == 1
+    assert res["status"] == "ok"
+    # Shared single hub check (1 /repos lookup + 1 /git/trees lookup = 1 tree fetch total)
+    assert len([u for u in etag_calls if "/git/trees/" in u]) == 1
+    statuses = {Path(item["repo_path"]).name: item["status"] for item in res["results"]}
+    assert statuses == {
+        "repo-idle": "idle",
+        "repo-locked": "skipped_locked",
+        "repo-pending": "woken",
+    }
+    sent = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+    assert len(sent) == 1
+    assert f"repo={r_pending.resolve().as_posix()}" in sent[0]["argv"][3]
+
+
+def test_p5d_watch_all_repos_error_isolation_and_cli_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    r_ok = tmp_path / "repo-ok"
+    r_bad = tmp_path / "repo-bad"
+    _init_git_repo(r_ok)
+    _init_git_repo(r_bad)
+    _stage_minimal_proposal(r_ok, "prop-ok")
+
+    # Corrupt .bcb symlink in r_bad triggers per-repo error while r_ok still succeeds
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (r_bad / ".bcb").symlink_to(outside)
+
+    reg = tmp_path / "projects.json"
+    reg.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "repo-ok": {"tag": "OK", "repo": str(r_ok)},
+                    "repo-bad": {"tag": "BD", "repo": str(r_bad)},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_PATH", str(reg))
+
+    capsys.readouterr()
+    rc = cli.main(["watch", "--repo", str(r_ok), "--all-repos", "--wake", "none"])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "partial_error"
+    assert out["workspaces_scanned"] == 2
+    by_name = {Path(item["repo_path"]).name: item["status"] for item in out["results"]}
+    assert by_name["repo-ok"] == "quiet"
+    assert by_name["repo-bad"] == "error"
+
+
+def test_p5d_watch_all_repos_public_hub_fails_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _stage_minimal_proposal(repo, "prop-1")
+
+    res = watcher.run_watch_all_repos(
+        repo,
+        wake="review",
+        hub_repo="org/public-hub",
+        adapter_mode="standalone",
+        etag_request_fn=lambda *_a: (200, {}, json.dumps({"private": False}).encode("utf-8")),
+    )
+    assert res["status"] == "error"
+    assert res["woken_count"] == 0
+    assert res["results"] == []
+
+
+# --- FR-P5D-05: Argv --title=, repo= anchor, mixed kind, fallback bin ---
+
+
+def test_p5d_agentapi_argv_and_fallback_mixed_kind_and_repo_anchor(tmp_path: Path) -> None:
+    repo = tmp_path / "my-proj"
+    _init_git_repo(repo)
+    ledger = repo / ".bcb" / "wake-ledger.jsonl"
+    capture = tmp_path / "calls.jsonl"
+    fake_bin = _write_fake_agentapi(tmp_path / "fake-agentapi", capture)
+
+    sha = hashlib.sha256(b"mixed-1").hexdigest()
+    res = watcher.invoke_agentapi_wake(
+        repo,
+        [".bot-proposals/p1", ".bcb/inbox/t1-20261204-1200.md"],
+        project_slug="my-proj",
+        content_sha256=sha,
+        ledger_path=ledger,
+        kind="mixed",
+        agentapi_bin=str(fake_bin),
+    )
+    assert res["status"] == "woken"
+    assert res["kind"] == "mixed"
+    calls = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+    argv = calls[0]["argv"]
+    assert argv[0] == "new-conversation"
+    assert argv[1] == "--title=BCB Morning Review & Inbox: my-proj"
+    assert argv[2] == "--"
+    prompt = argv[3]
+    assert len(prompt) <= 1000
+    assert f"repo={repo.resolve().as_posix()}" in prompt
+    assert "slug=my-proj" in prompt
+    assert "kind=mixed" in prompt
+    assert "read-only first" in prompt
+
+
+def test_p5d_agentapi_argv_and_fallback_resolves_antigravity_bin_when_not_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    fb_dir = tmp_path / ".gemini" / "antigravity" / "bin"
+    fb_dir.mkdir(parents=True)
+    capture = tmp_path / "calls.jsonl"
+    fb_bin = _write_fake_agentapi(fb_dir / "agentapi", capture)
+
+    assert watcher._resolve_agentapi_bin(None, fallback_dirs=[fb_dir]) == str(fb_bin)
+
+    # Also resolves via Path.home() fallback when HOME points to tmp_path
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert watcher._resolve_agentapi_bin(None) == str(fb_bin)
+
+    # Symlinked binary in fallback dir is rejected fail-closed
+    sym_dir = tmp_path / "sym-bin"
+    sym_dir.mkdir()
+    (sym_dir / "agentapi").symlink_to(fb_bin)
+    assert watcher._resolve_agentapi_bin(None, fallback_dirs=[sym_dir]) is None
+
+
+def test_p5d_agentapi_argv_and_fallback_prompt_rejects_bad_repo_or_oversized(tmp_path: Path) -> None:
+    for bad_repo in ("", "/tmp/bad;rm", "/tmp/bad\nline", "/tmp/café"):
+        with pytest.raises(ValueError):
+            watcher.build_agentapi_pointer_prompt("proj", [".bot-proposals/p1"], repo_path=bad_repo)
+
+    many = [f".bot-proposals/proposal-{i:03d}" for i in range(100)]
+    prompt = watcher.build_agentapi_pointer_prompt("proj", many, kind="mixed", repo_path=tmp_path)
+    assert len(prompt) <= 1000
+    assert f"repo={tmp_path.resolve().as_posix()}" in prompt
+    assert "(+" in prompt
+
+
+def test_p5d_agentapi_argv_and_fallback_timeout_clamped_and_no_ledger_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    ledger = repo / ".bcb" / "wake-ledger.jsonl"
+    fake_bin = _write_fake_agentapi(tmp_path / "agentapi", tmp_path / "c.jsonl")
+    seen_timeouts: list[float] = []
+
+    def fake_run(*_args, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd=["agentapi"], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    sha = hashlib.sha256(b"timeout-test").hexdigest()
+    res = watcher.invoke_agentapi_wake(
+        repo,
+        [".bot-proposals/p1"],
+        project_slug="repo",
+        content_sha256=sha,
+        ledger_path=ledger,
+        agentapi_bin=str(fake_bin),
+        timeout_seconds=999.0,
+    )
+    assert seen_timeouts == [30.0]
+    assert res["status"] == "error"
+    assert res["woken"] is False
+    assert not ledger.exists()
+
+
+# --- FR-P5D-06: Safe non-enabling G14 installer ---
+
+
+def test_p5d_install_sidecar_archives_to_old_and_never_touches_config_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "config.json"
+    user_cfg_file = cfg_dir / "user_config.json"
+    cfg_bytes = b'{"sidecars": {"other": {"enabled": true}}}\n'
+    user_bytes = b'{"theme": "dark"}\n'
+    cfg_file.write_bytes(cfg_bytes)
+    user_cfg_file.write_bytes(user_bytes)
+
+    payload1 = scheduler.render_schedule("antigravity-sidecar", repo_path=str(tmp_path), wake="none")
+    res1 = scheduler.install_antigravity_sidecar(payload_json=payload1, config_dir=cfg_dir)
+    assert res1["archived_previous"] is None
+    assert res1["requires_project_id"] is False
+    assert res1["display_name"] == "Better Call Bot Auto-Sync"
+    assert res1["dashboard_link"] == "[Open Automations Dashboard](sidecar://dashboard)"
+    assert Path(res1["sidecar_path"]).is_file()
+
+    # Second install archives first into old/sidecar-<ts>.json without deletion
+    payload2 = scheduler.render_schedule(
+        "antigravity-sidecar", repo_path=str(tmp_path), wake="review", tz="Asia/Manila"
+    )
+    res2 = scheduler.install_antigravity_sidecar(payload_json=payload2, config_dir=cfg_dir)
+    assert res2["archived_previous"] is not None
+    arch1 = Path(res2["archived_previous"])
+    assert arch1.is_file() and arch1.parent.name == "old"
+    assert json.loads(arch1.read_text(encoding="utf-8"))["display_name"] == "Better Call Bot Auto-Sync"
+    assert res2["requires_project_id"] is True
+    assert "projectId" in res2["config_snippet"]
+
+    # Third install tests collision-safe archiving within same second
+    res3 = scheduler.install_antigravity_sidecar(payload_json=payload2, config_dir=cfg_dir)
+    assert res3["archived_previous"] is not None
+    assert Path(res3["archived_previous"]) != arch1
+    assert len(list((cfg_dir / "sidecars" / "better-call-bot-watch" / "old").glob("sidecar-*.json"))) == 2
+
+    # G14: config.json & user_config.json 100% byte-identical untouched
+    assert cfg_file.read_bytes() == cfg_bytes
+    assert user_cfg_file.read_bytes() == user_bytes
+
+
+def test_p5d_install_sidecar_rejects_symlinks_invalid_id_and_wildcard_payload(tmp_path: Path) -> None:
+    valid_payload = scheduler.render_schedule("antigravity-sidecar", repo_path=str(tmp_path), wake="review")
+
+    for bad_id in ("", "old", "../evil", "BAD_ID", "a" * 65, "id with space"):
+        with pytest.raises(ValueError):
+            scheduler.install_antigravity_sidecar(
+                payload_json=valid_payload, config_dir=tmp_path / "cfg", sidecar_id=bad_id
+            )
+
+    # Symlinked config_dir rejected before creating anything
+    real_dir = tmp_path / "real-cfg"
+    real_dir.mkdir()
+    sym_cfg = tmp_path / "sym-cfg"
+    sym_cfg.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        scheduler.install_antigravity_sidecar(payload_json=valid_payload, config_dir=sym_cfg)
+    assert not (real_dir / "sidecars").exists()
+
+    # Symlinked sidecars dir rejected
+    cfg2 = tmp_path / "cfg2"
+    cfg2.mkdir()
+    (cfg2 / "sidecars").symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        scheduler.install_antigravity_sidecar(payload_json=valid_payload, config_dir=cfg2)
+
+    # Wildcard payload rejected before writing
+    bad_doc = json.loads(valid_payload)
+    bad_doc["agent_permissions"]["access_grants"].append("command(*)")
+    with pytest.raises(ValueError, match="wildcards"):
+        scheduler.install_antigravity_sidecar(payload_json=json.dumps(bad_doc), config_dir=tmp_path / "cfg3")
+    assert not (tmp_path / "cfg3").exists()
+
+
+def test_p5d_install_sidecar_cli_rejects_non_sidecar_and_installs_sidecar(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+    capsys.readouterr()
+
+    assert cli.main(["schedule", "--render", "systemd", "--install", "--repo", str(tmp_path)]) == 1
+    capsys.readouterr()
+
+    cfg_dir = tmp_path / "ag-cfg"
+    rc = cli.main(
+        [
+            "schedule",
+            "--render",
+            "antigravity-sidecar",
+            "--wake",
+            "review",
+            "--tz",
+            "Asia/Manila",
+            "--adapter",
+            "standalone",
+            "--install",
+            "--config-dir",
+            str(cfg_dir),
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["display_name"] == "Better Call Bot Auto-Handoff"
+    assert out["dashboard_link"] == "[Open Automations Dashboard](sidecar://dashboard)"
+    assert "projectId" in out["config_snippet"]
+    assert Path(out["sidecar_path"]).is_file()
+    assert not (cfg_dir / "config.json").exists()
+
+
+# --- FR-P5D-07: Read-only bcb doctor sidecar inspection ---
+
+
+def test_p5d_doctor_sidecar_valid_clean_and_missing_project_id_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cli.main(["init", "--repo", str(repo)])
+    capsys.readouterr()
+
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    uv_bin.chmod(stat.S_IRWXU)
+    monkeypatch.setattr("shutil.which", lambda name: str(uv_bin) if name == "uv" else None)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+
+    cfg_dir = tmp_path / "ag-cfg"
+    payload = scheduler.render_schedule(
+        "antigravity-sidecar", repo_path=str(repo), wake="review", tz="Asia/Manila"
+    )
+    scheduler.install_antigravity_sidecar(payload_json=payload, config_dir=cfg_dir)
+    before_cfg = _snapshot_tree_sha256(cfg_dir)
+
+    rc = cli.main(["doctor", "--repo", str(repo), "--sidecar-dir", str(cfg_dir)])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    sc = report["sidecar_checks"]
+    assert sc["sidecars_checked"] == 1
+    assert sc["errors"] == []
+    assert any("projectId" in w for w in sc["warnings"])
+    assert any("not enabled" in w for w in sc["warnings"])
+    assert _snapshot_tree_sha256(cfg_dir) == before_cfg
+
+
+def test_p5d_doctor_sidecar_fails_on_wildcard_legacy_keys_bad_tz_or_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cli.main(["init", "--repo", str(repo)])
+    capsys.readouterr()
+
+    # 1. Wildcard grant fails doctor
+    sc_dir = tmp_path / "bad-sidecars"
+    bad_sc = sc_dir / "better-call-bot-watch"
+    bad_sc.mkdir(parents=True)
+    (bad_sc / "sidecar.json").write_text(
+        json.dumps(
+            {
+                "display_name": "Better Call Bot Auto-Handoff",
+                "builtin": "schedule",
+                "restart_policy": "always",
+                "args": ["CRON_TZ=+08:00 */5 * * * *", "/nonexistent/uv", "run", "bcb", "watch"],
+                "agent_permissions": {
+                    "mode": "review",
+                    "workspace_uris": [repo.resolve().as_uri()],
+                    "access_grants": ["command(*)"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["doctor", "--repo", str(repo), "--sidecar-dir", str(sc_dir)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert len(report["sidecar_checks"]["errors"]) >= 2
+
+    # 2. Symlinked sidecar directory fails doctor
+    sym_root = tmp_path / "sym-sidecars"
+    sym_root.mkdir()
+    real_target = tmp_path / "real-target"
+    real_target.mkdir()
+    (sym_root / "better-call-bot-watch").symlink_to(real_target)
+    assert cli.main(["doctor", "--repo", str(repo), "--sidecar-dir", str(sym_root)]) == 1
+    sym_rep = json.loads(capsys.readouterr().out)
+    assert any("symlink" in err.lower() for err in sym_rep["sidecar_checks"]["errors"])
+
+
+def test_p5d_doctor_sidecar_passes_when_project_id_and_enabled_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    uv_bin.chmod(stat.S_IRWXU)
+    ag_bin = tmp_path / "agentapi"
+    ag_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ag_bin.chmod(stat.S_IRWXU)
+    monkeypatch.setattr(
+        "shutil.which",
+        lambda name: str(uv_bin) if name == "uv" else (str(ag_bin) if name == "agentapi" else None),
+    )
+
+    cfg_dir = tmp_path / "cfg"
+    payload = scheduler.render_schedule("antigravity-sidecar", repo_path=str(tmp_path), wake="ide")
+    scheduler.install_antigravity_sidecar(payload_json=payload, config_dir=cfg_dir)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"sidecars": {"better-call-bot-watch": {"enabled": True, "projectId": "proj-1"}}}),
+        encoding="utf-8",
+    )
+    res = scheduler.inspect_antigravity_sidecars(config_dir=cfg_dir)
+    assert res["sidecars_checked"] == 1
+    assert res["errors"] == []
+    assert res["warnings"] == []
+    assert res["agentapi_bin"] == str(ag_bin)
+
+
+# --- FR-P5D-08: Security & surface invariants ---
+
+
+def test_p5d_no_shell_true_and_mcp_7_tool_lock_preserved() -> None:
+    import ast
+    import asyncio
+    from fastmcp import Client
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "better_call_bot"
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        raise AssertionError(f"shell=True forbidden in {py_file}")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(("google.auth", "google.cloud"))
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(("google.auth", "google.cloud"))
+
+    async def _list():
+        async with Client(mcp_server.mcp) as client:
+            return await client.list_tools()
+
+    tools = asyncio.run(_list())
+    assert len(tools) == 7
+    visible = [t.name for t in tools if (t.meta or {}).get("ui", {}).get("visibility") != ["app"]]
+    assert visible == ["open_bcb_dashboard"]
+
+
+def test_p5d_docs_and_specs_zero_banned_words_or_dot_gemini_in_prose() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in (
+        "README.md",
+        "docs/ARCHITECTURE.md",
+        "skills/better-call-bot/SKILL.md",
+        "docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md",
+        "docs/specs/README.md",
+    ):
+        text = (repo_root / rel).read_text(encoding="utf-8")
+        validate_markdown_note(text, field_name=rel)
+        assert ".gemini" not in text, f"Use <config_dir> instead of '.gemini' in prose: {rel}"
+
+
+def test_p5d_resolve_antigravity_config_dir_default_and_symlink_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert scheduler.resolve_antigravity_config_dir() == (tmp_path / ".gemini" / "config").resolve()
+
+    for bad in ("", "bad\npath", str(tmp_path / ".." / "escape")):
+        with pytest.raises(ValueError):
+            scheduler.resolve_antigravity_config_dir(bad)
+
+    real_d = tmp_path / "real"
+    real_d.mkdir()
+    sym_d = tmp_path / "sym"
+    sym_d.symlink_to(real_d)
+    with pytest.raises(ValueError, match="symlink"):
+        scheduler.resolve_antigravity_config_dir(sym_d)
+
+
+def test_p5d_audit_nonstring_args_and_wake_smuggling_in_sidecar_inspection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cli.main(["init", "--repo", str(repo)])
+    capsys.readouterr()
+
+    sc_root = tmp_path / "sidecars"
+    sc_dir = sc_root / "better-call-bot-watch"
+    sc_dir.mkdir(parents=True)
+
+    # 1. Non-string element in args must report error cleanly without AttributeError
+    (sc_dir / "sidecar.json").write_text(
+        json.dumps(
+            {
+                "display_name": "Better Call Bot Auto-Sync",
+                "builtin": "schedule",
+                "restart_policy": "always",
+                "args": ["CRON_TZ=UTC */5 * * * *", sys.executable, 123],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["doctor", "--repo", str(repo), "--sidecar-dir", str(sc_root)]) == 1
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["ok"] is False
+    assert rep["sidecar_checks"]["sidecars"][0]["wake"] == "unknown"
+
+    # 2. Dangling --wake and duplicate/conflicting --wake flags rejected
+    for bad_args in (
+        ["CRON_TZ=UTC */5 * * * *", sys.executable, "--wake"],
+        ["CRON_TZ=UTC */5 * * * *", sys.executable, "--wake", "none", "--wake", "review"],
+        ["CRON_TZ=UTC */5 * * * *", sys.executable, "--wake=none", "--wake=ide"],
+    ):
+        (sc_dir / "sidecar.json").write_text(
+            json.dumps(
+                {
+                    "display_name": "Better Call Bot Auto-Sync",
+                    "builtin": "schedule",
+                    "restart_policy": "always",
+                    "args": bad_args,
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = scheduler.inspect_antigravity_sidecars(sidecar_dir=sc_root)
+        assert res["errors"]
+
+
+def test_p5d_audit_root_equivalent_grants_and_bad_file_uris_rejected(tmp_path: Path) -> None:
+    for bad_grant in (
+        "read_file(///)",
+        "read_file(//)",
+        "read_file(/.)",
+        "read_file(C://)",
+        "read_file(C:/.)",
+        "read_file(/tmp/a)(b)",
+        "read_file(/tmp/a)extra",
+    ):
+        with pytest.raises(ValueError):
+            scheduler._validate_access_grants([bad_grant])
+
+    base = json.loads(
+        scheduler.render_schedule("antigravity-sidecar", repo_path=str(tmp_path), wake="review")
+    )
+    for bad_uri in (
+        "file://",
+        "file:///",
+        "file:////",
+        "file://evil.com/tmp/repo",
+        "file:///tmp/../etc",
+        "file:///tmp/repo?x=1",
+    ):
+        doc = json.loads(json.dumps(base))
+        doc["agent_permissions"]["workspace_uris"] = [bad_uri]
+        with pytest.raises(ValueError):
+            scheduler.install_antigravity_sidecar(
+                payload_json=json.dumps(doc), config_dir=tmp_path / "cfg"
+            )
+
+
+def test_p5d_audit_symlink_repo_rejected_before_resolve(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_repo = tmp_path / "real-repo"
+    _init_git_repo(real_repo)
+    sym_repo = tmp_path / "sym-repo"
+    sym_repo.symlink_to(real_repo)
+
+    with pytest.raises(ValueError, match="symlink"):
+        scheduler.render_schedule("antigravity-sidecar", repo_path=str(sym_repo), wake="review")
+
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "schedule",
+                "--render",
+                "antigravity-sidecar",
+                "--repo",
+                str(sym_repo),
+                "--adapter",
+                "standalone",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    assert cli.main(["watch", "--repo", str(sym_repo), "--dry-run"]) == 1
+    capsys.readouterr()
+
+
+def test_p5d_audit_watch_all_repos_unavailable_not_masked_as_idle_and_symlink_bcb_with_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _stage_minimal_proposal(repo, "prop-unavail")
+
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    res = watcher.run_watch_all_repos(repo, wake="review", adapter_mode="standalone")
+    assert res["status"] == "error"
+    assert res["results"][0]["status"] == "unavailable"
+
+    capsys.readouterr()
+    rc = cli.main(["watch", "--repo", str(repo), "--all-repos", "--wake", "review", "--adapter", "standalone"])
+    assert rc == 1
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "error"
+
+    # Symlinked root_hint/.bcb with hub_repo set returns structured error JSON (no unhandled LintError)
+    bad_repo = tmp_path / "bad-repo"
+    _init_git_repo(bad_repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (bad_repo / ".bcb").symlink_to(outside)
+
+    err_res = watcher.run_watch_all_repos(
+        bad_repo,
+        wake="none",
+        hub_repo="org/hub",
+        allow_public_hub=True,
+        adapter_mode="standalone",
+        etag_request_fn=lambda *_a: (200, {"ETag": '"e1"'}, b"{}"),
+    )
+    assert err_res["status"] == "error"
+    assert err_res["woken_count"] == 0
+    assert "symlink" in err_res["detail"].lower()
+
+
 
