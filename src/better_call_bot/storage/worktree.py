@@ -177,16 +177,13 @@ def provision_worktree(
 
     try:
         _run_git(root, ["worktree", "lock", "--reason", f"BCB_WORKER_ACTIVE: {safe_task_id}", "--", str(wt_path)])
+        cache_dir = state / "caches" / safe_task_id
+        for sub in ("tmp", "pytest", "ruff", "cargo", "node_cov"):
+            (cache_dir / sub).mkdir(parents=True, exist_ok=True)
+        port = derive_ephemeral_port(safe_task_id, probe_bind=probe_bind, used_ports=used_ports)
     except Exception:
-        _run_git(root, ["worktree", "remove", "--force", "--", str(wt_path)], check=False)
-        _run_git(root, ["branch", "-D", "--", branch_name], check=False)
+        teardown_worktree(root, wt_path, state_dir=state, branch_name=branch_name, keep_branch=False)
         raise
-
-    cache_dir = state / "caches" / safe_task_id
-    for sub in ("tmp", "pytest", "ruff", "cargo", "node_cov"):
-        (cache_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    port = derive_ephemeral_port(safe_task_id, probe_bind=probe_bind, used_ports=used_ports)
     env = dict(os.environ)
     env.update(
         {
@@ -305,32 +302,38 @@ def reconcile_worktrees(
     """Reclaim dead-PID leases and prune orphan `.bcb/worktrees/*` while preserving `.bot-proposals/`."""
     root = Path(os.path.realpath(repo_root))
     state = Path(os.path.realpath(state_dir))
-    lease_registry.reclaim_stale(now=now)
-    active_ids = {rec.lease_id for rec in lease_registry.list_active()}
-
     reclaimed: list[str] = []
     worktrees_root = state / "worktrees"
-    if worktrees_root.is_dir():
-        for entry in sorted(worktrees_root.iterdir()):
-            if not entry.is_dir():
-                continue
-            task_id = entry.name
-            if task_id in active_ids:
-                continue
-            # Detect branch name from worktree HEAD before removal so orphan bot/* branch cleans up too.
-            branch_proc = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=entry,
-                capture_output=True,
-                text=True,
-                shell=False,
-                check=False,
-            )
-            branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
-            if branch == "HEAD" or not (branch and branch.startswith("bot/")):
-                branch = None
-            teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
-            reclaimed.append(task_id)
+
+    with lease_registry.locked():
+        lease_registry.reclaim_stale(now=now)
+        active_ids = {rec.lease_id for rec in lease_registry.list_active()}
+
+        if worktrees_root.is_dir() and not worktrees_root.is_symlink():
+            for entry in sorted(worktrees_root.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                try:
+                    _assert_inside(entry, worktrees_root)
+                except WorktreeError:
+                    continue
+                task_id = entry.name
+                if task_id in active_ids:
+                    continue
+                # Detect branch name from worktree HEAD before removal so orphan bot/* branch cleans up too.
+                branch_proc = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=entry,
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    check=False,
+                )
+                branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+                if branch == "HEAD" or not (branch and branch.startswith("bot/")):
+                    branch = None
+                teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
+                reclaimed.append(task_id)
 
     _run_git(root, ["worktree", "prune"], check=False)
     return reclaimed
@@ -350,7 +353,10 @@ def tag_proposal_conflicts(
     primary branches or rewriting verified overnight commits.
     """
     root = Path(os.path.realpath(repo_root))
-    p_dir = Path(os.path.realpath(proposals_dir))
+    raw_p_dir = Path(proposals_dir)
+    if raw_p_dir.is_symlink():
+        return {}
+    p_dir = Path(os.path.realpath(raw_p_dir))
     if not p_dir.is_dir():
         return {}
 
@@ -358,11 +364,17 @@ def tag_proposal_conflicts(
     ignored_dirs = {"applied", "old", "quarantine"}
 
     for bundle_dir in sorted(p_dir.iterdir()):
-        if not bundle_dir.is_dir() or bundle_dir.name in ignored_dirs:
+        if bundle_dir.is_symlink() or not bundle_dir.is_dir() or bundle_dir.name in ignored_dirs:
+            continue
+        try:
+            _assert_inside(bundle_dir, p_dir)
+        except WorktreeError:
             continue
         packet_path = bundle_dir / "state-packet.v1.json"
         patch_path = bundle_dir / "patch.diff"
         judge_path = bundle_dir / "judge.json"
+        if packet_path.is_symlink() or judge_path.is_symlink():
+            continue
         if not (packet_path.is_file() and patch_path.is_file()):
             continue
         packet = _load_json(packet_path)

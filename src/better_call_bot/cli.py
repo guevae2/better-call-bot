@@ -1322,18 +1322,18 @@ def _cmd_review(args: argparse.Namespace) -> int:
         _p_root, bundle_dir = bundler._resolve_contained_bundle_dir(
             p_dir, args.show, label="proposal_id", must_exist=True
         )
-        packet_path = bundle_dir / "state-packet.v1.json"
-        if not packet_path.is_file():
+        packet_raw = bundler._read_contained_bundle_text(bundle_dir, "state-packet.v1.json")
+        if packet_raw is None:
             print(f"Error: proposal '{args.show}' is missing state-packet.v1.json.", file=sys.stderr)
             return 1
-        judge_path = bundle_dir / "judge.json"
-        oracle_path = bundle_dir / "oracle.json"
-        summary_path = bundle_dir / "summary.md"
+        judge_raw = bundler._read_contained_bundle_text(bundle_dir, "judge.json")
+        oracle_raw = bundler._read_contained_bundle_text(bundle_dir, "oracle.json")
+        summary_raw = bundler._read_contained_bundle_text(bundle_dir, "summary.md")
         data = {
-            "state_packet": json.loads(packet_path.read_text(encoding="utf-8")),
-            "judge": json.loads(judge_path.read_text(encoding="utf-8")) if judge_path.is_file() else None,
-            "oracle": json.loads(oracle_path.read_text(encoding="utf-8")) if oracle_path.is_file() else None,
-            "summary": summary_path.read_text(encoding="utf-8") if summary_path.is_file() else "",
+            "state_packet": json.loads(packet_raw),
+            "judge": json.loads(judge_raw) if judge_raw is not None else None,
+            "oracle": json.loads(oracle_raw) if oracle_raw is not None else None,
+            "summary": summary_raw if summary_raw is not None else "",
         }
         print(json.dumps(data, indent=2))
         return 0

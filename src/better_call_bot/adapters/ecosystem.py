@@ -450,10 +450,22 @@ class GoogleEcosystemAdapter:
         workspaces: list[dict[str, Any]] = []
 
         for target in targets:
-            state = actions.get_dashboard_state(
-                repo_path=target.repo_path,
-                run_conflict_tagger=run_conflict_tagger,
-            )
+            try:
+                state = actions.get_dashboard_state(
+                    repo_path=target.repo_path,
+                    run_conflict_tagger=run_conflict_tagger,
+                )
+            except (actions.ActionError, OSError, ValueError) as exc:
+                exceptions.append(
+                    {
+                        "kind": "source_unavailable",
+                        "source": str(target.repo_path),
+                        "workspace_slug": target.slug,
+                        "repo_path": str(target.repo_path),
+                        "detail": str(exc),
+                    }
+                )
+                continue
             for prop in state["proposals"]:
                 annotated = dict(prop)
                 annotated["workspace_slug"] = target.slug

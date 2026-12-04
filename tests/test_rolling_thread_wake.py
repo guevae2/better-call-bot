@@ -378,6 +378,24 @@ def test_extract_conversation_id_json_variants_and_uuid_fallback() -> None:
     assert watcher.extract_conversation_id("") is None
     assert watcher.extract_conversation_id("OK done without any id") is None
 
+    # Non-UUID IDs in response.conversationMetadata, top-level conversationMetadata, and metadata
+    assert (
+        watcher.extract_conversation_id(
+            json.dumps({"response": {"conversationMetadata": {"conversationId": "conv-12345678"}}})
+        )
+        == "conv-12345678"
+    )
+    assert (
+        watcher.extract_conversation_id(
+            json.dumps({"conversationMetadata": {"conversationId": "conv-top-87654321"}})
+        )
+        == "conv-top-87654321"
+    )
+    assert (
+        watcher.extract_conversation_id(json.dumps({"metadata": {"conversationId": "conv-meta-9999"}}))
+        == "conv-meta-9999"
+    )
+
 
 def test_invoke_agentapi_wake_unparsed_stdout_logs_ledger_without_crashing_or_double_wake(
     tmp_path: Path,

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
 import importlib
@@ -198,6 +199,8 @@ def read_json_locked(
     """Read JSON from `path` under `AtomicFileLock`, returning `default` if missing."""
     target = Path(path)
     with AtomicFileLock(target, timeout_seconds=timeout_seconds):
+        if target.is_symlink():
+            raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if not target.exists():
             return default() if callable(default) else default
         text = target.read_text(encoding="utf-8")
@@ -216,6 +219,8 @@ def update_json_locked(
     """Atomically read-modify-write JSON state at `path` under `AtomicFileLock`."""
     target = Path(path)
     with AtomicFileLock(target, timeout_seconds=timeout_seconds):
+        if target.is_symlink():
+            raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if target.exists():
             raw = target.read_text(encoding="utf-8")
             current = json.loads(raw) if raw.strip() else default_factory()
@@ -387,8 +392,17 @@ class ProcessLeaseRegistry:
         self.ttl_seconds = float(ttl_seconds)
         self._is_alive = is_alive_fn or is_pid_alive
         self._get_start_time = get_start_time_fn or get_process_start_time
+        self._lock = AtomicFileLock(self.leases_path)
+
+    @contextmanager
+    def locked(self) -> Iterator[ProcessLeaseRegistry]:
+        """Hold the reentrant registry `AtomicFileLock` across compound lease/worktree checks."""
+        with self._lock:
+            yield self
 
     def _load_unlocked(self) -> dict[str, Any]:
+        if self.leases_path.is_symlink():
+            raise LockError(f"Refusing to follow symlink lease registry '{self.leases_path}'.")
         if not self.leases_path.exists():
             return {"version": 1, "leases": {}}
         raw = self.leases_path.read_text(encoding="utf-8")
@@ -418,7 +432,7 @@ class ProcessLeaseRegistry:
         """Acquire `lease_id`, reclaiming any stale lease first or raising `LeaseConflictError`."""
         owner_pid = os.getpid() if pid is None else int(pid)
         start_time = self._get_start_time(owner_pid)
-        with AtomicFileLock(self.leases_path):
+        with self._lock:
             now_ts = time.time() if now is None else float(now)
             record = LeaseRecord(
                 lease_id=lease_id,
@@ -445,7 +459,7 @@ class ProcessLeaseRegistry:
 
     def release(self, lease_id: str) -> bool:
         """Release `lease_id` if present. Returns True if a lease was removed."""
-        with AtomicFileLock(self.leases_path):
+        with self._lock:
             state = self._load_unlocked()
             leases: dict[str, Any] = state["leases"]
             if lease_id not in leases:
@@ -457,7 +471,7 @@ class ProcessLeaseRegistry:
     def reclaim_stale(self, *, now: float | None = None) -> list[LeaseRecord]:
         """Remove and return all expired or dead-PID leases."""
         reclaimed: list[LeaseRecord] = []
-        with AtomicFileLock(self.leases_path):
+        with self._lock:
             now_ts = time.time() if now is None else float(now)
             state = self._load_unlocked()
             leases: dict[str, Any] = state["leases"]
@@ -484,7 +498,8 @@ class ProcessLeaseRegistry:
 
     def list_active(self) -> list[LeaseRecord]:
         """Return currently recorded leases without mutating disk state."""
-        state = read_json_locked(self.leases_path, default=lambda: {"version": 1, "leases": {}})
+        with self._lock:
+            state = self._load_unlocked()
         leases = state.get("leases") if isinstance(state, Mapping) else {}
         if not isinstance(leases, Mapping):
             return []

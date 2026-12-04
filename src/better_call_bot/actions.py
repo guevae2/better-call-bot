@@ -685,6 +685,7 @@ def _scan_bots_and_exceptions(
                 }
             bots_by_key[target_key].update(
                 {
+                    "enabled": bool(bots_by_key[target_key]["enabled"] and spec.enabled),
                     "name": spec.name,
                     "role": spec.role,
                     "mode": spec.mode,
@@ -1990,6 +1991,27 @@ def toggle_bot(
             return {"error": str(exc)}
 
     flag = bool(enabled)
+    if flag:
+        bot_name = cleaned_key.rsplit("::", 1)[-1]
+        bots_dir = repo_root / ".bots"
+        if bots_dir.is_symlink():
+            return {"error": "Invalid .bots directory: symlink is forbidden."}
+        if BOT_NAME_RE.match(bot_name):
+            manifest_path = bots_dir / f"{bot_name}.md"
+            if manifest_path.exists() or manifest_path.is_symlink():
+                try:
+                    spec = load_bot_spec(manifest_path, bots_dir)
+                except (BotSpecError, OSError) as exc:
+                    return {
+                        "error": f"Cannot enable '{bot_name}': invalid manifest .bots/{bot_name}.md ({exc})."
+                    }
+                if not spec.enabled:
+                    return {
+                        "error": (
+                            f"Bot '{bot_name}' has enabled: false in .bots/{bot_name}.md; "
+                            "use Configure (upsert_bot) to enable it."
+                        )
+                    }
 
     def _toggle(state: Any) -> dict[str, Any]:
         if not isinstance(state, dict):

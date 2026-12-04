@@ -1120,3 +1120,52 @@ def test_isolation_ci_workflow_schema_and_security_gates() -> None:
     assert "node ui/build.mjs --check" in raw_ci
     assert "pytest" in raw_ci
     assert "bcb doctor" in raw_ci
+
+
+def test_aggregate_state_and_status_all_repos_isolate_symlink_bcb_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_ok = tmp_path / "agg-ok"
+    repo_bad = tmp_path / "agg-bad"
+    outside_bcb = tmp_path / "outside-bcb"
+    outside_bcb.mkdir()
+    _init_git_repo(repo_ok)
+    _init_git_repo(repo_bad)
+    _create_verified_bundle(
+        repo_ok, "prop-ok-1", "bot/bug-hunter/fix-ok-1", "def add(a, b):\n    return int(a) + int(b)\n"
+    )
+    (repo_bad / ".bcb").symlink_to(outside_bcb)
+
+    reg = tmp_path / "projects.json"
+    reg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "projects": {
+                    "agg-ok": {"project": "Agg OK", "tag": "AO", "repo": str(repo_ok)},
+                    "agg-bad": {"project": "Agg Bad", "tag": "AB", "repo": str(repo_bad)},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ECOSYSTEM_REGISTRY_PATH", str(reg))
+
+    adapter = GoogleEcosystemAdapter(repo_ok, registry_path=reg)
+    agg = adapter.aggregate_state(run_conflict_tagger=False)
+    assert [p["proposal_id"] for p in agg["proposals"]] == ["prop-ok-1"]
+    assert [w["slug"] for w in agg["workspaces"]] == ["agg-ok"]
+    assert any(
+        e["kind"] == "source_unavailable"
+        and e.get("workspace_slug") == "agg-bad"
+        and "symlink" in e["detail"]
+        for e in agg["exceptions"]
+    )
+
+    capsys.readouterr()
+    assert cli.main(["status", "--repo", str(repo_ok), "--adapter", "ecosystem", "--all-repos", "--json"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert [p["proposal_id"] for p in cli_out["pending_proposals"]] == ["prop-ok-1"]
+    assert any(e.get("workspace_slug") == "agg-bad" for e in cli_out["exceptions"])

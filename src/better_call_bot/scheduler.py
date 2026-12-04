@@ -115,49 +115,70 @@ def validate_cron_expression(cron: str) -> tuple[str, str, str, str, str]:
     return minute, hour, dom, month, dow
 
 
+def _systemd_dow_spec(field_str: str) -> str | None:
+    """Convert a POSIX cron day-of-week field to systemd OnCalendar weekday spec, or None for all days."""
+    expanded = _expand_cron_values(field_str, 0, 7, is_dow=True)
+    if expanded is None:
+        return None
+    # Systemd orders weekdays Mon..Sun (1..7); map POSIX Sunday (0) -> 7.
+    systemd_days = sorted({7 if v == 0 else v for v in expanded})
+    if len(systemd_days) == 7:
+        return None
+    ranges: list[str] = []
+    start = prev = systemd_days[0]
+    for day in systemd_days[1:]:
+        if day == prev + 1:
+            prev = day
+        else:
+            if prev - start >= 2:
+                ranges.append(f"{_DOW_NAMES[start]}..{_DOW_NAMES[prev]}")
+            elif prev > start:
+                ranges.append(f"{_DOW_NAMES[start]},{_DOW_NAMES[prev]}")
+            else:
+                ranges.append(_DOW_NAMES[start])
+            start = prev = day
+    if prev - start >= 2:
+        ranges.append(f"{_DOW_NAMES[start]}..{_DOW_NAMES[prev]}")
+    elif prev > start:
+        ranges.append(f"{_DOW_NAMES[start]},{_DOW_NAMES[prev]}")
+    else:
+        ranges.append(_DOW_NAMES[start])
+    return ",".join(ranges)
+
+
 def _systemd_field(field_str: str, min_val: int, *, pad: int = 2, is_dow: bool = False) -> str:
+    if is_dow:
+        dow_spec = _systemd_dow_spec(field_str)
+        return "*" if dow_spec is None else dow_spec
     out: list[str] = []
     for tok in field_str.split(","):
         if tok == "*":
             out.append("*")
         elif tok.startswith("*/"):
             step = int(tok[2:])
-            if is_dow:
-                vals = [_DOW_NAMES[v] for v in range(min_val, 7, step)]
-                out.append(",".join(vals))
-            else:
-                base = f"{min_val:0{pad}d}" if pad > 1 else str(min_val)
-                out.append(f"{base}/{step}")
+            base = f"{min_val:0{pad}d}" if pad > 1 else str(min_val)
+            out.append(f"{base}/{step}")
         elif "/" in tok:
             rng, step_s = tok.split("/", 1)
             step = int(step_s)
             if "-" in rng:
                 a_s, b_s = rng.split("-", 1)
                 a, b = int(a_s), int(b_s)
-                if is_dow:
-                    out.append(",".join(_DOW_NAMES[v] for v in range(a, b + 1, step)))
-                else:
-                    a_fmt = f"{a:0{pad}d}" if pad > 1 else str(a)
-                    b_fmt = f"{b:0{pad}d}" if pad > 1 else str(b)
-                    out.append(f"{a_fmt}..{b_fmt}/{step}")
+                a_fmt = f"{a:0{pad}d}" if pad > 1 else str(a)
+                b_fmt = f"{b:0{pad}d}" if pad > 1 else str(b)
+                out.append(f"{a_fmt}..{b_fmt}/{step}")
             else:
                 a = int(rng)
-                out.append(_DOW_NAMES[a] if is_dow else (f"{a:0{pad}d}/{step}" if pad > 1 else f"{a}/{step}"))
+                out.append(f"{a:0{pad}d}/{step}" if pad > 1 else f"{a}/{step}")
         elif "-" in tok:
             a_s, b_s = tok.split("-", 1)
             a, b = int(a_s), int(b_s)
-            if is_dow:
-                out.append(f"{_DOW_NAMES[a]}..{_DOW_NAMES[b]}")
-            else:
-                a_fmt = f"{a:0{pad}d}" if pad > 1 else str(a)
-                b_fmt = f"{b:0{pad}d}" if pad > 1 else str(b)
-                out.append(f"{a_fmt}..{b_fmt}")
+            a_fmt = f"{a:0{pad}d}" if pad > 1 else str(a)
+            b_fmt = f"{b:0{pad}d}" if pad > 1 else str(b)
+            out.append(f"{a_fmt}..{b_fmt}")
         else:
             v = int(tok)
-            if is_dow:
-                out.append(_DOW_NAMES[v])
-            else:
-                out.append(f"{v:0{pad}d}" if pad > 1 else str(v))
+            out.append(f"{v:0{pad}d}" if pad > 1 else str(v))
     return ",".join(out)
 
 
@@ -168,8 +189,8 @@ def _cron_to_systemd_calendar(cron: str) -> str:
     mo = _systemd_field(month, 1, pad=2)
     d = _systemd_field(dom, 1, pad=2)
     date_part = f"*-{mo}-{d}"
-    if dow != "*":
-        dow_part = _systemd_field(dow, 0, pad=1, is_dow=True)
+    dow_part = _systemd_dow_spec(dow)
+    if dow_part is not None:
         return f"{dow_part} {date_part} {h}:{m}:00"
     return f"{date_part} {h}:{m}:00"
 

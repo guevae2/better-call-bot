@@ -9,7 +9,9 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 
@@ -432,41 +434,161 @@ def check_deleted_files(worktree_path: str | Path, base_sha: str = "HEAD") -> li
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _validate_regression_target(target: str) -> tuple[str, str]:
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Regression test target must be a non-empty string.")
+    cleaned = target.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Regression test target must not contain control characters.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"Regression test target '{cleaned}' must not start with '-'.")
+    file_part = cleaned.split("::", 1)[0]
+    if not file_part or file_part.startswith("-"):
+        raise ValueError(f"Invalid regression test target '{cleaned}'.")
+    p = PurePosixPath(file_part.replace("\\", "/"))
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Regression test target '{cleaned}' must be repo-relative without '..'.")
+    return cleaned, file_part
+
+
+def _has_symlink_ancestor_or_escape(root_real: Path, rel_path: str) -> bool:
+    """Return True if any path segment under `root_real` is a symlink or escapes `root_real`."""
+    cur = root_real
+    for part in PurePosixPath(rel_path.replace("\\", "/")).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    try:
+        Path(os.path.realpath(cur)).relative_to(root_real)
+    except ValueError:
+        return True
+    return False
+
+
+def _run_r2g_base_check(
+    base_dir: Path,
+    patched_dir: Path,
+    test_command: Sequence[str],
+    targets: list[tuple[str, str]],
+    *,
+    allow_test_edit: bool,
+    timeout_seconds: float,
+) -> subprocess.CompletedProcess[str] | None:
+    cmd = [*test_command, *(t for t, _ in targets)]
+    overlay_files: list[str] = []
+    for _full, file_part in targets:
+        if _has_symlink_ancestor_or_escape(patched_dir, file_part):
+            return None
+        if _has_symlink_ancestor_or_escape(base_dir, file_part):
+            return None
+        p_real = Path(os.path.realpath(patched_dir / file_part))
+        if not p_real.exists():
+            return None
+        if p_real.is_file():
+            b_file = base_dir / file_part
+            needs_overlay = not b_file.exists()
+            if not needs_overlay:
+                if not b_file.is_file():
+                    return None
+                needs_overlay = p_real.read_bytes() != b_file.read_bytes()
+            if needs_overlay:
+                if not _is_named_test_file(PurePosixPath(file_part.replace("\\", "/"))):
+                    return None
+                if file_part not in overlay_files:
+                    overlay_files.append(file_part)
+
+    if not overlay_files:
+        return subprocess.run(
+            cmd,
+            cwd=base_dir,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=timeout_seconds,
+            check=False,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="bcb-r2g-base-") as tmp_root:
+        tmp_base = Path(tmp_root) / "base"
+        shutil.copytree(
+            base_dir,
+            tmp_base,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".bcb", ".bot-proposals"),
+        )
+        tmp_base_real = Path(os.path.realpath(tmp_base))
+        for rel_file in overlay_files:
+            if _has_symlink_ancestor_or_escape(tmp_base_real, rel_file):
+                return None
+            dest = tmp_base_real / rel_file
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if _has_symlink_ancestor_or_escape(tmp_base_real, rel_file):
+                return None
+            shutil.copy2(patched_dir / rel_file, dest)
+        immutable_ok, _mutated = verify_test_immutability(
+            base_dir, tmp_base, allow_test_edit=allow_test_edit
+        )
+        if not immutable_ok:
+            return None
+        return subprocess.run(
+            cmd,
+            cwd=tmp_base,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=timeout_seconds,
+            check=False,
+        )
+
+
 def verify_red_to_green(
     base_worktree: str | Path,
     patched_worktree: str | Path,
     test_command: Sequence[str],
     regression_tests: Sequence[str],
     *,
+    allow_test_edit: bool = False,
     timeout_seconds: float = 120.0,
 ) -> bool:
     """Verify `regression_tests` fail on `base_worktree` and pass on `patched_worktree`."""
     if not test_command or not regression_tests:
         return False
-    cmd = [*test_command, *regression_tests]
     try:
-        base_proc = subprocess.run(
-            cmd,
-            cwd=Path(base_worktree),
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=timeout_seconds,
-            check=False,
+        targets = [_validate_regression_target(rt) for rt in regression_tests]
+    except ValueError:
+        return False
+
+    base_dir = Path(os.path.realpath(base_worktree))
+    patched_dir = Path(os.path.realpath(patched_worktree))
+    cmd = [*test_command, *(t for t, _ in targets)]
+    try:
+        base_proc = _run_r2g_base_check(
+            base_dir,
+            patched_dir,
+            test_command,
+            targets,
+            allow_test_edit=allow_test_edit,
+            timeout_seconds=timeout_seconds,
         )
-        if base_proc.returncode == 0:
+        if base_proc is None or base_proc.returncode in (0, 3, 4, 5):
             return False
 
         patched_proc = subprocess.run(
             cmd,
-            cwd=Path(patched_worktree),
+            cwd=patched_dir,
             capture_output=True,
             text=True,
             shell=False,
             timeout=timeout_seconds,
             check=False,
         )
-        return patched_proc.returncode == 0
+        if patched_proc.returncode != 0:
+            return False
+        if any("pytest" in str(tok).lower() for tok in test_command):
+            passed_p, _, _, _ = parse_pytest_output(patched_proc.stdout, patched_proc.stderr)
+            if passed_p <= 0:
+                return False
+        return True
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -582,46 +704,53 @@ def run_oracle(
     passed_count = 0
     failed_count = 0
     exit_code = 1
-    try:
-        test_proc = subprocess.run(
-            list(cmd_tuple),
-            cwd=wt,
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        exit_code = test_proc.returncode
-        passed_count, failed_count, parsed_test_id, parsed_err_class = parse_pytest_output(
-            test_proc.stdout, test_proc.stderr
-        )
-        if exit_code != 0:
-            failed_step = failed_step or "test_command"
-            primary_test_id = parsed_test_id or "suite"
-            error_class = parsed_err_class or f"ExitCode{exit_code}"
-            reasons.append(f"test_command_exit_{exit_code}")
-            stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
-        elif passed_count == 0:
+    if not cmd_tuple:
+        failed_step = failed_step or "test_command"
+        primary_test_id = "suite"
+        error_class = error_class or "EmptyTestCommand"
+        reasons.append("empty_test_command")
+        stderr_excerpt = "test_command must be a non-empty command sequence"
+    else:
+        try:
+            test_proc = subprocess.run(
+                list(cmd_tuple),
+                cwd=wt,
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            exit_code = test_proc.returncode
+            passed_count, failed_count, parsed_test_id, parsed_err_class = parse_pytest_output(
+                test_proc.stdout, test_proc.stderr
+            )
+            if exit_code != 0:
+                failed_step = failed_step or "test_command"
+                primary_test_id = parsed_test_id or "suite"
+                error_class = parsed_err_class or f"ExitCode{exit_code}"
+                reasons.append(f"test_command_exit_{exit_code}")
+                stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
+            elif passed_count == 0:
+                failed_step = failed_step or "test_command"
+                primary_test_id = "suite"
+                error_class = error_class or "ZeroTestsPassed"
+                reasons.append("zero_tests_passed")
+                stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
+        except subprocess.TimeoutExpired:
+            exit_code = 124
             failed_step = failed_step or "test_command"
             primary_test_id = "suite"
-            error_class = error_class or "ZeroTestsPassed"
-            reasons.append("zero_tests_passed")
-            stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
-    except subprocess.TimeoutExpired:
-        exit_code = 124
-        failed_step = failed_step or "test_command"
-        primary_test_id = "suite"
-        error_class = "TimeoutExpired"
-        reasons.append("test_command_timeout")
-        stderr_excerpt = "test_command_timeout"
-    except OSError as exc:
-        exit_code = 127
-        failed_step = failed_step or "test_command"
-        primary_test_id = "suite"
-        error_class = type(exc).__name__
-        reasons.append(f"test_command_os_error:{exc}")
-        stderr_excerpt = str(exc)[-2000:]
+            error_class = "TimeoutExpired"
+            reasons.append("test_command_timeout")
+            stderr_excerpt = "test_command_timeout"
+        except OSError as exc:
+            exit_code = 127
+            failed_step = failed_step or "test_command"
+            primary_test_id = "suite"
+            error_class = type(exc).__name__
+            reasons.append(f"test_command_os_error:{exc}")
+            stderr_excerpt = str(exc)[-2000:]
 
     red_to_green_verified = False
     if base_worktree_for_r2g is not None and regression_tests:
@@ -630,6 +759,7 @@ def run_oracle(
             wt,
             cmd_tuple,
             regression_tests,
+            allow_test_edit=allow_test_edit,
             timeout_seconds=timeout_seconds,
         )
         if not red_to_green_verified:

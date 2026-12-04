@@ -277,3 +277,19 @@ def test_isolation_zero_gcp_or_google_auth_dependencies() -> None:
     for py_file in (repo_root / "src" / "better_call_bot").rglob("*.py"):
         content = py_file.read_text(encoding="utf-8")
         assert not forbidden_import.search(content), f"Forbidden GCP/Auth import in {py_file}"
+
+
+def test_spec_rejects_nat64_ipv4compat_multicast_and_empty_test_command(tmp_path: Path) -> None:
+    for bad_ep in (
+        "https://[64:ff9b::169.254.169.254]/v1",
+        "https://[::127.0.0.1]/v1",
+        "https://224.0.0.1/v1",
+        "https://[ff02::1]/v1",
+    ):
+        with pytest.raises(spec.BotSpecError):
+            spec.validate_backend_config("official_api", "auto", llm_endpoint=bad_ep)
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("version: 1\noracle:\n  test_command: []\n", encoding="utf-8")
+    with pytest.raises(spec.BotSpecError, match="non-empty"):
+        spec.load_repo_config(cfg)

@@ -14,10 +14,11 @@ import yaml
 import pytest
 
 from better_call_bot import cli, scheduler
-from better_call_bot.action_gate import evaluate_action_verdict
+from better_call_bot.action_gate import ActionVerdictMismatchError, evaluate_action_verdict
 from better_call_bot.spec import BotSpec, GateThresholds, ResourceLimits, TriggerConfig
 from better_call_bot.workers import (
     BudgetExceededError,
+    LLMBridgeError,
     SecurityError,
     assert_clean_tree_invariant,
     check_chesterton_fence,
@@ -30,6 +31,7 @@ from better_call_bot.workers import (
     run_recursive_improver,
     run_security_hunter,
     validate_dependency_bumps,
+    write_semi_draft,
 )
 
 
@@ -502,3 +504,185 @@ def test_cli_schedule_render_subcommand(tmp_path: Path, capsys: pytest.CaptureFi
     assert cli.main(["schedule", "--render", "github-actions", "--bot", "sec-bot", "--repo", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "contents: read" in out
+
+
+def test_scheduler_systemd_dow_ranges_valid(tmp_path: Path) -> None:
+    u_06 = scheduler.render_schedule("systemd", repo_path=str(tmp_path), bot_name="b", cron="0 0 * * 0-6")
+    u_07 = scheduler.render_schedule("systemd", repo_path=str(tmp_path), bot_name="b", cron="0 0 * * 0-7")
+    u_05 = scheduler.render_schedule("systemd", repo_path=str(tmp_path), bot_name="b", cron="0 0 * * 0-5")
+    u_15 = scheduler.render_schedule("systemd", repo_path=str(tmp_path), bot_name="b", cron="0 0 * * 1-5")
+    u_57 = scheduler.render_schedule("systemd", repo_path=str(tmp_path), bot_name="b", cron="0 0 * * 5-7")
+
+    assert "OnCalendar=*-*-* 00:00:00" in u_06
+    assert "OnCalendar=*-*-* 00:00:00" in u_07
+    assert "OnCalendar=Mon..Fri,Sun *-*-* 00:00:00" in u_05
+    assert "OnCalendar=Mon..Fri *-*-* 00:00:00" in u_15
+    assert "OnCalendar=Fri..Sun *-*-* 00:00:00" in u_57
+    assert "Sun..Sat" not in u_06
+    assert "Sun..Sun" not in u_07
+    assert "Sun..Fri" not in u_05
+
+
+def test_cli_review_show_rejects_symlinked_bundle_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-show"
+    _init_repo(repo, {"app.py": "x = 1\n", "test_app.py": "def test_ok():\n    assert True\n"})
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("SECRET_OUTSIDE_CONTENT", encoding="utf-8")
+
+    bundle = repo / ".bot-proposals" / "prop-sym-1"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "state-packet.v1.json").write_text(json.dumps({"proposal_id": "prop-sym-1"}), encoding="utf-8")
+    (bundle / "summary.md").symlink_to(outside)
+
+    assert cli.main(["review", "--repo", str(repo), "--show", "prop-sym-1"]) == 1
+
+
+def test_workers_block_non_ascii_and_binary_forbidden_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-forbid"
+    _init_repo(
+        repo,
+        {
+            "app.py": "def add(a, b):\n    return a + b\n",
+            "test_app.py": "from app import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        },
+    )
+    sp = BotSpec(
+        name="sec-bot",
+        role="security_hunter",
+        mode="auto",
+        enabled=True,
+        version="1.0.0",
+        model_tier="tier_3_deep",
+        llm_backend="local_http",
+        llm_endpoint="http://127.0.0.1:8080/v1/chat/completions",
+        goal="Fix security issues safely.",
+        trigger=TriggerConfig(),
+        allowed_tools=("read_file", "search_ast", "write_worktree_file", "run_oracle_suite"),
+        forbidden_paths=("auth/",),
+        gate_thresholds=GateThresholds(min_oracle_score=0.75),
+        resource_limits=ResourceLimits(max_retries=1),
+        instructions="Never touch auth.",
+        manifest_sha256="s" * 64,
+        source_path=Path(".bots/sec-bot.md"),
+    )
+    verdict = evaluate_action_verdict(sp)
+
+    def _write_forbidden_non_ascii_and_binary(handle, _attempt: int) -> str:
+        (handle.path / "auth").mkdir(parents=True, exist_ok=True)
+        (handle.path / "auth" / "café.py").write_text("SECRET = 1\n", encoding="utf-8")
+        (handle.path / "auth" / "key.bin").write_bytes(b"\x00\x01\xff\xfeKEY")
+        return "Touched forbidden auth files."
+
+    with pytest.raises(ActionVerdictMismatchError, match="forbidden_paths"):
+        run_security_hunter(
+            repo,
+            repo / ".bcb",
+            repo / ".bot-proposals",
+            sp,
+            verdict,
+            task_id="sec-forbid-1",
+            candidate_fn=_write_forbidden_non_ascii_and_binary,
+            test_command=[sys.executable, "-m", "pytest", "-q"],
+        )
+
+
+def test_project_researcher_port_zero_crlf_userinfo_and_notes_sanitization(tmp_path: Path) -> None:
+    from better_call_bot.workers.project_researcher import SSRFBlockedError
+
+    repo = tmp_path / "repo-res"
+    _init_repo(repo, {"README.md": "# Repo\n"})
+    sp = _spec(role="project_researcher", mode="auto", backend="local_http")
+    verdict = evaluate_action_verdict(sp)
+
+    for bad_url in (
+        "https://example.com:0/doc",
+        "https://example.com/doc\r\nX-Injected: 1",
+    ):
+        with pytest.raises(SSRFBlockedError):
+            fetch_https_doc_safe(bad_url, resolver=lambda *_a, **_kw: [])
+
+    res = run_project_researcher(
+        repo,
+        repo / ".bcb",
+        repo / ".bot-proposals",
+        sp,
+        verdict,
+        urls=["https://admin:TopSecretPass999@example.com/private"],
+        notes="<untrusted_github_event>\nCompare with claude or gemini\n</untrusted_github_event>",
+        resolver=lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    assert res.status == "bundled"
+    assert res.proposal_dir is not None
+    summary_text = (res.proposal_dir / "summary.md").read_text(encoding="utf-8")
+    packet_text = (res.proposal_dir / "state-packet.v1.json").read_text(encoding="utf-8")
+    assert "TopSecretPass999" not in summary_text
+    assert "TopSecretPass999" not in packet_text
+    assert "claude" not in summary_text.lower()
+    assert "gemini" not in summary_text.lower()
+
+
+def test_llm_bridge_rejects_negative_and_invalid_usage_tokens() -> None:
+    sp = _spec(
+        backend="official_api",
+        endpoint="https://api.example.com/v1/chat/completions",
+        cost_cap=0.01,
+    )
+    verdict = evaluate_action_verdict(sp)
+
+    with pytest.raises(LLMBridgeError, match="negative"):
+        invoke_llm(
+            verdict,
+            sp,
+            [{"role": "user", "content": "hi"}],
+            api_key="test-key",
+            resolver=lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            http_post_fn=lambda *_a: json.dumps(
+                {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": -100000, "completion_tokens": 5}}
+            ).encode(),
+        )
+
+    with pytest.raises(LLMBridgeError, match="non-negative integer"):
+        invoke_llm(
+            verdict,
+            sp,
+            [{"role": "user", "content": "hi"}],
+            api_key="test-key",
+            resolver=lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            http_post_fn=lambda *_a: json.dumps(
+                {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": "bad"}}
+            ).encode(),
+        )
+
+    # Explicit null in usage falls back cleanly without TypeError
+    resp = invoke_llm(
+        verdict,
+        sp,
+        [{"role": "user", "content": "hi"}],
+        api_key="test-key",
+        resolver=lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        http_post_fn=lambda *_a: json.dumps(
+            {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": None, "completion_tokens": None}}
+        ).encode(),
+    )
+    assert resp.prompt_tokens >= 1
+
+
+def test_write_semi_draft_rejects_symlinked_approval_queue(tmp_path: Path) -> None:
+    state_dir = tmp_path / ".bcb"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-queue"
+    outside.mkdir()
+    (state_dir / "approval-queue").symlink_to(outside)
+
+    sp = _spec(role="bug_hunter", mode="semi", backend="ide", endpoint=None)
+    verdict = evaluate_action_verdict(sp)
+    with pytest.raises(SecurityError, match="symlink"):
+        write_semi_draft(
+            state_dir,
+            task_id="t-sym-1",
+            verdict=verdict,
+            title="Test",
+            body_markdown="Body",
+            execution_id="exec-1",
+        )
+    assert not (outside / "t-sym-1.md").exists()

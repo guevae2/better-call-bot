@@ -145,13 +145,72 @@ def write_semi_draft(
         f"{body_markdown.strip()}\n"
     )
     validate_artifact("inbox", content)
-    queue_dir = Path(os.path.realpath(state_dir)) / "approval-queue"
+    state_real = Path(os.path.realpath(state_dir))
+    raw_queue_dir = Path(state_dir) / "approval-queue"
+    if raw_queue_dir.is_symlink():
+        raise SecurityError(f"Approval queue directory '{raw_queue_dir}' must not be a symlink.")
+    queue_dir = state_real / "approval-queue"
+    if queue_dir.is_symlink():
+        raise SecurityError(f"Approval queue directory '{queue_dir}' must not be a symlink.")
     queue_dir.mkdir(parents=True, exist_ok=True)
+    if Path(os.path.realpath(queue_dir)) != queue_dir:
+        raise SecurityError(f"Approval queue directory '{queue_dir}' escapes '{state_real}'.")
     draft_path = queue_dir / f"{safe_task_id}.md"
     if draft_path.is_symlink():
         raise SecurityError(f"Draft path '{draft_path}' must not be a symlink.")
     _resolve_contained_bundle_dir(queue_dir, f"{safe_task_id}.md", label="draft_filename")
     return _atomic_write_text(draft_path, content)
+
+
+def extract_worktree_changed_files(worktree_path: str | Path, base_sha: str) -> tuple[str, ...]:
+    """Authoritatively list all committed or uncommitted touched paths in `worktree_path` vs `base_sha`."""
+    wt = Path(worktree_path)
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel: str) -> None:
+        cleaned = rel.strip("\x00")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            files.append(cleaned)
+
+    diff_proc = subprocess.run(
+        ["git", "diff", "--name-only", "-z", base_sha, "HEAD", "--"],
+        cwd=wt,
+        capture_output=True,
+        shell=False,
+        check=False,
+    )
+    if diff_proc.returncode == 0 and diff_proc.stdout:
+        for chunk in diff_proc.stdout.split(b"\x00"):
+            if chunk:
+                _add(chunk.decode("utf-8", errors="surrogateescape"))
+
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=wt,
+        capture_output=True,
+        shell=False,
+        check=False,
+    )
+    if status_proc.returncode == 0 and status_proc.stdout:
+        parts = status_proc.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(parts):
+            entry = parts[idx]
+            idx += 1
+            if not entry or len(entry) < 4:
+                continue
+            status_code = entry[:2]
+            rel_bytes = entry[3:]
+            _add(rel_bytes.decode("utf-8", errors="surrogateescape"))
+            if status_code[:1] in (b"R", b"C") and idx < len(parts):
+                extra = parts[idx]
+                idx += 1
+                if extra:
+                    _add(extra.decode("utf-8", errors="surrogateescape"))
+
+    return tuple(files)
 
 
 def commit_worktree_changes(worktree_path: str | Path, message: str) -> bool:

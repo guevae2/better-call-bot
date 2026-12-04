@@ -666,12 +666,19 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     }
   }
 
+  function effectiveFilterRole(): string {
+    const f = s.uiState.filter_role || "all";
+    if (f === "all") return "all";
+    return s.proposals.some((p) => p.role === f) ? f : "all";
+  }
+
   function applyDashboardPayload(payload: DashboardStateResponse, requestedRepo?: string): void {
     s.repoPath = payload.repo_path || requestedRepo || "";
     s.proposals = Array.isArray(payload.proposals) ? payload.proposals : [];
     s.exceptions = Array.isArray(payload.exceptions) ? payload.exceptions : [];
     s.bots = Array.isArray(payload.bots) ? payload.bots : [];
     if (payload.repo_config) s.repoConfig = payload.repo_config;
+    s.uiState.filter_role = effectiveFilterRole();
   }
 
   async function pollFleetOnce(): Promise<void> {
@@ -802,6 +809,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
             expanded_id: serverUi?.expanded_id ?? null,
             filter_role: serverUi?.filter_role || "all",
           };
+          s.uiState.filter_role = effectiveFilterRole();
           if (explicitRepo || explicitTab) persistUiState(true);
         }
         if (s.uiState.active_tab === "history") void loadAuditLog(true);
@@ -1092,12 +1100,15 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     const roles = new Set<string>();
     for (const p of s.proposals) if (p.role) roles.add(p.role);
 
+    const activeFilter = effectiveFilterRole();
+    if (s.uiState.filter_role !== activeFilter) s.uiState.filter_role = activeFilter;
+
     const filterSelect = el(
       "select",
       {
         className: "bcb-select",
         ariaLabel: "Filter proposals by role",
-        value: s.uiState.filter_role,
+        value: activeFilter,
         onChange: (event) => {
           s.uiState.filter_role = (event.target as HTMLSelectElement).value || "all";
           persistUiState(false);
@@ -1109,7 +1120,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         .sort()
         .map((role) => el("option", { value: role }, role)),
     );
-    filterSelect.value = roles.has(s.uiState.filter_role) ? s.uiState.filter_role : "all";
+    filterSelect.value = activeFilter;
 
     const controls: HTMLElement[] = [
       filterSelect,
@@ -1438,7 +1449,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function renderMorningReview(): HTMLElement {
     if (s.loading) return renderSkeletons();
-    const filter = s.uiState.filter_role;
+    const filter = effectiveFilterRole();
     const sorted = sortProposals(s.proposals).filter((p) => !filter || filter === "all" || p.role === filter);
     if (sorted.length === 0) {
       return el(

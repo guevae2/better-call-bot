@@ -544,14 +544,19 @@ def extract_conversation_id(stdout: str) -> str | None:
             search_dicts.append(resp)
             conv_meta = resp.get("conversationMetadata")
             if isinstance(conv_meta, dict):
+                search_dicts.append(conv_meta)
                 meta = conv_meta.get("metadata")
                 if isinstance(meta, dict):
                     search_dicts.append(meta)
         top_conv_meta = doc.get("conversationMetadata")
         if isinstance(top_conv_meta, dict):
+            search_dicts.append(top_conv_meta)
             top_meta = top_conv_meta.get("metadata")
             if isinstance(top_meta, dict):
                 search_dicts.append(top_meta)
+        top_doc_meta = doc.get("metadata")
+        if isinstance(top_doc_meta, dict):
+            search_dicts.append(top_doc_meta)
 
         for cand in search_dicts:
             for key in _CONVERSATION_ID_KEYS:

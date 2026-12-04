@@ -507,3 +507,88 @@ def test_gate3_normalized_two_strike_sig_failure_locks_stuck_in_ledger(tmp_path:
     assert state["bots"]["r::b"]["status"] == "STUCK"
     assert state["bots"]["r::b"]["last_trigger_hash"] == "th_99"
     assert state["bots"]["r::b"]["last_failure_sig"] == strike2.failure_sig
+
+
+def test_verify_red_to_green_blocks_tautology_missing_tests_and_allows_real_net_new_test(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "base_r2g"
+    _init_git_repo(
+        base,
+        {
+            "calc.py": "def mul(a, b):\n    return a + b\n",
+            "test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+        },
+    )
+
+    # 1. Tautological net-new regression test file must FAIL verify_red_to_green
+    tautology = tmp_path / "tautology_r2g"
+    _init_git_repo(
+        tautology,
+        {
+            "calc.py": "def mul(a, b):\n    return a * b\n",
+            "test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+            "test_fake_reg.py": "def test_tautology():\n    assert True\n",
+        },
+    )
+    cmd = [sys.executable, "-m", "pytest", "-q"]
+    assert oracle.verify_red_to_green(base, tautology, cmd, ["test_fake_reg.py"]) is False
+    # Missing nodeid / CLI flag injection also fail closed
+    assert oracle.verify_red_to_green(base, tautology, cmd, ["test_calc.py::test_nonexistent"]) is False
+    assert oracle.verify_red_to_green(base, tautology, cmd, ["-k", "test_mul"]) is False
+
+    # 2. Genuine net-new regression test failing on base and passing on patched MUST pass
+    real_net_new = tmp_path / "real_r2g"
+    _init_git_repo(
+        real_net_new,
+        {
+            "calc.py": "def mul(a, b):\n    return a * b\n",
+            "test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+            "test_reg_real.py": "from calc import mul\n\ndef test_mul_neg():\n    assert mul(-2, 5) == -10\n",
+        },
+    )
+    assert oracle.verify_red_to_green(base, real_net_new, cmd, ["test_reg_real.py"]) is True
+
+
+def test_run_oracle_handles_empty_test_command_cleanly(tmp_path: Path) -> None:
+    repo = tmp_path / "empty_cmd_repo"
+    _init_git_repo(repo, {"test_ok.py": "def test_ok():\n    assert True\n"})
+    res = oracle.run_oracle(repo, ())
+    assert res.s_test == 0
+    assert res.passed is False
+    assert res.error_class == "EmptyTestCommand"
+    assert "empty_test_command" in res.failure_reasons
+
+
+def test_verify_red_to_green_never_mutates_base_via_symlink_dir_or_broken_symlink(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "base_sym_r2g"
+    _init_git_repo(
+        base,
+        {
+            "calc.py": "def mul(a, b):\n    return a + b\n",
+            "real_tests/test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+        },
+    )
+    # Absolute root-contained symlink directory + broken symlink file in base
+    (base / "tests").symlink_to((base / "real_tests").resolve())
+    outside_target = tmp_path / "outside_never_created.py"
+    (base / "test_broken.py").symlink_to(outside_target)
+
+    patched = tmp_path / "patched_sym_r2g"
+    _init_git_repo(
+        patched,
+        {
+            "calc.py": "def mul(a, b):\n    return a * b\n",
+            "real_tests/test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+            "tests/test_new_reg.py": "from calc import mul\n\ndef test_new():\n    assert mul(2, 5) == 10\n",
+            "test_broken.py": "from calc import mul\n\ndef test_broken_new():\n    assert mul(2, 5) == 10\n",
+        },
+    )
+    cmd = [sys.executable, "-m", "pytest", "-q"]
+    assert oracle.verify_red_to_green(base, patched, cmd, ["tests/test_new_reg.py"]) is False
+    assert not (base / "real_tests" / "test_new_reg.py").exists()
+
+    assert oracle.verify_red_to_green(base, patched, cmd, ["test_broken.py"]) is False
+    assert not outside_target.exists()

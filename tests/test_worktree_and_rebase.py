@@ -352,3 +352,57 @@ def test_bundler_list_proposals_ranked_by_q_and_role(tmp_path: Path) -> None:
 
     ranked = bundler.list_proposals(p_dir)
     assert [r["proposal_id"] for r in ranked] == ["p-sec", "p-bug", "p-imp"]
+
+
+def test_worktree_port_exhaustion_rollback_and_reconcile_symlink_lease_safety(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-wt"
+    _init_repo(repo, {"a.py": "x = 1\n"})
+    state = repo / ".bcb"
+
+    # 1. Exhausted ephemeral port range rolls back worktree, branch, and cache dir cleanly
+    with pytest.raises(worktree.WorktreeError, match="ephemeral port"):
+        worktree.provision_worktree(
+            repo,
+            state,
+            "t-port-fail",
+            "bug_hunter",
+            "slug",
+            probe_bind=False,
+            used_ports=set(range(3100, 3200)),
+        )
+    assert not (state / "worktrees" / "t-port-fail").exists()
+    assert not (state / "caches" / "t-port-fail").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list", "bot/*"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert branches == ""
+
+    # 2. Symlink inside .bcb/worktrees/ is skipped safely without crashing reconciliation
+    outside = tmp_path / "outside-wt"
+    outside.mkdir()
+    (state / "worktrees").mkdir(parents=True, exist_ok=True)
+    (state / "worktrees" / "sym-escape").symlink_to(outside)
+    reg = locking.ProcessLeaseRegistry(state / "leases.json")
+    reclaimed = worktree.reconcile_worktrees(repo, state, reg)
+    assert "sym-escape" not in reclaimed
+    assert (state / "worktrees" / "sym-escape").is_symlink()
+
+
+def test_bundler_and_locking_reject_symlinks(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"secret": 1}', encoding="utf-8")
+    sym_json = tmp_path / "state.json"
+    sym_json.symlink_to(outside)
+
+    with pytest.raises(locking.LockError, match="symlink"):
+        locking.read_json_locked(sym_json)
+    with pytest.raises(locking.LockError, match="symlink"):
+        locking.update_json_locked(sym_json, lambda d: d)
+
+    p_dir = tmp_path / "proposals"
+    p_dir.mkdir()
+    outside_dir = tmp_path / "outside-prop"
+    outside_dir.mkdir()
+    (outside_dir / "state-packet.v1.json").write_text(json.dumps({"proposal_id": "evil"}), encoding="utf-8")
+    (p_dir / "evil").symlink_to(outside_dir)
+    assert bundler.list_proposals(p_dir) == []

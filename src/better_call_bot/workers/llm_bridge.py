@@ -14,11 +14,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
-from better_call_bot.spec import BotSpec, validate_backend_config
+from better_call_bot.spec import BotSpec, _unwrap_ip, is_non_public_ip, validate_backend_config
 
 MAX_RESPONSE_BYTES = 512 * 1024  # 512 KiB
 MAX_TIMEOUT_SECONDS = 60.0
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 class LLMBridgeError(RuntimeError):
@@ -96,30 +95,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             self.sock = sock
             self._tunnel()
         self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
-
-
-def _unwrap_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    addr = ipaddress.ip_address(ip_str.split("%")[0].strip("[]"))
-    mapped = getattr(addr, "ipv4_mapped", None)
-    return mapped if mapped is not None else addr
-
-
-def is_non_public_ip(ip_str: str) -> bool:
-    """Return True if `ip_str` (including `::ffff:` IPv4-mapped) is loopback, private, CGNAT, or non-global."""
-    addr = _unwrap_ip(ip_str)
-    if (
-        addr.is_loopback
-        or addr.is_private
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_unspecified
-        or addr.is_reserved
-        or not addr.is_global
-    ):
-        return True
-    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
-        return True
-    return False
 
 
 def _resolve_pinned_ips(
@@ -288,11 +263,12 @@ def invoke_llm(
 ) -> LLMResponse:
     """Execute bounded inference honoring `ActionVerdict`, loopback/ToS rules, and cost/size caps."""
     verify_verdict_alignment(verdict)
+    combined_instructions = f"{spec.goal}\n{spec.instructions}" if spec.goal else spec.instructions
     validate_backend_config(
         verdict.llm_backend,
         verdict.resolved_mode,
         llm_endpoint=spec.llm_endpoint,
-        instructions=spec.instructions,
+        instructions=combined_instructions,
     )
 
     capped_timeout = min(MAX_TIMEOUT_SECONDS, max(1.0, float(timeout_seconds)))
@@ -352,9 +328,7 @@ def invoke_llm(
         if not isinstance(data, Mapping):
             raise LLMBridgeError("Invalid JSON from local_http endpoint: expected JSON object.")
         content = _extract_chat_content(data)
-        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
-        p_tok = int(usage.get("prompt_tokens", prompt_tok_est))
-        c_tok = int(usage.get("completion_tokens", _estimate_tokens(content)))
+        p_tok, c_tok = _parse_usage_tokens(data, prompt_tok_est, _estimate_tokens(content))
         return LLMResponse(
             content=content,
             prompt_tokens=p_tok,
@@ -400,9 +374,7 @@ def invoke_llm(
         if not isinstance(data, Mapping):
             raise LLMBridgeError("Invalid JSON from official_api endpoint: expected JSON object.")
         content = _extract_chat_content(data)
-        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
-        p_tok = int(usage.get("prompt_tokens", prompt_tok_est))
-        c_tok = int(usage.get("completion_tokens", _estimate_tokens(content)))
+        p_tok, c_tok = _parse_usage_tokens(data, prompt_tok_est, _estimate_tokens(content))
         total_tok = p_tok + c_tok
         call_cost = round((total_tok / 1000.0) * cost_per_1k_tokens_usd, 6)
         if (spent_cost_usd + call_cost) > spec.resource_limits.cost_cap_usd:
@@ -420,6 +392,31 @@ def invoke_llm(
         )
 
     raise SecurityError(f"Unsupported llm_backend '{verdict.llm_backend}'.")
+
+
+def _parse_usage_token(raw: Any, default: int, field_name: str) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise LLMBridgeError(f"Invalid usage.{field_name}: expected non-negative integer.")
+    if raw < 0:
+        raise LLMBridgeError(f"Invalid usage.{field_name}: negative token count {raw} is forbidden.")
+    return raw
+
+
+def _parse_usage_tokens(
+    data: Mapping[str, Any],
+    default_prompt: int,
+    default_completion: int,
+) -> tuple[int, int]:
+    raw_usage = data.get("usage")
+    if raw_usage is None:
+        return default_prompt, default_completion
+    if not isinstance(raw_usage, Mapping):
+        raise LLMBridgeError("Invalid usage payload: expected JSON object.")
+    p_tok = _parse_usage_token(raw_usage.get("prompt_tokens"), default_prompt, "prompt_tokens")
+    c_tok = _parse_usage_token(raw_usage.get("completion_tokens"), default_completion, "completion_tokens")
+    return p_tok, c_tok
 
 
 def _extract_chat_content(data: Mapping[str, Any]) -> str:

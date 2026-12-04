@@ -878,3 +878,33 @@ def test_ui_poll_epoch_guard_and_strict_score_parse_in_source() -> None:
     assert "Number(d.min_oracle_score.trim())" in app_ts
     assert "Number.parseFloat(d.min_oracle_score)" not in app_ts
 
+
+def test_toggle_bot_and_fleet_sync_respect_manifest_enabled_false(tmp_path: Path) -> None:
+    repo = tmp_path / "demo"
+    _init_git_repo(repo)
+    md = _write_sample_bot(repo, "bug-hunter", mode="semi")
+    md.write_text(md.read_text(encoding="utf-8").replace("enabled: true", "enabled: false"), encoding="utf-8")
+
+    # Even if bot-ledger.json records enabled: true (e.g. from stage telemetry), Fleet UI reports False.
+    stop_policy.record_bot_stage(repo / ".bcb" / "bot-ledger.json", f"{repo.name}::bug-hunter", stage="idle")
+    dash = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False)
+    bot_row = next(b for b in dash["bots"] if b["name"] == "bug-hunter")
+    assert bot_row["enabled"] is False
+
+    # Toggling enabled=True fails closed while manifest has enabled: false.
+    res = mcp_server.app_toggle_bot(f"{repo.name}::bug-hunter", True, repo_path=str(repo))
+    assert "error" in res
+    assert "enabled: false" in res["error"]
+
+    # Ledger remains safe and Fleet still reports disabled.
+    dash_after = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False)
+    bot_row_after = next(b for b in dash_after["bots"] if b["name"] == "bug-hunter")
+    assert bot_row_after["enabled"] is False
+
+
+def test_ui_stale_filter_role_syncs_with_all_roles() -> None:
+    app_ts = (UI_DIR / "src" / "app.ts").read_text(encoding="utf-8")
+    assert "function effectiveFilterRole()" in app_ts
+    assert "const filter = effectiveFilterRole();" in app_ts
+    assert "s.uiState.filter_role = effectiveFilterRole();" in app_ts
+

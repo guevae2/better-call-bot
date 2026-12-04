@@ -8,6 +8,7 @@ import http.client
 import ipaddress
 import os
 from pathlib import Path
+import re
 import socket
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -16,7 +17,7 @@ import uuid
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
 from better_call_bot.linter import MODEL_RE, redact_secrets, validate_artifact
-from better_call_bot.spec import BotSpec
+from better_call_bot.spec import BotSpec, is_non_public_ip
 from better_call_bot.storage.bundler import _atomic_write_text
 from better_call_bot.storage.locking import atomic_write_json
 from better_call_bot.workers.base import (
@@ -25,9 +26,13 @@ from better_call_bot.workers.base import (
     capture_tree_fingerprint,
     write_semi_draft,
 )
-from better_call_bot.workers.llm_bridge import SecurityError, is_non_public_ip, pinned_http_request
+from better_call_bot.workers.llm_bridge import SecurityError, pinned_http_request
 
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_URL_USERINFO_RE = re.compile(r"(?<=://)[^\s/@]+@")
+
+
+def _redact_url_userinfo(text: str) -> str:
+    return _URL_USERINFO_RE.sub("[REDACTED:URL userinfo]@", text)
 
 
 class SSRFBlockedError(SecurityError):
@@ -43,19 +48,26 @@ def _validate_and_pin_public_https_url(
     *,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
 ) -> tuple[str, str, int, str, str]:
+    if not isinstance(url, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise SSRFBlockedError("Research URL must be a string without control characters or newlines.")
     cleaned = url.strip()
+    safe_url_for_msg = _redact_url_userinfo(cleaned)
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise SSRFBlockedError(f"Research URL must be non-empty without whitespace (blocked '{safe_url_for_msg}').")
     parsed = urlparse(cleaned)
     if parsed.username is not None or parsed.password is not None:
-        raise SSRFBlockedError(f"URL userinfo credentials are forbidden (blocked '{url}').")
+        raise SSRFBlockedError(f"URL userinfo credentials are forbidden (blocked '{safe_url_for_msg}').")
     try:
         port = parsed.port
     except ValueError as exc:
-        raise SSRFBlockedError(f"Invalid URL port in '{url}': {exc}") from exc
+        raise SSRFBlockedError(f"Invalid URL port in '{safe_url_for_msg}': {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise SSRFBlockedError(f"Invalid URL port in '{safe_url_for_msg}': must be between 1 and 65535.")
     if parsed.scheme != "https" or not parsed.hostname:
-        raise SSRFBlockedError(f"Only public https:// URLs are permitted (blocked '{url}').")
+        raise SSRFBlockedError(f"Only public https:// URLs are permitted (blocked '{safe_url_for_msg}').")
 
     host = parsed.hostname.strip("[]")
-    target_port = port or 443
+    target_port = 443 if port is None else port
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
@@ -155,7 +167,7 @@ def fetch_https_doc_safe(
 
 def _sanitize_external_text(text: str) -> str:
     """Redact credentials and neutralize banned vendor/model words in untrusted external snippets."""
-    cleaned = redact_secrets(text)
+    cleaned = redact_secrets(_redact_url_userinfo(text))
     return MODEL_RE.sub("[external-model-ref]", cleaned)
 
 
@@ -222,7 +234,7 @@ def run_project_researcher(
 
     digest_parts = [f"Goal: {spec.goal}"]
     if notes.strip():
-        digest_parts.append(notes.strip())
+        digest_parts.append(_sanitize_external_text(notes.strip()))
     if fetched_sections:
         digest_parts.extend(fetched_sections)
     if exceptions:

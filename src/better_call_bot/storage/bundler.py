@@ -77,6 +77,30 @@ def _resolve_contained_bundle_dir(
     return root, resolved
 
 
+def _read_contained_bundle_text(bundle_dir: Path, filename: str) -> str | None:
+    """Read `bundle_dir / filename` safely, rejecting symlinks or path escapes."""
+    bundle_real = Path(os.path.realpath(bundle_dir))
+    path = bundle_dir / filename
+    if path.is_symlink():
+        raise BundleIntegrityError(
+            f"Bundle file '{filename}' in '{bundle_dir.name}' must not be a symlink."
+        )
+    if not path.exists():
+        return None
+    resolved = Path(os.path.realpath(path))
+    try:
+        resolved.relative_to(bundle_real)
+    except ValueError as exc:
+        raise BundleIntegrityError(
+            f"Bundle file '{filename}' escapes bundle directory '{bundle_real}'."
+        ) from exc
+    if not resolved.is_file():
+        raise BundleIntegrityError(
+            f"Bundle file '{filename}' in '{bundle_dir.name}' is not a regular file."
+        )
+    return resolved.read_text(encoding="utf-8")
+
+
 def _atomic_write_text(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -249,22 +273,40 @@ def verify_bundle_integrity(bundle_dir: str | Path) -> dict[str, Any]:
 
 def list_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
     """Return pending Morning Review proposals sorted by Gate 2 `Q` and role tie-breakers."""
-    p_dir = Path(proposals_dir)
+    raw_p_dir = Path(proposals_dir)
+    if raw_p_dir.is_symlink():
+        raise BundleIntegrityError(f"Proposals directory '{raw_p_dir}' must not be a symlink.")
+    p_dir = Path(os.path.realpath(raw_p_dir))
     if not p_dir.is_dir():
         return []
     ignored = {"applied", "old", "quarantine"}
     records: list[dict[str, Any]] = []
     for entry in sorted(p_dir.iterdir()):
-        if not entry.is_dir() or entry.name in ignored:
+        if entry.is_symlink() or not entry.is_dir() or entry.name in ignored:
             continue
-        packet_path = entry / "state-packet.v1.json"
-        judge_path = entry / "judge.json"
-        oracle_path = entry / "oracle.json"
+        entry_real = Path(os.path.realpath(entry))
+        try:
+            entry_real.relative_to(p_dir)
+        except ValueError:
+            continue
+        packet_path = entry_real / "state-packet.v1.json"
+        judge_path = entry_real / "judge.json"
+        oracle_path = entry_real / "oracle.json"
+        if packet_path.is_symlink() or judge_path.is_symlink() or oracle_path.is_symlink():
+            continue
         if not packet_path.is_file():
             continue
-        packet = json.loads(packet_path.read_text(encoding="utf-8"))
-        judge_data = json.loads(judge_path.read_text(encoding="utf-8")) if judge_path.is_file() else {}
-        oracle_data = json.loads(oracle_path.read_text(encoding="utf-8")) if oracle_path.is_file() else {}
+        try:
+            packet_raw = _read_contained_bundle_text(entry_real, "state-packet.v1.json")
+            judge_raw = _read_contained_bundle_text(entry_real, "judge.json")
+            oracle_raw = _read_contained_bundle_text(entry_real, "oracle.json")
+        except BundleIntegrityError:
+            continue
+        if packet_raw is None:
+            continue
+        packet = json.loads(packet_raw)
+        judge_data = json.loads(judge_raw) if judge_raw is not None else {}
+        oracle_data = json.loads(oracle_raw) if oracle_raw is not None else {}
         records.append(
             {
                 "proposal_id": packet.get("proposal_id", entry.name),

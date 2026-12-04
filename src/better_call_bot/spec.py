@@ -153,6 +153,48 @@ class BotSpec:
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _unwrap_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(ip_str.split("%")[0].strip("[]"))
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped if mapped is not None else addr
+
+
+def _has_non_public_embedded_v4(addr: ipaddress.IPv6Address) -> bool:
+    if addr.packed[:12] == b"\x00" * 12:
+        if is_non_public_ip(str(ipaddress.IPv4Address(addr.packed[12:]))):
+            return True
+    if addr in _NAT64_WELL_KNOWN_NET or addr in _NAT64_LOCAL_NET:
+        if is_non_public_ip(str(ipaddress.IPv4Address(addr.packed[12:]))):
+            return True
+    sixtofour = getattr(addr, "sixtofour", None)
+    if sixtofour is not None and is_non_public_ip(str(sixtofour)):
+        return True
+    teredo = getattr(addr, "teredo", None)
+    if teredo is not None and any(is_non_public_ip(str(part)) for part in teredo):
+        return True
+    return False
+
+
+def is_non_public_ip(ip_str: str) -> bool:
+    """Return True if `ip_str` (including mapped/NAT64/6to4/Teredo/IPv4-compat) is non-public."""
+    addr = _unwrap_ip(ip_str)
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or not addr.is_global
+    ):
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in _CGNAT_NET
+    return _has_non_public_embedded_v4(addr)
 
 
 def _is_strict_loopback_host(hostname: str) -> bool:
@@ -160,8 +202,7 @@ def _is_strict_loopback_host(hostname: str) -> bool:
     if host == "localhost":
         return True
     try:
-        ip = ipaddress.ip_address(host)
-        ip = getattr(ip, "ipv4_mapped", None) or ip
+        ip = _unwrap_ip(host)
         return ip.is_loopback
     except ValueError:
         return False
@@ -174,13 +215,9 @@ def _is_non_public_ip_literal(hostname: str) -> bool:
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        return is_non_public_ip(host)
     except ValueError:
         return False
-    ip = getattr(ip, "ipv4_mapped", None) or ip
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
-        return True
-    return not ip.is_global
 
 
 def _decode_variants(text: str) -> tuple[str, ...]:
@@ -349,8 +386,8 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         raise BotSpecError("config.oracle must be a mapping.", line=1, path=p)
     test_cmd = oracle_cfg.get("test_command", ["pytest", "-q"])
     lint_cmd = oracle_cfg.get("lint_command", [])
-    if not isinstance(test_cmd, list) or not all(isinstance(x, str) and x for x in test_cmd):
-        raise BotSpecError("config.oracle.test_command must be a list of strings.", line=1, path=p)
+    if not isinstance(test_cmd, list) or not test_cmd or not all(isinstance(x, str) and x for x in test_cmd):
+        raise BotSpecError("config.oracle.test_command must be a non-empty list of strings.", line=1, path=p)
     if not isinstance(lint_cmd, list) or not all(isinstance(x, str) and x for x in lint_cmd):
         raise BotSpecError("config.oracle.lint_command must be a list of strings.", line=1, path=p)
 

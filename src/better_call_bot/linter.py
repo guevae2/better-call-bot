@@ -34,6 +34,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google OAuth client secret (GOCSPX)", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}")),
     ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
     ("Bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}")),
+    ("URL userinfo credentials", re.compile(r"(?<=://)[^\s/@:]+:[^\s/@]+@")),
     (
         "Inline .env secret assignment",
         re.compile(

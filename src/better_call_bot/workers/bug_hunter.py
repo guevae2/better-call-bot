@@ -17,6 +17,7 @@ from better_call_bot.workers.base import (
     assert_tree_unchanged,
     capture_tree_fingerprint,
     commit_worktree_changes,
+    extract_worktree_changed_files,
     write_semi_draft,
 )
 
@@ -86,6 +87,8 @@ def run_bug_hunter(
         for attempt in range(spec.resource_limits.max_retries + 1):
             summary_note = candidate_fn(handle, attempt) or f"Fixed {slug} with regression coverage."
             committed = commit_worktree_changes(handle.path, f"fix({slug}): attempt {attempt + 1}")
+            files_touched = extract_worktree_changed_files(handle.path, handle.base_sha)
+            verify_verdict_alignment(verdict, target_paths=files_touched, repo_root=handle.path)
             last_patch = bundler.export_worktree_patch(handle.path, handle.base_sha) if committed else ""
 
             last_oracle = oracle.run_oracle(
@@ -123,8 +126,6 @@ def run_bug_hunter(
                 )
 
             if last_oracle.s_test == 1:
-                files_touched = _extract_patch_files(last_patch)
-                verify_verdict_alignment(verdict, target_paths=files_touched, repo_root=handle.path)
                 loc_changed = _count_patch_loc(last_patch)
                 j_res = judge.score_proposal(
                     proposal_id=t_id,
@@ -205,13 +206,113 @@ def run_bug_hunter(
         )
 
 
+_GIT_C_ESCAPES: dict[str, int] = {
+    "a": 7,
+    "b": 8,
+    "t": 9,
+    "n": 10,
+    "v": 11,
+    "f": 12,
+    "r": 13,
+    '"': 34,
+    "\\": 92,
+}
+
+
+def _unquote_git_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        buf = bytearray()
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in "01234567":
+                    j = i + 1
+                    while j < len(inner) and j < i + 4 and inner[j] in "01234567":
+                        j += 1
+                    buf.append(int(inner[i + 1 : j], 8) & 0xFF)
+                    i = j
+                    continue
+                if nxt in _GIT_C_ESCAPES:
+                    buf.append(_GIT_C_ESCAPES[nxt])
+                    i += 2
+                    continue
+                buf.extend(nxt.encode("utf-8", errors="surrogateescape"))
+                i += 2
+                continue
+            buf.extend(ch.encode("utf-8", errors="surrogateescape"))
+            i += 1
+        return buf.decode("utf-8", errors="surrogateescape")
+    return s
+
+
+def _strip_git_ab_prefix(path: str, prefix: str) -> str:
+    if path == "/dev/null":
+        return ""
+    if path.startswith(prefix):
+        return path[len(prefix) :]
+    return path
+
+
+def _parse_diff_git_header(line: str) -> tuple[str, ...]:
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return ()
+    tokens: list[str] = []
+    i = 0
+    while i < len(rest):
+        while i < len(rest) and rest[i] == " ":
+            i += 1
+        if i >= len(rest):
+            break
+        if rest[i] == '"':
+            j = i + 1
+            while j < len(rest):
+                if rest[j] == "\\" and j + 1 < len(rest):
+                    j += 2
+                elif rest[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tokens.append(rest[i:j])
+            i = j
+        else:
+            j = i
+            while j < len(rest) and rest[j] != " ":
+                j += 1
+            tokens.append(rest[i:j])
+            i = j
+    if len(tokens) == 2:
+        a_path = _strip_git_ab_prefix(_unquote_git_path(tokens[0]), "a/")
+        b_path = _strip_git_ab_prefix(_unquote_git_path(tokens[1]), "b/")
+        return tuple(p for p in (a_path, b_path) if p)
+    return ()
+
+
 def _extract_patch_files(patch_text: str) -> tuple[str, ...]:
     files: list[str] = []
+
+    def _add(rel: str) -> None:
+        if rel and rel not in files:
+            files.append(rel)
+
     for line in patch_text.splitlines():
-        if line.startswith("+++ b/"):
-            rel = line[6:].strip()
-            if rel not in files:
-                files.append(rel)
+        if line.startswith("diff --git "):
+            for rel in _parse_diff_git_header(line):
+                _add(rel)
+        elif line.startswith("--- "):
+            raw = line[4:].split("\t", 1)[0]
+            _add(_strip_git_ab_prefix(_unquote_git_path(raw), "a/"))
+        elif line.startswith("+++ "):
+            raw = line[4:].split("\t", 1)[0]
+            _add(_strip_git_ab_prefix(_unquote_git_path(raw), "b/"))
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            raw = line.split(" ", 2)[2]
+            _add(_unquote_git_path(raw))
     return tuple(files)
 
 

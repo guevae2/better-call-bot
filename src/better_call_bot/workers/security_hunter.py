@@ -22,6 +22,7 @@ from better_call_bot.workers.base import (
     assert_tree_unchanged,
     capture_tree_fingerprint,
     commit_worktree_changes,
+    extract_worktree_changed_files,
     write_semi_draft,
 )
 from better_call_bot.workers.bug_hunter import _count_patch_loc, _extract_patch_files
@@ -430,6 +431,8 @@ def run_security_hunter(
             raw_summary = candidate_fn(handle, attempt) or f"Patched security issue {slug}."
             safe_summary = redact_secrets(raw_summary)
             committed = commit_worktree_changes(handle.path, f"sec({slug}): attempt {attempt + 1}")
+            files_touched = extract_worktree_changed_files(handle.path, handle.base_sha)
+            verify_verdict_alignment(verdict, target_paths=files_touched, repo_root=handle.path)
             raw_patch = bundler.export_worktree_patch(handle.path, handle.base_sha) if committed else ""
 
             bump_violations = validate_worktree_dependency_bumps(root, handle.path, raw_patch)
@@ -470,8 +473,6 @@ def run_security_hunter(
                 )
 
             if last_oracle.s_test == 1:
-                files_touched = _extract_patch_files(raw_patch)
-                verify_verdict_alignment(verdict, target_paths=files_touched, repo_root=handle.path)
                 loc_changed = _count_patch_loc(raw_patch)
                 j_res = judge.score_proposal(
                     proposal_id=t_id,
