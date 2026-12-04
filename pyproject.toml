@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "better-call-bot"
-version = "1.1.1"
+version = "1.2.0"
 description = "Standalone, $0-friendly repository worker engine with 3-gate governance and Morning Review UI."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"

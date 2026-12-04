@@ -1182,11 +1182,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if ledger_status == "ok" else 1
 
 
+def _safe_inspect_watch_thread(repo: Path) -> dict[str, Any]:
+    try:
+        return watcher.inspect_watch_thread(repo)
+    except (LintError, ValueError, OSError) as exc:
+        return {
+            "status": "error",
+            "active": False,
+            "exists": False,
+            "needs_rotation": False,
+            "warning": str(exc),
+            "error": str(exc),
+        }
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     bcb_dir = _state_dir(repo)
     p_dir = _proposals_dir(repo)
+    wake_thread = _safe_inspect_watch_thread(repo)
 
     leases_path = bcb_dir / "leases.json"
     active_leases: list[locking.LeaseRecord] = []
@@ -1220,6 +1235,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "stuck_tasks": stuck,
             "active_leases": [l.to_dict() for l in active_leases],
             "pending_proposals": proposals,
+            "wake_thread": wake_thread,
             "exceptions": agg["exceptions"],
         }
         if args.json:
@@ -1254,6 +1270,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "stuck_tasks": stuck,
         "active_leases": [l.to_dict() for l in active_leases],
         "pending_proposals": proposals,
+        "wake_thread": wake_thread,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -1433,6 +1450,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         cron=args.cron,
         tz=args.tz,
         wake=args.wake,
+        thread_mode=args.thread_mode,
         hub_repo=args.hub_repo,
         all_repos=all_repos,
         workspace_paths=workspace_paths,
@@ -1454,6 +1472,45 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 def _cmd_watch(args: argparse.Namespace) -> int:
     _assert_no_symlinks(Path(args.repo), label="repo_root")
     repo = _resolve_safe_dir_path(args.repo, label="repo_root")
+    adapter_mode = _resolve_cli_adapter_mode(args)
+
+    if getattr(args, "reset_thread", False):
+        if getattr(args, "all_repos", False):
+            adapter = resolve_adapter(repo, mode=adapter_mode)
+            targets = adapter.discover_workspaces()
+            results: list[dict[str, Any]] = []
+            failure_count = 0
+            for target in targets:
+                try:
+                    res_item = watcher.reset_watch_thread(
+                        target.repo_path, dry_run=bool(args.dry_run)
+                    )
+                except Exception as exc:
+                    failure_count += 1
+                    res_item = {
+                        "status": "error",
+                        "repo_path": str(target.repo_path),
+                        "reset": False,
+                        "detail": str(exc),
+                    }
+                results.append(res_item)
+            if failure_count > 0:
+                overall = "error" if results and failure_count == len(results) else "partial_error"
+            else:
+                overall = "dry_run" if args.dry_run else "ok"
+            out = {
+                "status": overall,
+                "workspaces_scanned": len(targets),
+                "reset_count": sum(1 for r in results if r.get("reset") is True),
+                "results": results,
+            }
+            print(json.dumps(out, indent=2))
+            return 1 if failure_count > 0 else 0
+
+        reset_res = watcher.reset_watch_thread(repo, dry_run=bool(args.dry_run))
+        print(json.dumps(reset_res, indent=2))
+        return 0
+
     hub_dir_path = _resolve_safe_dir_path(args.hub_dir, label="hub_dir") if args.hub_dir is not None else None
     if getattr(args, "all_repos", False):
         result = watcher.run_watch_all_repos(
@@ -1463,7 +1520,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             hub_dir=hub_dir_path,
             allow_public_hub=bool(args.allow_public_hub),
             dry_run=bool(args.dry_run),
-            adapter_mode=_resolve_cli_adapter_mode(args),
+            adapter_mode=adapter_mode,
+            thread_mode=args.thread_mode,
+            max_thread_turns=args.max_thread_turns,
+            max_thread_age_days=args.max_thread_age_days,
         )
     else:
         result = watcher.run_watch_tick(
@@ -1473,7 +1533,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             hub_dir=hub_dir_path,
             allow_public_hub=bool(args.allow_public_hub),
             dry_run=bool(args.dry_run),
-            adapter_mode=_resolve_cli_adapter_mode(args),
+            adapter_mode=adapter_mode,
+            thread_mode=args.thread_mode,
+            max_thread_turns=args.max_thread_turns,
+            max_thread_age_days=args.max_thread_age_days,
         )
     print(json.dumps(result, indent=2))
     return 1 if result.get("status") in ("error", "partial_error") else 0
@@ -1559,12 +1622,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     )
     issues.extend(sidecar_checks.get("errors", []))
 
+    try:
+        wake_thread = watcher.inspect_watch_thread(repo)
+    except (LintError, ValueError, OSError) as exc:
+        issues.append(f"wake_thread error: {exc}")
+        wake_thread = {
+            "status": "error",
+            "active": False,
+            "exists": False,
+            "needs_rotation": False,
+            "warning": str(exc),
+            "error": str(exc),
+        }
+
     report: dict[str, Any] = {
         "repo": str(repo),
         "adapter": adapter.name,
         "workspaces_discovered": len(targets),
         "adapter_warnings": adapter_warnings,
         "sidecar_checks": sidecar_checks,
+        "wake_thread": wake_thread,
         "git": git_proc.stdout.strip() if git_proc.returncode == 0 else "missing",
         "specs_checked": checked_specs,
         "stale_leases": stale_leases,
@@ -1645,6 +1722,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("--cron", default="30 1 * * *")
     p_sched.add_argument("--tz", default="UTC")
     p_sched.add_argument("--wake", choices=["none", "review", "ide"], default="none")
+    p_sched.add_argument("--thread-mode", choices=["rolling", "fresh"], default=watcher.DEFAULT_THREAD_MODE)
     p_sched.add_argument("--hub-repo", default=None)
     p_sched.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_sched.add_argument("--install", action="store_true")
@@ -1655,6 +1733,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--repo", default=".")
     p_watch.add_argument("--all-repos", action="store_true")
     p_watch.add_argument("--wake", choices=["none", "review", "ide"], default="none")
+    p_watch.add_argument("--thread-mode", choices=["rolling", "fresh"], default=watcher.DEFAULT_THREAD_MODE)
+    p_watch.add_argument("--max-thread-turns", type=int, default=watcher.DEFAULT_MAX_THREAD_TURNS)
+    p_watch.add_argument("--max-thread-age-days", type=int, default=watcher.DEFAULT_MAX_THREAD_AGE_DAYS)
+    p_watch.add_argument("--reset-thread", action="store_true")
     p_watch.add_argument("--hub-repo", default=None)
     p_watch.add_argument("--hub-dir", default=None)
     p_watch.add_argument("--allow-public-hub", action="store_true")

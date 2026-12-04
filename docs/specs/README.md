@@ -2,7 +2,7 @@
 
 - **Master Spec:** [SPEC.md](file:///home/ed/Dev/better-call-bot/SPEC.md)
 - **Approved Architecture Plans:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md) (`v1.0.0`) & [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-async-bus-fleet-ui-20261204-1646.md) (`v1.1.0`)
-- **Current Verified Baseline:** `guevae2/better-call-bot` (`main` at `dc5e1aa`, `v1.1.0`, `221/221` `pytest` passing, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
+- **Current Verified Baseline:** `guevae2/better-call-bot` (`main` at `7de0175`, `v1.1.1`, `250/250` `pytest` passing, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
 
 ---
 
@@ -18,7 +18,8 @@
 | **Phase 5A** | `v1.1.0-alpha` | [`docs/specs/PHASE_5A_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5A_SPEC.md) | `dispatcher.py`, `adapters/{base,ecosystem}.py` inbox/snapshot extensions, `cli.py` (`--task`, `--from-inbox`), `G10`–`G11` | `6` P0, `1` P1, `0` P2 | `>= 152 / 152` (`+18`) |
 | **Phase 5B** | `v1.1.0-beta` | [`docs/specs/PHASE_5B_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5B_SPEC.md) | `gates/github_trigger.py`, `scheduler.py` (`github-pr`, `github-inbox`, `antigravity-sidecar`, `windows-task`), `watcher.py`, `dispatcher.py` (`handler`/`runner`), `cli.py` (`--from-github-event`, `bcb watch`), `G12` | `4` P0, `1` P1, `0` P2 | `>= 184 / 184` (`+26`) |
 | **Phase 5C** | `v1.1.0` | [`docs/specs/PHASE_5C_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5C_SPEC.md) | `stop_policy.py` (`VALID_BOT_STAGES`), `actions.py` + `mcp_server.py` (`upsert_bot`, `update_repo_config`), animated `ui/src/*` -> `static/dashboard.html`, `G13`, `1.1.0` bump | `5` P0, `1` P1, `0` P2 | `>= 178 / 178` (`+14`; `221/221` at `dc5e1aa`) |
-| **Phase 5D** | `v1.1.1` (Approved) | [`docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md) | `scheduler.py` (`agent_permissions`, `--tz`, `--all-repos`, `--install`), `watcher.py` (decoupled `304`, zero-write `--dry-run`, `run_watch_all_repos()`, `--title=`, `agentapi` fallback), `cli.py` (`bcb watch --all-repos`, `bcb doctor` sidecar checks), `G14` | `5` P0, `3` P1, `0` P2 | `>= 245 / 245` (`+24`) |
+| **Phase 5D** | `v1.1.1` | [`docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md) | `scheduler.py` (`agent_permissions`, `--tz`, `--all-repos`, `--install`), `watcher.py` (decoupled `304`, zero-write `--dry-run`, `run_watch_all_repos()`, `--title=`, `agentapi` fallback), `cli.py` (`bcb watch --all-repos`, `bcb doctor` sidecar checks), `G14` | `5` P0, `3` P1, `0` P2 | `250 / 250` (`+29` @ `7de0175`) |
+| **Phase 6** | `v1.2.0` (Approved) | [`docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md) | `watcher.py` (`wake-thread.json`, `get-conversation-metadata` probe, `send-message` rolling append, rotation caps, `--reset-thread`), `scheduler.py` + `cli.py` (`--thread-mode`, `wake_thread` diagnostics), `G15` | `5` P0, `3` P1, `0` P2 | `>= 272 / 272` (`+22`) |
 
 ---
 
@@ -59,10 +60,15 @@
 - **Key Contracts:** `VALID_BOT_STAGES` + `120 s` dead-lease auto-heal; pure CSS/SVG 6-node Fleet progress track (`prefers-reduced-motion`) + conditional active-only `4 s` polling within `dashboard.html <= 245,760 B` (`240 KiB` soft / `< 250 KiB` hard); exact `7`-tool MCP lock via `app_preview_action` optional `payload` (`upsert_bot` & `update_repo_config`); TOCTOU `prior_manifest_sha256` + `.bcb/spec-history/old/` archiving + `300 s` `approval_id` + zero-secret UI (`G13`); `1.1.0` release parity.
 - **Entry / Exit Gate:** Phase 5B (`>= 164`) green -> **`>= 14`** new tests in `test_fleet_ui_and_settings.py`, `node ui/build.mjs --check`, `npm --prefix ui run typecheck`, `uv sync --python 3.12 --locked --check`, `bcb doctor --repo .` -> **`221/221`** cumulative tests passing (`dc5e1aa`).
 
-### Phase 5D (`v1.1.1` Approved) — Antigravity Sidecar, Multi-Repo Watch & `agentapi` Wake Hardening
+### Phase 5D (`v1.1.1` Release) — Antigravity Sidecar, Multi-Repo Watch & `agentapi` Wake Hardening
 - **Spec:** [`docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md)
-- **Key Contracts:** Single global `--all-repos` default (`A1`), strict read-only review `agent_permissions` (`workspace_uris` + zero-wildcard `access_grants` per `A2`) + validated IANA `--tz`, decoupled remote `304` vs. local `.bot-proposals/` + inbox scans, zero-disk-mutation `--dry-run`, `[agentapi, "new-conversation", "--title=...", "--", "...repo=..."]` + fallback discovery, safe non-enabling `--install` (`old/` backup, never edits `config.json` — `G14`), read-only `bcb doctor` sidecar inspection, pre-push live smoke test (`A4`), and rolling `agentapi send-message` deferred to `v1.2.0` (`A3`).
-- **Entry / Exit Gate:** `v1.1.0` (`dc5e1aa`, `221/221`) green -> **`>= 24`** new tests in `test_watcher_and_agentapi.py` + `1.1.1` manifest/docs parity -> **`>= 245/245`** cumulative tests passing.
+- **Key Contracts:** Single global `--all-repos` default (`A1`), strict read-only review `agent_permissions` (`workspace_uris` + zero-wildcard `access_grants` per `A2`) + validated IANA `--tz`, decoupled remote `304` vs. local `.bot-proposals/` + inbox scans, zero-disk-mutation `--dry-run`, `[agentapi, "new-conversation", "--title=...", "--", "...repo=..."]` + fallback discovery, safe non-enabling `--install` (`old/` backup, never edits `config.json` — `G14`), read-only `bcb doctor` sidecar inspection, and live smoke test verified (`7de0175`).
+- **Entry / Exit Gate:** `v1.1.0` (`dc5e1aa`, `221/221`) green -> **`+29`** tests in `test_watcher_and_agentapi.py` + `1.1.1` parity -> **`250/250`** cumulative tests passing (`7de0175`).
+
+### Phase 6 (`v1.2.0` Approved) — Single Rolling Conversation Per Repo
+- **Spec:** [`docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md)
+- **Key Contracts:** Per-repo atomic `<repo>/.bcb/wake-thread.json` + `.bcb/wake-thread-history.jsonl` archive; defensive `conversation_id` parsing (`extract_conversation_id()`); pre-append `agentapi get-conversation-metadata` liveness probe; `agentapi send-message` rolling append with `<= 1` fallback retry to `new-conversation`; configurable rotation caps (`max_thread_turns=20`, `max_thread_age_days=14`), `--thread-mode {rolling,fresh}`, `--reset-thread`, zero-write `--dry-run` preview, and `wake_thread` diagnostics (`G15`).
+- **Entry / Exit Gate:** `v1.1.1` (`7de0175`, `250/250`) green -> **`>= 22`** new tests in `test_rolling_thread_wake.py` + `1.2.0` parity -> **`>= 272/272`** cumulative tests passing.
 
 ---
 
@@ -90,6 +96,9 @@ uv run --python 3.12 pytest tests/test_github_pr_trigger.py -v && uv run --pytho
 # Phase 5C / v1.1.0 Release Gate (221/221 @ dc5e1aa)
 npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
 
-# Phase 5D / v1.1.1 Release Gate (>= 245 cumulative)
+# Phase 5D / v1.1.1 Release Gate (250/250 @ 7de0175)
 uv run --python 3.12 pytest tests/test_watcher_and_agentapi.py -v && npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
+
+# Phase 6 / v1.2.0 Release Gate (>= 272 cumulative)
+uv run --python 3.12 pytest tests/test_rolling_thread_wake.py -v && npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
 ```

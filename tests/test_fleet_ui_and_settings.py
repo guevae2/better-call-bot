@@ -741,24 +741,24 @@ def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
 
 
 def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.1.1"
+    assert __version__ == "1.2.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.1"
+    assert pyproject["project"]["version"] == "1.2.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.1.1"
+    assert plugin_json["version"] == "1.2.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.1.1"
+    assert ui_pkg["version"] == "1.2.0"
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.1.1"
+    assert ui_lock["version"] == "1.2.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.1.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.2.0"
 
     for doc_rel in (
         "README.md",
@@ -766,6 +766,7 @@ def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixtu
         "skills/better-call-bot/SKILL.md",
         "docs/specs/PHASE_5C_SPEC.md",
         "docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md",
+        "docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md",
         "docs/specs/README.md",
     ):
         doc_path = REPO_ROOT / doc_rel

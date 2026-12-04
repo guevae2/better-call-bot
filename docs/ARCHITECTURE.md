@@ -1,4 +1,4 @@
-# Better Call Bot (`BCB`) — `v1.1.1` Architecture Guide
+# Better Call Bot (`BCB`) — `v1.2.0` Architecture Guide
 
 Better Call Bot (`BCB`) is a standalone, `$0.00/mo`-capable Git repository worker engine with deterministic 3-gate governance, locked `git worktree` sandboxes, a native MCP App Morning Review UI, and an optional `GoogleEcosystemAdapter`.
 
@@ -19,6 +19,8 @@ better-call-bot/
 │   ├── audit.jsonl                # Secret-redacted append-only action log
 │   ├── etag-cache.json            # Private-hub ETag 304 cache for bcb watch
 │   ├── wake-ledger.jsonl          # Idempotent Mode 2 agentapi wake receipts
+│   ├── wake-thread.json           # Active per-repo rolling conversation pointer (v1.2.0)
+│   ├── wake-thread-history.jsonl  # Zero-delete archive of rotated/reset wake threads
 │   ├── spec-history/old/          # Zero-delete archive of prior .bots/*.md and config.yaml revisions
 │   ├── worktrees/<task-id>/       # Locked temporary sandboxes (mode: auto)
 │   ├── quarantine/<task-id>/      # Below-threshold (Q < 0.75) rejected runs
@@ -120,7 +122,7 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 
 ---
 
-## 7. Security Matrix (`G1`–`G14`)
+## 7. Security Matrix (`G1`–`G15`)
 
 | ID | Guardrail | Enforcement Mechanism |
 | :--- | :--- | :--- |
@@ -138,6 +140,7 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 | **G12** | GitHub trigger & sidecar lock | `gates/github_trigger.py` restricts triggers to `OWNER`/`COLLABORATOR` same-repo non-bot events (`0` `pull_request_target`, `0` `${{` in `run:`). |
 | **G13** | Zero-secret UI config & TOCTOU | `upsert_bot` / `update_repo_config` forbid credential keys, bind `prior_*_sha256` against TOCTOU, and archive to `.bcb/spec-history/old/`. |
 | **G14** | Sidecar install & permission lock | `antigravity-sidecar` enforces strict read-only `agent_permissions` (`workspace_uris` + zero-wildcard `access_grants`), validates IANA `CRON_TZ`, archives prior `sidecar.json` to `old/`, and never writes `<config_dir>/config.json` or `user_config.json`. |
+| **G15** | Rolling wake thread isolation & caps | `watcher.py` binds `<repo>/.bcb/wake-thread.json` to canonical `repo_path`, enforces `^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$` IDs, probes `get-conversation-metadata` (`workspaceUris` + archived check) before `send-message`, caps auto-rotation (`max_thread_turns` `1..100`, `max_thread_age_days` `1..90`), limits fallback to `1` `new-conversation`, archives prior threads to `wake-thread-history.jsonl`, and guarantees `0` disk writes under `--dry-run`. |
 
 ---
 
@@ -146,5 +149,5 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 - **Zero-Cost Local Inference (`local_http`):** Runs against loopback `/v1/chat/completions` servers (`127.0.0.1` / `::1`, e.g., `llama.cpp` or Ollama) within `max_tokens_per_execution` and `hourly_token_cap` bounds.
 - **Zero-Cost Co-Pilot (`mode: semi` + `ide`):** Stages read-only investigation drafts for IDE review without spawning unattended LLM loops.
 - **Zero-Cost Scheduling (`bcb schedule`):** Emits opt-in `systemd --user`, `launchd`, `/schedule`, GitHub Actions (`permissions: contents: read`), Windows Task XML, or global `--all-repos` Antigravity sidecar (`bcb schedule --render antigravity-sidecar --wake review --tz <IANA> --install`) templates without auto-enabling services or touching `<config_dir>/config.json`.
-- **Zero-Write Watch (`bcb watch --all-repos`):** Shares `1` GitHub ETag check per tick across discovered workspaces while still scanning local `.bot-proposals/` and inbox tasks under `HTTP 304`, isolates per-repo locks/errors, enforces `0` disk writes under `--dry-run`, and formats `agentapi new-conversation --title=<title> -- <prompt>` with absolute `repo=<abs_path>` anchoring.
+- **Zero-Write Watch (`bcb watch --all-repos`):** Shares `1` GitHub ETag check per tick across discovered workspaces while still scanning local `.bot-proposals/` and inbox tasks under `HTTP 304`, isolates per-repo locks/errors, enforces `0` disk writes under `--dry-run`, maintains one bounded rolling thread per repository in `<repo>/.bcb/wake-thread.json` (`--thread-mode rolling` default, `--max-thread-turns 20`, `--max-thread-age-days 14`, `--reset-thread`), probes `agentapi get-conversation-metadata` before `send-message` append, and falls back to `agentapi new-conversation --title=<title> -- <prompt>` (with absolute `repo=<abs_path>` anchoring) at most once on missing/archived/capped threads.
 - **Bounded Optional API (`official_api`):** Public `https://` API endpoints enforce `cost_cap_usd <= 2.00` per execution before every turn.

@@ -9,11 +9,11 @@ Standalone, `$0.00/mo`-capable repository worker engine with 3-gate governance, 
   - **`mode: semi` (default):** Strictly read-only co-pilot staging into `.bcb/approval-queue/` (or `inbox/`).
   - **`mode: auto`:** Isolated, locked `.bcb/worktrees/<task-id>` sandboxes verified by Gate 2A (`S_test`, G4 test-immutability lock) and Gate 2B (`Q >= 0.75`) before writing `.bot-proposals/<id>/` bundles.
 - **3-Gate Decision Model:** `< 100 ms` Gate 1 `TriggerHash` skip and tier routing, `< 50 ms` deterministic Gate 2 `Q` scoring, and Gate 3 `Sig_failure` 2-strike `STUCK` lock.
-- **Async Inbox, GitHub Triggers & Zero-Token Watch (`v1.1.1`):** Claim `status: approved` tasks via `bcb run --from-inbox`, authorize `OWNER`/`COLLABORATOR` issue/PR commands via `--from-github-event`, and run `bcb watch --all-repos` (decoupled `ETag 304` + zero-write `--dry-run` + optional Mode 2 `agentapi new-conversation` wake) or render 8 non-destructive schedules (`bcb schedule --render antigravity-sidecar [--tz <IANA>] [--install]` — never edits `<config_dir>/config.json` per **G14**).
-- **Live Fleet Telemetry & Zero-Secret UI Configuration (`v1.1.1`):** Tracks 7 bot lifecycle stages (`idle` -> `pulling_inbox` -> `worktree` -> `running_tests` -> `scoring` -> `ready`/`stuck`) with `120 s` dead-lease auto-heal, animated Fleet progress cards, and `APP_ONLY` 2-step `approval_id` configuration for `.bots/*.md` and `.bcb/config.yaml` (`0` UI credential inputs).
+- **Async Inbox, GitHub Triggers & Rolling Repo Wake (`v1.2.0`):** Claim `status: approved` tasks via `bcb run --from-inbox`, authorize `OWNER`/`COLLABORATOR` issue/PR commands via `--from-github-event`, and run `bcb watch --all-repos` (decoupled `ETag 304`, zero-write `--dry-run`, single rolling conversation per repo via `<repo>/.bcb/wake-thread.json`, `get-conversation-metadata` liveness probe, `send-message` append with bounded auto-rotation after `20` turns / `14` days, `--thread-mode {rolling,fresh}`, and `--reset-thread`) or render 8 non-destructive schedules (`bcb schedule --render antigravity-sidecar [--tz <IANA>] [--thread-mode rolling|fresh] [--install]` — never edits `<config_dir>/config.json` per **G14**).
+- **Live Fleet Telemetry & Zero-Secret UI Configuration (`v1.2.0`):** Tracks 7 bot lifecycle stages (`idle` -> `pulling_inbox` -> `worktree` -> `running_tests` -> `scoring` -> `ready`/`stuck`) with `120 s` dead-lease auto-heal, animated Fleet progress cards, and `APP_ONLY` 2-step `approval_id` configuration for `.bots/*.md` and `.bcb/config.yaml` (`0` UI credential inputs).
 - **Optional `google-ecosystem` Adapter:** Auto-detected when `.ecosystem.json` or `projects.json` is present (`--adapter standalone` forces local-only mode), enabling multi-repo discovery, `inbox/` `status: draft` routing, and user-confirmed `notebook-mcp-proxy` staging.
 
-## `v1.1.1` Quickstart
+## `v1.2.0` Quickstart
 
 ```bash
 # 1. Install dependencies (Python >=3.12,<3.14 via uv)

@@ -416,6 +416,7 @@ def render_schedule(
     command_bin: str | None = None,
     tz: str = "UTC",
     wake: Literal["none", "review", "ide"] = "none",
+    thread_mode: Literal["rolling", "fresh"] = "rolling",
     hub_repo: str | None = None,
     all_repos: bool = False,
     workspace_paths: Sequence[str | Path] | None = None,
@@ -434,6 +435,8 @@ def render_schedule(
     clean_tz = validate_iana_timezone(tz)
     if wake not in ("none", "review", "ide"):
         raise ValueError(f"Invalid wake mode '{wake}'; expected 'none', 'review', or 'ide'.")
+    if not isinstance(thread_mode, str) or thread_mode not in ("rolling", "fresh"):
+        raise ValueError(f"Invalid thread_mode '{thread_mode}'; expected 'rolling' or 'fresh'.")
     if grant_profile not in ("read_only", "read_plus_dry_run", "mcp_only"):
         raise ValueError(f"Invalid grant_profile '{grant_profile}'.")
     clean_hub_repo = _validate_hub_repo(hub_repo)
@@ -621,6 +624,8 @@ def render_schedule(
         else:
             argv.extend(["--repo", abs_repo])
         argv.extend(["--wake", wake])
+        if wake != "none":
+            argv.extend(["--thread-mode", thread_mode])
         if clean_hub_repo is not None:
             argv.extend(["--hub-repo", clean_hub_repo])
 
@@ -811,6 +816,47 @@ def _extract_wake_from_args_safe(args: Any) -> str:
     return wake_val
 
 
+def _extract_thread_mode_from_args_strict(args: Sequence[str]) -> str | None:
+    found: list[str] = []
+    skip_next = False
+    for idx, tok in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--thread-mode":
+            if idx + 1 >= len(args):
+                raise ValueError("Sidecar args contain dangling '--thread-mode' without a value.")
+            found.append(str(args[idx + 1]))
+            skip_next = True
+        elif tok.startswith("--thread-mode="):
+            found.append(tok.split("=", 1)[1])
+    if len(found) > 1:
+        raise ValueError("Sidecar args contain duplicate '--thread-mode' flags.")
+    return found[0] if found else None
+
+
+def _extract_thread_mode_from_args_safe(args: Any) -> str:
+    if not isinstance(args, list):
+        return "unknown"
+    thread_mode_val: str | None = None
+    skip_next = False
+    for idx, tok in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if not isinstance(tok, str):
+            continue
+        if tok == "--thread-mode":
+            if idx + 1 < len(args) and isinstance(args[idx + 1], str):
+                thread_mode_val = args[idx + 1]
+                skip_next = True
+            else:
+                return "unknown"
+        elif tok.startswith("--thread-mode="):
+            thread_mode_val = tok.split("=", 1)[1]
+    return thread_mode_val if thread_mode_val is not None else "rolling"
+
+
 def _validate_file_uri(uri: str) -> None:
     if _has_control_chars(uri):
         raise ValueError(f"Invalid workspace_uri '{uri}': control characters forbidden.")
@@ -864,6 +910,10 @@ def _validate_sidecar_document(doc: Any) -> tuple[str, str]:
         wake = "review" if "agent_permissions" in doc else "none"
     if wake not in ("none", "review", "ide"):
         raise ValueError(f"Invalid sidecar wake mode '{wake}'.")
+
+    thread_mode = _extract_thread_mode_from_args_strict(raw_args)
+    if thread_mode is not None and thread_mode not in ("rolling", "fresh"):
+        raise ValueError(f"Invalid sidecar thread_mode '{thread_mode}'; expected 'rolling' or 'fresh'.")
 
     if "agent_permissions" in doc:
         perms = doc["agent_permissions"]
@@ -1120,6 +1170,7 @@ def inspect_antigravity_sidecars(
                 "path": str(sc_path),
                 "display_name": display_name,
                 "wake": wake,
+                "thread_mode": _extract_thread_mode_from_args_safe(raw_args),
                 "valid": len(sc_errors) == 0,
                 "errors": sc_errors,
                 "warnings": sc_warnings,

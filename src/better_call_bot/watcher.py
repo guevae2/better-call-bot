@@ -1,4 +1,4 @@
-"""Zero-token ETag hub watcher and opt-in Mode 2 `agentapi new-conversation` wake bridge."""
+"""Zero-token ETag hub watcher and opt-in Mode 2 `agentapi` rolling/fresh wake bridge."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import shutil
 import subprocess
 from typing import Any, Literal
 from urllib.error import HTTPError
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 import urllib.request
 
 from better_call_bot import dispatcher
@@ -36,6 +36,22 @@ from better_call_bot.storage import bundler, locking
 HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 MAX_POINTER_PROMPT_CHARS = 1000
 MAX_WATCH_RESPONSE_BYTES = 512 * 1024
+
+DEFAULT_THREAD_MODE: Literal["rolling", "fresh"] = "rolling"
+VALID_THREAD_MODES = frozenset({"rolling", "fresh"})
+DEFAULT_MAX_THREAD_TURNS = 20
+MIN_MAX_THREAD_TURNS = 1
+MAX_MAX_THREAD_TURNS = 100
+DEFAULT_MAX_THREAD_AGE_DAYS = 14
+MIN_MAX_THREAD_AGE_DAYS = 1
+MAX_MAX_THREAD_AGE_DAYS = 90
+DEFAULT_METADATA_TIMEOUT_SECONDS = 15.0
+
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_CONVERSATION_ID_KEYS = ("conversationId", "conversation_id", "rootConversationId", "id")
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _POINTER_SHELL_META_RE = re.compile(r"[;|&$`<>()'\"\\!\n\r\t\x00]")
@@ -481,6 +497,728 @@ def _resolve_agentapi_bin(
     return None
 
 
+def validate_conversation_id(value: str) -> str:
+    """Validate a conversation ID against safe non-flag, non-path, printable ASCII constraints."""
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("conversation_id must be a string.")
+    if not value:
+        raise ValueError("conversation_id must be non-empty.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        raise ValueError("Invalid conversation_id: control characters and whitespace are forbidden.")
+    if value.startswith("-") or "/" in value or "\\" in value or ".." in value:
+        raise ValueError("Invalid conversation_id: leading '-', path separators, and '..' are forbidden.")
+    if not _CONVERSATION_ID_RE.fullmatch(value):
+        raise ValueError(
+            "Invalid conversation_id: must match ^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$."
+        )
+    return value
+
+
+def extract_conversation_id(stdout: str) -> str | None:
+    """Defensively parse and validate a `conversation_id` from `agentapi new-conversation` stdout."""
+    if not isinstance(stdout, str) or not stdout.strip():
+        return None
+
+    candidate_docs: list[dict[str, Any]] = []
+    stripped = stdout.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            candidate_docs.append(parsed)
+    except json.JSONDecodeError:
+        for line in stdout.splitlines():
+            line_s = line.strip()
+            if not line_s.startswith("{"):
+                continue
+            try:
+                parsed_line = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed_line, dict):
+                candidate_docs.append(parsed_line)
+
+    for doc in candidate_docs:
+        search_dicts: list[dict[str, Any]] = [doc]
+        resp = doc.get("response")
+        if isinstance(resp, dict):
+            search_dicts.append(resp)
+            conv_meta = resp.get("conversationMetadata")
+            if isinstance(conv_meta, dict):
+                meta = conv_meta.get("metadata")
+                if isinstance(meta, dict):
+                    search_dicts.append(meta)
+        top_conv_meta = doc.get("conversationMetadata")
+        if isinstance(top_conv_meta, dict):
+            top_meta = top_conv_meta.get("metadata")
+            if isinstance(top_meta, dict):
+                search_dicts.append(top_meta)
+
+        for cand in search_dicts:
+            for key in _CONVERSATION_ID_KEYS:
+                raw_val = cand.get(key)
+                if isinstance(raw_val, str) and not isinstance(raw_val, bool):
+                    try:
+                        return validate_conversation_id(raw_val.strip())
+                    except ValueError:
+                        continue
+
+    for match in _UUID_RE.finditer(stdout):
+        try:
+            return validate_conversation_id(match.group(0))
+        except ValueError:
+            continue
+    return None
+
+
+def _validate_thread_options(
+    *,
+    thread_mode: str = DEFAULT_THREAD_MODE,
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS,
+    max_thread_age_days: int = DEFAULT_MAX_THREAD_AGE_DAYS,
+    metadata_timeout_seconds: float = DEFAULT_METADATA_TIMEOUT_SECONDS,
+) -> tuple[Literal["rolling", "fresh"], int, int, float]:
+    if not isinstance(thread_mode, str) or thread_mode not in VALID_THREAD_MODES:
+        raise ValueError(f"Invalid thread_mode '{thread_mode}'; expected 'rolling' or 'fresh'.")
+    if (
+        isinstance(max_thread_turns, bool)
+        or not isinstance(max_thread_turns, int)
+        or not (MIN_MAX_THREAD_TURNS <= max_thread_turns <= MAX_MAX_THREAD_TURNS)
+    ):
+        raise ValueError(
+            f"Invalid max_thread_turns '{max_thread_turns}'; expected integer in {MIN_MAX_THREAD_TURNS}..{MAX_MAX_THREAD_TURNS}."
+        )
+    if (
+        isinstance(max_thread_age_days, bool)
+        or not isinstance(max_thread_age_days, int)
+        or not (MIN_MAX_THREAD_AGE_DAYS <= max_thread_age_days <= MAX_MAX_THREAD_AGE_DAYS)
+    ):
+        raise ValueError(
+            f"Invalid max_thread_age_days '{max_thread_age_days}'; expected integer in {MIN_MAX_THREAD_AGE_DAYS}..{MAX_MAX_THREAD_AGE_DAYS}."
+        )
+    if isinstance(metadata_timeout_seconds, bool) or not isinstance(metadata_timeout_seconds, (int, float)):
+        raise ValueError("Invalid metadata_timeout_seconds; expected a number.")
+    bounded_meta_timeout = _clamp_timeout(float(metadata_timeout_seconds), max_seconds=DEFAULT_METADATA_TIMEOUT_SECONDS)
+    return thread_mode, max_thread_turns, max_thread_age_days, bounded_meta_timeout  # type: ignore[return-value]
+
+
+def _resolve_thread_state_paths(
+    safe_repo: Path,
+    *,
+    thread_path: Path | None = None,
+    history_path: Path | None = None,
+) -> tuple[Path, Path]:
+    bcb_dir = safe_repo / ".bcb"
+    if thread_path is None or history_path is None:
+        if bcb_dir.exists() or bcb_dir.is_symlink():
+            _assert_contained_no_symlinks(bcb_dir, safe_repo, label=".bcb")
+
+    if thread_path is None:
+        resolved_thread = bcb_dir / "wake-thread.json"
+        _assert_contained_no_symlinks(resolved_thread, safe_repo, label="wake-thread.json")
+    else:
+        resolved_thread = _validate_safe_state_file(Path(thread_path), label="thread_path")
+
+    if history_path is None:
+        if thread_path is None:
+            resolved_history = bcb_dir / "wake-thread-history.jsonl"
+            _assert_contained_no_symlinks(resolved_history, safe_repo, label="wake-thread-history.jsonl")
+        else:
+            resolved_history = _validate_safe_state_file(
+                resolved_thread.parent / "wake-thread-history.jsonl",
+                label="history_path",
+            )
+    else:
+        resolved_history = _validate_safe_state_file(Path(history_path), label="history_path")
+
+    return resolved_thread, resolved_history
+
+
+def _parse_utc_iso(raw_ts: Any) -> datetime | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    cleaned = raw_ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def inspect_watch_thread(
+    repo_root: Path,
+    *,
+    thread_path: Path | None = None,
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS,
+    max_thread_age_days: int = DEFAULT_MAX_THREAD_AGE_DAYS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of `<repo>/.bcb/wake-thread.json` with symlink, repo_path, ID, and cap checks."""
+    _, bounded_turns, bounded_age_days, _ = _validate_thread_options(
+        max_thread_turns=max_thread_turns,
+        max_thread_age_days=max_thread_age_days,
+    )
+    safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
+    resolved_thread, _ = _resolve_thread_state_paths(safe_repo, thread_path=thread_path)
+
+    base: dict[str, Any] = {
+        "thread_path": str(resolved_thread),
+        "repo_path": str(safe_repo),
+        "exists": False,
+        "status": "missing",
+        "active": False,
+        "needs_rotation": True,
+        "rotation_reason": "missing",
+        "conversation_id": None,
+        "project_slug": None,
+        "created_at": None,
+        "last_woken_at": None,
+        "turn_count": None,
+        "age_days": None,
+        "max_thread_turns": bounded_turns,
+        "max_thread_age_days": bounded_age_days,
+        "warning": None,
+        "record": None,
+    }
+
+    if not resolved_thread.exists():
+        return base
+
+    base["exists"] = True
+    if not resolved_thread.is_file():
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = "wake-thread.json is not a regular file."
+        return base
+
+    try:
+        raw_text = resolved_thread.read_text(encoding="utf-8")
+        data = json.loads(raw_text) if raw_text.strip() else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = f"Corrupt wake-thread.json: {exc}"
+        return base
+
+    if not isinstance(data, dict):
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = "wake-thread.json must contain a JSON object."
+        return base
+
+    version = data.get("version")
+    if version is not None and (isinstance(version, bool) or version != 1):
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = f"Unsupported wake-thread.json version '{version}'."
+        return base
+
+    raw_slug = data.get("project_slug")
+    base["project_slug"] = raw_slug if isinstance(raw_slug, str) else None
+    raw_last_woken = data.get("last_woken_at")
+    base["last_woken_at"] = raw_last_woken if isinstance(raw_last_woken, str) else None
+
+    raw_repo_path = data.get("repo_path")
+    if not isinstance(raw_repo_path, str) or not raw_repo_path.strip() or "\x00" in raw_repo_path:
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = "Missing or invalid repo_path in wake-thread.json."
+        return base
+
+    stored_repo_has_traversal = ".." in raw_repo_path.replace("\\", "/").split("/")
+    stored_repo_canon = (
+        None
+        if (stored_repo_has_traversal or not Path(raw_repo_path).is_absolute())
+        else Path(os.path.realpath(raw_repo_path))
+    )
+    if stored_repo_canon != safe_repo:
+        raw_cid = data.get("conversation_id")
+        if isinstance(raw_cid, str):
+            try:
+                base["conversation_id"] = validate_conversation_id(raw_cid)
+            except ValueError:
+                pass
+        base["status"] = "needs_rotation"
+        base["rotation_reason"] = "repo_mismatch"
+        base["warning"] = f"wake-thread.json repo_path '{raw_repo_path}' does not match '{safe_repo}'."
+        base["record"] = dict(data)
+        return base
+
+    try:
+        cid = validate_conversation_id(data.get("conversation_id"))
+    except ValueError as exc:
+        base["status"] = "needs_rotation"
+        base["rotation_reason"] = "invalid_id"
+        base["warning"] = str(exc)
+        base["record"] = dict(data)
+        return base
+    base["conversation_id"] = cid
+
+    turn_count = data.get("turn_count")
+    if isinstance(turn_count, bool) or not isinstance(turn_count, int) or turn_count < 0:
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = "Invalid turn_count in wake-thread.json."
+        return base
+    base["turn_count"] = turn_count
+
+    created_dt = _parse_utc_iso(data.get("created_at"))
+    if created_dt is None:
+        base["status"] = "corrupt"
+        base["rotation_reason"] = "corrupt"
+        base["warning"] = "Invalid or missing created_at timestamp in wake-thread.json."
+        return base
+    base["created_at"] = data.get("created_at")
+
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now_utc = now.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now.astimezone(timezone.utc)
+    age_seconds = max(0.0, (now_utc - created_dt).total_seconds())
+    age_days = round(age_seconds / 86400.0, 4)
+    base["age_days"] = age_days
+    base["record"] = dict(data)
+
+    if turn_count >= bounded_turns:
+        base["status"] = "needs_rotation"
+        base["rotation_reason"] = "max_turns"
+        base["warning"] = f"Thread reached turn cap ({turn_count} >= {bounded_turns})."
+        return base
+
+    if age_seconds >= float(bounded_age_days) * 86400.0:
+        base["status"] = "needs_rotation"
+        base["rotation_reason"] = "max_age"
+        base["warning"] = f"Thread reached age cap ({age_days:.2f}d >= {bounded_age_days}d)."
+        return base
+
+    base["status"] = "active"
+    base["active"] = True
+    base["needs_rotation"] = False
+    base["rotation_reason"] = None
+    return base
+
+
+def _is_not_found_or_archived_detail(detail: str) -> bool:
+    lower = detail.lower()
+    return any(
+        tok in lower
+        for tok in (
+            "notfound",
+            "not found",
+            "not_found",
+            "does not exist",
+            "no such conversation",
+            "unknown conversation",
+            "deleted",
+            "archived",
+            "invalid conversation",
+        )
+    )
+
+
+def _extract_proc_error_detail(proc: subprocess.CompletedProcess[str]) -> str:
+    parts = [
+        (proc.stderr or "").strip(),
+        (proc.stdout or "").strip(),
+    ]
+    non_empty = [p for p in parts if p]
+    if non_empty:
+        return "\n".join(non_empty)
+    return f"exit {proc.returncode}"
+
+
+def _iter_metadata_dicts(doc: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return metadata dicts ordered from innermost (`metadata`) to outermost (`doc`)."""
+    ordered: list[dict[str, Any]] = []
+    resp = doc.get("response")
+    if isinstance(resp, dict):
+        conv_meta = resp.get("conversationMetadata")
+        if isinstance(conv_meta, dict):
+            meta = conv_meta.get("metadata")
+            if isinstance(meta, dict):
+                ordered.append(dict(meta))
+            ordered.append(dict(conv_meta))
+        ordered.append(dict(resp))
+    top_cm = doc.get("conversationMetadata")
+    if isinstance(top_cm, dict):
+        top_meta = top_cm.get("metadata")
+        if isinstance(top_meta, dict):
+            ordered.append(dict(top_meta))
+        ordered.append(dict(top_cm))
+    meta = doc.get("metadata")
+    if isinstance(meta, dict):
+        ordered.append(dict(meta))
+    ordered.append(dict(doc))
+    return ordered
+
+
+def _extract_metadata_payload(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    dicts = _iter_metadata_dicts(doc)
+    return dicts[0] if dicts else None
+
+
+def _is_archived_or_closed_metadata(dicts: Sequence[Mapping[str, Any]]) -> bool:
+    for d in dicts:
+        if (
+            d.get("archived") is True
+            or d.get("isArchived") is True
+            or d.get("deleted") is True
+            or d.get("isDeleted") is True
+        ):
+            return True
+        for key in ("status", "state"):
+            raw_state = d.get(key)
+            if isinstance(raw_state, str):
+                norm = raw_state.strip().lower()
+                if norm in ("archived", "deleted", "closed") or norm.endswith(
+                    ("_archived", "_deleted", "_closed")
+                ):
+                    return True
+    return False
+
+
+def _workspace_uri_matches_repo(raw_uri: str, safe_repo: Path) -> bool:
+    if not isinstance(raw_uri, str) or not raw_uri.strip() or "\x00" in raw_uri:
+        return False
+    cleaned = raw_uri.strip()
+    if cleaned.lower().startswith("file://"):
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() != "file" or parsed.netloc.lower() not in ("", "localhost"):
+            return False
+        decoded = unquote(parsed.path)
+        if not decoded or not os.path.isabs(decoded) or ".." in decoded.replace("\\", "/").split("/"):
+            return False
+        return Path(os.path.realpath(decoded)) == safe_repo
+    if not os.path.isabs(cleaned) or ".." in cleaned.replace("\\", "/").split("/"):
+        return False
+    return Path(os.path.realpath(cleaned)) == safe_repo
+
+
+def check_agentapi_conversation_alive(
+    agentapi_bin: str,
+    conversation_id: str,
+    *,
+    expected_repo: Path,
+    timeout_seconds: float = DEFAULT_METADATA_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Probe whether `conversation_id` is live and belongs to `expected_repo` via `get-conversation-metadata`."""
+    clean_cid = validate_conversation_id(conversation_id)
+    safe_repo = _resolve_safe_dir_path(expected_repo, label="expected_repo")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("Invalid timeout_seconds; expected a number.")
+    bounded_timeout = _clamp_timeout(
+        float(timeout_seconds), max_seconds=DEFAULT_METADATA_TIMEOUT_SECONDS
+    )
+
+    resolved_bin = _resolve_agentapi_bin(agentapi_bin)
+    if resolved_bin is None:
+        return {
+            "alive": False,
+            "reason": "agentapi_unavailable",
+            "metadata": None,
+            "transient_error": True,
+        }
+
+    cmd = [resolved_bin, "get-conversation-metadata", clean_cid]
+    env = dict(os.environ)
+    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if project_id:
+        env["ANTIGRAVITY_PROJECT_ID"] = project_id
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=safe_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=bounded_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "alive": False,
+            "reason": "metadata_timeout",
+            "metadata": None,
+            "transient_error": True,
+        }
+    except OSError as exc:
+        return {
+            "alive": False,
+            "reason": f"metadata_os_error: {exc}",
+            "metadata": None,
+            "transient_error": True,
+        }
+
+    parsed_json: dict[str, Any] | None = None
+    raw_stdout = (proc.stdout or "").strip()
+    if raw_stdout:
+        try:
+            loaded = json.loads(raw_stdout)
+            if isinstance(loaded, dict):
+                parsed_json = loaded
+        except json.JSONDecodeError:
+            parsed_json = None
+
+    json_error = ""
+    if parsed_json is not None and parsed_json.get("error"):
+        json_error = str(parsed_json["error"]).strip()
+
+    if proc.returncode != 0 or json_error:
+        detail = json_error or _extract_proc_error_detail(proc)
+        if _is_not_found_or_archived_detail(detail):
+            return {
+                "alive": False,
+                "reason": "not_found_or_archived",
+                "metadata": None,
+                "transient_error": False,
+            }
+        return {
+            "alive": False,
+            "reason": f"metadata_error: {detail}",
+            "metadata": None,
+            "transient_error": True,
+        }
+
+    if not raw_stdout:
+        return {
+            "alive": False,
+            "reason": "metadata_empty_response",
+            "metadata": None,
+            "transient_error": True,
+        }
+
+    if parsed_json is None:
+        return {
+            "alive": False,
+            "reason": "metadata_invalid_json",
+            "metadata": None,
+            "transient_error": True,
+        }
+
+    meta_dicts = _iter_metadata_dicts(parsed_json)
+    meta = meta_dicts[0] if meta_dicts else None
+    if meta_dicts:
+        if _is_archived_or_closed_metadata(meta_dicts):
+            return {
+                "alive": False,
+                "reason": "not_found_or_archived",
+                "metadata": meta,
+                "transient_error": False,
+            }
+
+        ws_uris: Any = None
+        for d in meta_dicts:
+            cand_ws = d.get("workspaceUris")
+            if cand_ws is None:
+                cand_ws = d.get("workspace_uris")
+            if isinstance(cand_ws, list):
+                ws_uris = cand_ws
+                break
+        if isinstance(ws_uris, list) and ws_uris:
+            str_uris = [u for u in ws_uris if isinstance(u, str) and u.strip()]
+            if str_uris and not any(_workspace_uri_matches_repo(u, safe_repo) for u in str_uris):
+                return {
+                    "alive": False,
+                    "reason": "workspace_mismatch",
+                    "metadata": meta,
+                    "transient_error": False,
+                }
+
+    return {
+        "alive": True,
+        "reason": "ok",
+        "metadata": meta,
+        "transient_error": False,
+    }
+
+
+def _classify_send_message_error(
+    detail: str, *, used_as_user: bool
+) -> Literal["non_sidecar_as_user", "terminal_thread", "transient"]:
+    lower = (detail or "").lower()
+    if used_as_user:
+        is_sidecar_rejection = any(
+            tok in lower
+            for tok in (
+                "non-sidecar",
+                "non_sidecar",
+                "only available to sidecar",
+                "only sidecar",
+                "not a sidecar",
+                "must be a sidecar",
+                "requires sidecar",
+            )
+        )
+        if not is_sidecar_rejection and ("as-user" in lower or "as_user" in lower):
+            is_sidecar_rejection = any(
+                tok in lower
+                for tok in (
+                    "sidecar",
+                    "only",
+                    "allow",
+                    "permit",
+                    "permission",
+                    "forbid",
+                    "reject",
+                    "unavail",
+                    "restrict",
+                    "flag",
+                    "denied",
+                    "unauth",
+                )
+            )
+        if is_sidecar_rejection:
+            return "non_sidecar_as_user"
+
+    if any(
+        tok in lower
+        for tok in (
+            "notfound",
+            "not found",
+            "not_found",
+            "no such conversation",
+            "unknown conversation",
+            "conversation does not exist",
+            "does not exist",
+            "archived",
+            "deleted",
+            "invalid recipient",
+            "recipient not found",
+            "conversation closed",
+            "closed conversation",
+        )
+    ):
+        return "terminal_thread"
+
+    return "transient"
+
+
+def reset_watch_thread(
+    repo_root: Path,
+    *,
+    thread_path: Path | None = None,
+    history_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Archive any active `wake-thread.json` (`rotation_reason='manual_reset'`) and remove the pointer."""
+    safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
+    if not safe_repo.is_dir():
+        raise FileNotFoundError(f"Repository directory does not exist: {safe_repo}")
+    resolved_thread, resolved_history = _resolve_thread_state_paths(
+        safe_repo, thread_path=thread_path, history_path=history_path
+    )
+
+    if dry_run:
+        insp = inspect_watch_thread(safe_repo, thread_path=resolved_thread)
+        return {
+            "status": "dry_run",
+            "repo_path": str(safe_repo),
+            "reset": False,
+            "had_active_thread": bool(insp["exists"]),
+            "active_conversation_id": insp["conversation_id"],
+            "thread_path": str(resolved_thread),
+        }
+
+    if not resolved_thread.exists():
+        return {
+            "status": "noop",
+            "repo_path": str(safe_repo),
+            "reset": False,
+            "had_active_thread": False,
+            "active_conversation_id": None,
+            "thread_path": str(resolved_thread),
+        }
+
+    with locking.AtomicFileLock(resolved_thread):
+        if not resolved_thread.exists():
+            return {
+                "status": "noop",
+                "repo_path": str(safe_repo),
+                "reset": False,
+                "had_active_thread": False,
+                "active_conversation_id": None,
+                "thread_path": str(resolved_thread),
+            }
+        active_cid: str | None = None
+        archive_entry: dict[str, Any]
+        try:
+            raw_text = resolved_thread.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text) if raw_text.strip() else None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw_text = ""
+            parsed = None
+
+        if isinstance(parsed, dict):
+            archive_entry = dict(parsed)
+            raw_cid = parsed.get("conversation_id")
+            if isinstance(raw_cid, str):
+                try:
+                    active_cid = validate_conversation_id(raw_cid)
+                except ValueError:
+                    active_cid = None
+        else:
+            archive_entry = {
+                "version": 1,
+                "repo_path": str(safe_repo),
+                "corrupt_raw": raw_text[:512],
+            }
+        archive_entry["rotated_at"] = _utc_iso()
+        archive_entry["rotation_reason"] = "manual_reset"
+        locking.append_jsonl_locked(resolved_history, archive_entry)
+        resolved_thread.unlink()
+
+    return {
+        "status": "reset",
+        "repo_path": str(safe_repo),
+        "reset": True,
+        "had_active_thread": True,
+        "active_conversation_id": active_cid,
+        "archived_to": str(resolved_history),
+        "thread_path": str(resolved_thread),
+    }
+
+
+def _archive_prior_thread_unlocked(
+    thread_p: Path,
+    history_p: Path,
+    *,
+    safe_repo: Path,
+    safe_slug: str,
+    rotated_at: str,
+    rotation_reason: str,
+) -> None:
+    if not thread_p.exists():
+        return
+    raw_text = ""
+    parsed: Any = None
+    try:
+        raw_text = thread_p.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text) if raw_text.strip() else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+
+    if isinstance(parsed, dict):
+        archive_entry = dict(parsed)
+    else:
+        archive_entry = {
+            "version": 1,
+            "project_slug": safe_slug,
+            "repo_path": str(safe_repo),
+            "conversation_id": None,
+            "corrupt_raw": raw_text[:512],
+        }
+    archive_entry["rotated_at"] = rotated_at
+    archive_entry["rotation_reason"] = rotation_reason
+    locking.append_jsonl_locked(history_p, archive_entry)
+
+
 def invoke_agentapi_wake(
     repo_root: Path,
     pointer_paths: Sequence[str],
@@ -492,8 +1230,20 @@ def invoke_agentapi_wake(
     agentapi_bin: str | None = None,
     dry_run: bool = False,
     timeout_seconds: float = 30.0,
+    thread_mode: Literal["rolling", "fresh"] = DEFAULT_THREAD_MODE,
+    thread_path: Path | None = None,
+    history_path: Path | None = None,
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS,
+    max_thread_age_days: int = DEFAULT_MAX_THREAD_AGE_DAYS,
+    metadata_timeout_seconds: float = DEFAULT_METADATA_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Invoke `agentapi new-conversation` once per `(project_slug, content_sha256)` with a 1-line ASCII prompt."""
+    """Invoke `agentapi` wake once per `(project_slug, content_sha256)` using rolling append or fresh creation."""
+    clean_thread_mode, bounded_turns, bounded_age_days, bounded_meta_timeout = _validate_thread_options(
+        thread_mode=thread_mode,
+        max_thread_turns=max_thread_turns,
+        max_thread_age_days=max_thread_age_days,
+        metadata_timeout_seconds=metadata_timeout_seconds,
+    )
     safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
     if not safe_repo.is_dir():
         raise FileNotFoundError(f"Repository directory does not exist: {safe_repo}")
@@ -501,7 +1251,12 @@ def invoke_agentapi_wake(
         raise ValueError(f"Invalid content_sha256 '{content_sha256}'; expected 64 hex chars.")
     clean_sha = content_sha256.strip().lower()
     ledger_p = _validate_safe_state_file(Path(ledger_path), label="ledger_path")
-    bounded_timeout = _clamp_timeout(timeout_seconds, max_seconds=30.0)
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("Invalid timeout_seconds; expected a number.")
+    bounded_timeout = _clamp_timeout(float(timeout_seconds), max_seconds=30.0)
+    thread_p, history_p = _resolve_thread_state_paths(
+        safe_repo, thread_path=thread_path, history_path=history_path
+    )
 
     safe_slug = validate_slug(project_slug, field_name="project_slug")
     prompt = build_agentapi_pointer_prompt(
@@ -527,6 +1282,7 @@ def invoke_agentapi_wake(
             return {
                 "status": "deduplicated",
                 "woken": False,
+                "thread_mode": clean_thread_mode,
                 "project_slug": safe_slug,
                 "content_sha256": clean_sha,
                 "kind": kind,
@@ -534,11 +1290,65 @@ def invoke_agentapi_wake(
                 "prompt": prompt,
                 "cwd": str(safe_repo),
             }
-        preview_bin = _resolve_agentapi_bin(agentapi_bin) or "agentapi"
-        preview_cmd = [preview_bin, "new-conversation", f"--title={safe_ascii_title}", "--", prompt]
-        return {
+        resolved_dry_bin = _resolve_agentapi_bin(agentapi_bin)
+        preview_bin = resolved_dry_bin or "agentapi"
+        planned_action: Literal["new", "append", "rotate"] = "new"
+        rotation_reason: str | None = None
+        planned_cid: str | None = None
+        metadata_probe_warning: str | None = None
+
+        if clean_thread_mode == "rolling":
+            insp = inspect_watch_thread(
+                safe_repo,
+                thread_path=thread_p,
+                max_thread_turns=bounded_turns,
+                max_thread_age_days=bounded_age_days,
+            )
+            planned_cid = insp["conversation_id"]
+            if not insp["exists"]:
+                planned_action = "new"
+                rotation_reason = "missing"
+            elif insp["needs_rotation"]:
+                planned_action = "rotate"
+                rotation_reason = insp["rotation_reason"]
+            else:
+                assert planned_cid is not None
+                if resolved_dry_bin is not None:
+                    probe = check_agentapi_conversation_alive(
+                        resolved_dry_bin,
+                        planned_cid,
+                        expected_repo=safe_repo,
+                        timeout_seconds=bounded_meta_timeout,
+                    )
+                    if probe["alive"]:
+                        planned_action = "append"
+                    elif not probe["transient_error"]:
+                        planned_action = "rotate"
+                        rotation_reason = probe["reason"]
+                    else:
+                        planned_action = "append"
+                        metadata_probe_warning = probe["reason"]
+                else:
+                    planned_action = "append"
+
+        if planned_action == "append" and planned_cid is not None:
+            preview_cmd = [
+                preview_bin,
+                "send-message",
+                "--as-user",
+                planned_cid,
+                prompt,
+            ]
+        else:
+            preview_cmd = [preview_bin, "new-conversation", f"--title={safe_ascii_title}", "--", prompt]
+
+        dry_res: dict[str, Any] = {
             "status": "dry_run",
             "woken": False,
+            "planned_action": planned_action,
+            "rotation_reason": rotation_reason,
+            "thread_mode": clean_thread_mode,
+            "conversation_id": planned_cid,
             "project_slug": safe_slug,
             "content_sha256": clean_sha,
             "kind": kind,
@@ -547,6 +1357,9 @@ def invoke_agentapi_wake(
             "prompt": prompt,
             "cwd": str(safe_repo),
         }
+        if metadata_probe_warning is not None:
+            dry_res["metadata_probe_warning"] = metadata_probe_warning
+        return dry_res
 
     with locking.AtomicFileLock(ledger_p):
         already_woken = _is_wake_deduplicated_unlocked(
@@ -556,6 +1369,7 @@ def invoke_agentapi_wake(
         return {
             "status": "deduplicated",
             "woken": False,
+            "thread_mode": clean_thread_mode,
             "project_slug": safe_slug,
             "content_sha256": clean_sha,
             "kind": kind,
@@ -568,6 +1382,7 @@ def invoke_agentapi_wake(
         return {
             "status": "unavailable",
             "woken": False,
+            "thread_mode": clean_thread_mode,
             "project_slug": safe_slug,
             "content_sha256": clean_sha,
             "detail": "agentapi binary not found.",
@@ -577,6 +1392,182 @@ def invoke_agentapi_wake(
     project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
     if project_id:
         env["ANTIGRAVITY_PROJECT_ID"] = project_id
+
+    had_prior_file = False
+    rotation_reason: str | None = None
+    active_cid: str | None = None
+    prior_record: dict[str, Any] | None = None
+
+    if clean_thread_mode == "rolling":
+        with locking.AtomicFileLock(thread_p):
+            insp = inspect_watch_thread(
+                safe_repo,
+                thread_path=thread_p,
+                max_thread_turns=bounded_turns,
+                max_thread_age_days=bounded_age_days,
+            )
+        had_prior_file = bool(insp["exists"])
+        rotation_reason = insp["rotation_reason"]
+        if not insp["needs_rotation"] and insp["conversation_id"] is not None:
+            active_cid = insp["conversation_id"]
+            prior_record = insp["record"]
+            probe = check_agentapi_conversation_alive(
+                resolved_bin,
+                active_cid,
+                expected_repo=safe_repo,
+                timeout_seconds=bounded_meta_timeout,
+            )
+            if not probe["alive"]:
+                if probe["transient_error"]:
+                    return {
+                        "status": "error",
+                        "woken": False,
+                        "thread_mode": clean_thread_mode,
+                        "conversation_id": active_cid,
+                        "project_slug": safe_slug,
+                        "content_sha256": clean_sha,
+                        "detail": probe["reason"],
+                    }
+                rotation_reason = probe["reason"]
+                active_cid = None
+
+        if active_cid is not None:
+            used_as_user = True
+            send_cmd = [
+                resolved_bin,
+                "send-message",
+                "--as-user",
+                active_cid,
+                prompt,
+            ]
+            try:
+                send_proc = subprocess.run(
+                    send_cmd,
+                    cwd=safe_repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    timeout=bounded_timeout,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {
+                    "status": "error",
+                    "woken": False,
+                    "thread_mode": clean_thread_mode,
+                    "conversation_id": active_cid,
+                    "project_slug": safe_slug,
+                    "content_sha256": clean_sha,
+                    "detail": str(exc),
+                }
+
+            if send_proc.returncode != 0:
+                send_detail = _extract_proc_error_detail(send_proc)
+                err_class = _classify_send_message_error(send_detail, used_as_user=True)
+                if err_class == "non_sidecar_as_user":
+                    used_as_user = False
+                    retry_cmd = [
+                        resolved_bin,
+                        "send-message",
+                        f"--title={safe_ascii_title}",
+                        active_cid,
+                        prompt,
+                    ]
+                    try:
+                        send_proc = subprocess.run(
+                            retry_cmd,
+                            cwd=safe_repo,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            shell=False,
+                            timeout=bounded_timeout,
+                            check=False,
+                        )
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        return {
+                            "status": "error",
+                            "woken": False,
+                            "thread_mode": clean_thread_mode,
+                            "conversation_id": active_cid,
+                            "project_slug": safe_slug,
+                            "content_sha256": clean_sha,
+                            "detail": str(exc),
+                        }
+                    if send_proc.returncode != 0:
+                        send_detail = _extract_proc_error_detail(send_proc)
+                        err_class = _classify_send_message_error(send_detail, used_as_user=False)
+                    else:
+                        err_class = "transient"  # unused; returncode == 0 handled below
+
+            if send_proc.returncode == 0:
+                now_iso = _utc_iso()
+                with locking.AtomicFileLock(thread_p):
+                    cur_insp = inspect_watch_thread(
+                        safe_repo,
+                        thread_path=thread_p,
+                        max_thread_turns=bounded_turns,
+                        max_thread_age_days=bounded_age_days,
+                    )
+                    base_rec = dict(cur_insp["record"] or prior_record or {})
+                    prev_turns = cur_insp["turn_count"] if isinstance(cur_insp["turn_count"], int) else 1
+                    new_turn_count = prev_turns + 1
+                    updated_record = {
+                        "version": 1,
+                        "project_slug": safe_slug,
+                        "repo_path": str(safe_repo),
+                        "conversation_id": active_cid,
+                        "created_at": base_rec.get("created_at") or now_iso,
+                        "last_woken_at": now_iso,
+                        "turn_count": new_turn_count,
+                        "last_content_sha256": clean_sha,
+                        "last_kind": kind,
+                    }
+                    locking.atomic_write_json(thread_p, updated_record)
+
+                locking.append_jsonl_locked(
+                    ledger_p,
+                    {
+                        "timestamp": now_iso,
+                        "project_slug": safe_slug,
+                        "content_sha256": clean_sha,
+                        "kind": kind,
+                        "pointer_paths": clean_paths,
+                        "status": "woken",
+                        "delivery": "append",
+                        "conversation_id": active_cid,
+                        "thread_mode": clean_thread_mode,
+                    },
+                )
+                return {
+                    "status": "woken",
+                    "woken": True,
+                    "delivery": "append",
+                    "thread_mode": clean_thread_mode,
+                    "conversation_id": active_cid,
+                    "turn_count": new_turn_count,
+                    "used_as_user": used_as_user,
+                    "project_slug": safe_slug,
+                    "content_sha256": clean_sha,
+                    "kind": kind,
+                    "title": safe_ascii_title,
+                    "prompt": prompt,
+                }
+
+            if err_class == "terminal_thread":
+                rotation_reason = "send_failed_terminal"
+            else:
+                return {
+                    "status": "error",
+                    "woken": False,
+                    "returncode": send_proc.returncode,
+                    "thread_mode": clean_thread_mode,
+                    "conversation_id": active_cid,
+                    "project_slug": safe_slug,
+                    "content_sha256": clean_sha,
+                    "detail": send_detail,
+                }
 
     cmd = [resolved_bin, "new-conversation", f"--title={safe_ascii_title}", "--", prompt]
     try:
@@ -594,6 +1585,7 @@ def invoke_agentapi_wake(
         return {
             "status": "error",
             "woken": False,
+            "thread_mode": clean_thread_mode,
             "project_slug": safe_slug,
             "content_sha256": clean_sha,
             "detail": str(exc),
@@ -604,32 +1596,82 @@ def invoke_agentapi_wake(
             "status": "error",
             "woken": False,
             "returncode": proc.returncode,
+            "thread_mode": clean_thread_mode,
             "project_slug": safe_slug,
             "content_sha256": clean_sha,
-            "detail": (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}",
+            "detail": _extract_proc_error_detail(proc),
         }
 
-    locking.append_jsonl_locked(
-        ledger_p,
-        {
-            "timestamp": _utc_iso(),
-            "project_slug": safe_slug,
-            "content_sha256": clean_sha,
-            "kind": kind,
-            "pointer_paths": clean_paths,
-            "status": "woken",
-        },
+    now_iso = _utc_iso()
+    new_cid = extract_conversation_id(proc.stdout)
+    delivery: Literal["new", "rotated"] = (
+        "rotated" if (clean_thread_mode == "rolling" and had_prior_file) else "new"
     )
 
-    return {
+    if clean_thread_mode == "rolling":
+        with locking.AtomicFileLock(thread_p):
+            if had_prior_file:
+                _archive_prior_thread_unlocked(
+                    thread_p,
+                    history_p,
+                    safe_repo=safe_repo,
+                    safe_slug=safe_slug,
+                    rotated_at=now_iso,
+                    rotation_reason=rotation_reason or "rotated",
+                )
+            if new_cid is not None:
+                new_record = {
+                    "version": 1,
+                    "project_slug": safe_slug,
+                    "repo_path": str(safe_repo),
+                    "conversation_id": new_cid,
+                    "created_at": now_iso,
+                    "last_woken_at": now_iso,
+                    "turn_count": 1,
+                    "last_content_sha256": clean_sha,
+                    "last_kind": kind,
+                }
+                locking.atomic_write_json(thread_p, new_record)
+            elif had_prior_file and thread_p.exists():
+                thread_p.unlink()
+
+    ledger_record: dict[str, Any] = {
+        "timestamp": now_iso,
+        "project_slug": safe_slug,
+        "content_sha256": clean_sha,
+        "kind": kind,
+        "pointer_paths": clean_paths,
+        "status": "woken",
+        "delivery": delivery,
+        "conversation_id": new_cid,
+        "thread_mode": clean_thread_mode,
+    }
+    if delivery == "rotated" and rotation_reason is not None:
+        ledger_record["rotation_reason"] = rotation_reason
+    if new_cid is None:
+        ledger_record["warning"] = "conversation_id_unparsed"
+
+    locking.append_jsonl_locked(ledger_p, ledger_record)
+
+    res: dict[str, Any] = {
         "status": "woken",
         "woken": True,
+        "delivery": delivery,
+        "thread_mode": clean_thread_mode,
+        "conversation_id": new_cid,
         "project_slug": safe_slug,
         "content_sha256": clean_sha,
         "kind": kind,
         "title": safe_ascii_title,
         "prompt": prompt,
     }
+    if clean_thread_mode == "rolling" and new_cid is not None:
+        res["turn_count"] = 1
+    if delivery == "rotated" and rotation_reason is not None:
+        res["rotation_reason"] = rotation_reason
+    if new_cid is None:
+        res["warning"] = "conversation_id_unparsed"
+    return res
 
 
 def _discover_pending_proposals(p_dir: Path, repo_root: Path) -> list[dict[str, str]]:
@@ -734,12 +1776,22 @@ def run_watch_tick(
     etag_request_fn: RequestFn | None = None,
     agentapi_bin: str | None = None,
     precomputed_etag: ETagCheckResult | None = None,
+    thread_mode: Literal["rolling", "fresh"] = DEFAULT_THREAD_MODE,
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS,
+    max_thread_age_days: int = DEFAULT_MAX_THREAD_AGE_DAYS,
+    metadata_timeout_seconds: float = DEFAULT_METADATA_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Execute one bounded watch tick with decoupled ETag 304, zero-write dry-run, and Mode 1/2 wake."""
     if wake not in ("none", "review", "ide"):
         raise ValueError(f"Invalid wake mode '{wake}'; expected 'none', 'review', or 'ide'.")
     if adapter_mode not in ("auto", "standalone", "ecosystem"):
         raise ValueError(f"Invalid adapter_mode '{adapter_mode}'; expected 'auto', 'standalone', or 'ecosystem'.")
+    clean_thread_mode, bounded_turns, bounded_age_days, bounded_meta_timeout = _validate_thread_options(
+        thread_mode=thread_mode,
+        max_thread_turns=max_thread_turns,
+        max_thread_age_days=max_thread_age_days,
+        metadata_timeout_seconds=metadata_timeout_seconds,
+    )
 
     safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
     if not safe_repo.is_dir():
@@ -864,11 +1916,16 @@ def run_watch_tick(
             kind=wake_kind,
             agentapi_bin=agentapi_bin,
             dry_run=dry_run,
+            thread_mode=clean_thread_mode,
+            max_thread_turns=bounded_turns,
+            max_thread_age_days=bounded_age_days,
+            metadata_timeout_seconds=bounded_meta_timeout,
         )
         res = {
             "status": wake_result["status"],
             "repo_path": str(safe_repo),
             "wake": wake,
+            "thread_mode": clean_thread_mode,
             "woken": bool(wake_result.get("woken", False)),
             "proposals_pending": len(proposals),
             "inbox_tasks_pending": len(tasks),
@@ -896,12 +1953,22 @@ def run_watch_all_repos(
     adapter_mode: str = "auto",
     etag_request_fn: RequestFn | None = None,
     agentapi_bin: str | None = None,
+    thread_mode: Literal["rolling", "fresh"] = DEFAULT_THREAD_MODE,
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS,
+    max_thread_age_days: int = DEFAULT_MAX_THREAD_AGE_DAYS,
+    metadata_timeout_seconds: float = DEFAULT_METADATA_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Watch all discovered repositories in one bounded tick, sharing a single ETag check."""
     if wake not in ("none", "review", "ide"):
         raise ValueError(f"Invalid wake mode '{wake}'; expected 'none', 'review', or 'ide'.")
     if adapter_mode not in ("auto", "standalone", "ecosystem"):
         raise ValueError(f"Invalid adapter_mode '{adapter_mode}'; expected 'auto', 'standalone', or 'ecosystem'.")
+    clean_thread_mode, bounded_turns, bounded_age_days, bounded_meta_timeout = _validate_thread_options(
+        thread_mode=thread_mode,
+        max_thread_turns=max_thread_turns,
+        max_thread_age_days=max_thread_age_days,
+        metadata_timeout_seconds=metadata_timeout_seconds,
+    )
 
     safe_root = _resolve_safe_dir_path(root_hint, label="root_hint")
     if not safe_root.is_dir():
@@ -960,6 +2027,10 @@ def run_watch_all_repos(
                 etag_request_fn=etag_request_fn,
                 agentapi_bin=agentapi_bin,
                 precomputed_etag=shared_etag,
+                thread_mode=clean_thread_mode,
+                max_thread_turns=bounded_turns,
+                max_thread_age_days=bounded_age_days,
+                metadata_timeout_seconds=bounded_meta_timeout,
             )
         except Exception as exc:
             tick_res = {

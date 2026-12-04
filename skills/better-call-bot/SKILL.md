@@ -102,7 +102,7 @@ proposal without mutating the primary branch.
      `.bcb/pr-drafts/` fallback, or `.bot-proposals/old/` zero-delete
      archiving, and appending an entry to `.bcb/audit.jsonl`.
 
-## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.1.1`)
+## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.2.0`)
 
 - **Stage Progress & Auto-Heal:** Each Fleet card displays the 6-node
   lifecycle track (`pulling_inbox` -> `worktree` -> `running_tests` ->
@@ -117,14 +117,20 @@ proposal without mutating the primary branch.
     `.bcb/config.yaml`. Switching to `mode: auto` switches `ide` to
     `local_http` (`127.0.0.1` / `::1`); `official_api` reads strictly from the
     host `BCB_API_KEY` environment variable.
-- **Zero-Token Watch & Global Sidecar (`v1.1.1` / `G14`):**
+- **Rolling Watch Thread & Global Sidecar (`v1.2.0` / `G14`–`G15`):**
   - Run `bcb watch --all-repos --wake none` (or `--wake review --dry-run` to
-    preview exact `agentapi new-conversation --title=... -- <prompt>` commands
+    preview `planned_action` `new|append|rotate` and exact `agentapi` commands
     with zero disk writes). Remote `HTTP 304` still scans local
     `.bot-proposals/` and inbox tasks.
+  - Default `--thread-mode rolling` maintains one active `conversation_id` per
+    repository in `<repo>/.bcb/wake-thread.json`, checks liveness via
+    `get-conversation-metadata`, appends via `send-message`, and rotates
+    automatically (archiving to `<repo>/.bcb/wake-thread-history.jsonl`) at
+    `--max-thread-turns 20`, `--max-thread-age-days 14`, or when archived/deleted
+    (use `--thread-mode fresh` to opt out or `--reset-thread` to rotate manually).
   - Render or safely install the single global multi-repo sidecar via
-    `bcb schedule --render antigravity-sidecar --wake review --tz <IANA> --install`
+    `bcb schedule --render antigravity-sidecar --wake review --thread-mode rolling --tz <IANA> --install`
     (archives prior `sidecar.json` to `old/`, emits strict read-only
     `agent_permissions` with `0` wildcards, and never writes
     `<config_dir>/config.json` or `user_config.json`; inspect anytime with
-    `bcb doctor --repo .`).
+    `bcb doctor --repo .` and `bcb status --repo . --json`).
