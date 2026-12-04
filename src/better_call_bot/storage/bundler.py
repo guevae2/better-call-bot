@@ -1,0 +1,368 @@
+"""Proposal bundle serializer (`.bot-proposals/<id>/`), integrity guard, and `old/` archiver."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from typing import Any
+
+from better_call_bot.action_gate import ActionVerdict
+from better_call_bot.gates.judge import ROLE_CRITICALITY, JudgeResult
+from better_call_bot.gates.oracle import OracleResult
+from better_call_bot.linter import archive_to_old, validate_artifact
+from better_call_bot.storage.locking import atomic_write_json
+
+_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RESERVED_BUNDLE_NAMES = frozenset({"applied", "old", "quarantine"})
+_SAFE_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+
+
+class BundleError(RuntimeError):
+    """Base error for `.bot-proposals/` serialization and review operations."""
+
+
+class BundleIntegrityError(BundleError):
+    """Raised when prepared metadata and observed oracle/patch hashes do not match."""
+
+
+class BundleApplyError(BundleError):
+    """Raised when `git am --3way` fails to apply a verified proposal bundle."""
+
+
+def _validate_bundle_id(bundle_id: str, *, label: str = "proposal_id") -> str:
+    if not isinstance(bundle_id, str):
+        raise BundleError(f"Invalid {label}: expected string.")
+    cleaned = bundle_id.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or "\x00" in cleaned
+        or cleaned in _RESERVED_BUNDLE_NAMES
+        or not _BUNDLE_ID_RE.match(cleaned)
+    ):
+        raise BundleError(f"Invalid {label} '{bundle_id}': must be a safe single segment.")
+    return cleaned
+
+
+def _resolve_contained_bundle_dir(
+    base_dir: str | Path,
+    bundle_id: str,
+    *,
+    label: str = "proposal_id",
+    must_exist: bool = False,
+) -> tuple[Path, Path]:
+    safe_id = _validate_bundle_id(bundle_id, label=label)
+    root = Path(os.path.realpath(base_dir))
+    raw_dir = root / safe_id
+    if raw_dir.is_symlink():
+        raise BundleError(f"Bundle path '{raw_dir}' must not be a symlink.")
+    resolved = Path(os.path.realpath(raw_dir))
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError as exc:
+        raise BundleError(f"Bundle path '{raw_dir}' escapes containment root '{root}'.") from exc
+    if resolved == root or len(rel.parts) != 1:
+        raise BundleError(f"Bundle path '{raw_dir}' must be a direct child of '{root}'.")
+    if must_exist and not resolved.is_dir():
+        raise FileNotFoundError(f"Proposal bundle not found: {resolved}")
+    return root, resolved
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def export_worktree_patch(worktree_path: str | Path, base_sha: str) -> str:
+    """Export commit patch text via shell-free `git format-patch --stdout <base_sha>..HEAD`."""
+    ref = base_sha.strip()
+    if not ref or ref.startswith("-") or any(c.isspace() or c == "\x00" for c in ref) or ".." in ref:
+        raise BundleError(f"Invalid base_sha '{base_sha}'.")
+    wt = Path(os.path.realpath(worktree_path))
+    verify = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    if verify.returncode != 0:
+        raise BundleError(f"Invalid base_sha '{base_sha}': {(verify.stderr or verify.stdout).strip()}")
+    resolved_sha = verify.stdout.strip()
+    if not _SAFE_SHA_RE.match(resolved_sha):
+        raise BundleError(f"Unexpected resolved base_sha '{resolved_sha}'.")
+
+    proc = subprocess.run(
+        ["git", "format-patch", "--stdout", f"{resolved_sha}..HEAD", "--"],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BundleError(
+            f"git format-patch failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc.stdout
+
+
+def write_proposal_bundle(
+    proposals_dir: str | Path,
+    *,
+    proposal_id: str,
+    verdict: ActionVerdict,
+    base_sha: str,
+    branch_name: str,
+    patch_text: str,
+    oracle_result: OracleResult,
+    judge_result: JudgeResult,
+    summary_md: str,
+    bot_execution_id: str,
+    rebase_status: str = "CLEAN",
+    now: datetime | None = None,
+) -> Path:
+    """Validate and serialize an observed-oracle-verified `.bot-proposals/<id>/` bundle."""
+    if oracle_result.s_test != 1 or not oracle_result.passed:
+        raise BundleIntegrityError("Cannot write Morning Review bundle when OracleResult s_test != 1.")
+
+    validate_artifact("patch", patch_text)
+    validate_artifact("summary", summary_md)
+
+    safe_id = _validate_bundle_id(proposal_id, label="proposal_id")
+    _root, bundle_dir = _resolve_contained_bundle_dir(proposals_dir, safe_id, label="proposal_id")
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+    created_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    state_packet = {
+        "schema_version": 1,
+        "proposal_id": safe_id,
+        "bot_name": verdict.bot_name,
+        "role": verdict.role,
+        "resolved_mode": verdict.resolved_mode,
+        "verdict_sha256": verdict.verdict_sha256,
+        "base_sha": base_sha,
+        "branch_name": branch_name,
+        "patch_sha256": patch_sha256,
+        "bot_execution_id": bot_execution_id,
+        "rebase_status": rebase_status,
+        "claim_boundary": "observed_local_oracle",
+        "created_at": created_at,
+    }
+    oracle_payload = oracle_result.to_dict()
+    oracle_payload["patch_sha256"] = patch_sha256
+
+    _atomic_write_text(bundle_dir / "patch.diff", patch_text)
+    _atomic_write_text(bundle_dir / "summary.md", summary_md)
+    atomic_write_json(bundle_dir / "state-packet.v1.json", state_packet)
+    atomic_write_json(bundle_dir / "oracle.json", oracle_payload)
+    atomic_write_json(bundle_dir / "judge.json", judge_result.to_dict())
+    return bundle_dir
+
+
+def write_quarantine_bundle(
+    quarantine_dir: str | Path,
+    *,
+    task_id: str,
+    patch_text: str,
+    oracle_result: OracleResult,
+    judge_result: JudgeResult,
+    reason: str,
+) -> Path:
+    """Persist quarantined (`Q < min_oracle_score` or `S_test == 0`) artifacts safely outside Morning Review."""
+    safe_task_id = _validate_bundle_id(task_id, label="task_id")
+    _root, q_root = _resolve_contained_bundle_dir(quarantine_dir, safe_task_id, label="task_id")
+    q_root.mkdir(parents=True, exist_ok=True)
+    if patch_text:
+        validate_artifact("patch", patch_text)
+        _atomic_write_text(q_root / "patch.diff", patch_text)
+    atomic_write_json(q_root / "oracle.json", oracle_result.to_dict())
+    atomic_write_json(q_root / "judge.json", judge_result.to_dict())
+    atomic_write_json(q_root / "quarantine.json", {"task_id": safe_task_id, "reason": reason})
+    return q_root
+
+
+def verify_bundle_integrity(bundle_dir: str | Path) -> dict[str, Any]:
+    """Assert observed oracle pass, Judge promotion, and exact `patch_sha256` match before apply/merge."""
+    b_dir = Path(bundle_dir)
+    if b_dir.is_symlink():
+        raise BundleIntegrityError(f"Bundle '{b_dir.name}' must not be a symlink.")
+    for req in ("state-packet.v1.json", "patch.diff", "oracle.json", "judge.json", "summary.md"):
+        req_path = b_dir / req
+        if req_path.is_symlink() or not req_path.is_file():
+            raise BundleIntegrityError(f"Bundle '{b_dir.name}' is missing required file '{req}'.")
+
+    packet = json.loads((b_dir / "state-packet.v1.json").read_text(encoding="utf-8"))
+    oracle_data = json.loads((b_dir / "oracle.json").read_text(encoding="utf-8"))
+    judge_data = json.loads((b_dir / "judge.json").read_text(encoding="utf-8"))
+    patch_text = (b_dir / "patch.diff").read_text(encoding="utf-8")
+    actual_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+
+    if oracle_data.get("s_test") != 1 or oracle_data.get("passed") is not True:
+        raise BundleIntegrityError(f"Bundle '{b_dir.name}' lacks passing observed oracle proof (s_test != 1).")
+    if judge_data.get("promoted") is not True or judge_data.get("quarantined") is True:
+        raise BundleIntegrityError(f"Bundle '{b_dir.name}' was not promoted by Gate 2B Judge.")
+    if packet.get("patch_sha256") != actual_sha or oracle_data.get("patch_sha256") != actual_sha:
+        raise BundleIntegrityError(
+            f"Bundle '{b_dir.name}' patch_sha256 mismatch (prepared vs observed integrity failed)."
+        )
+
+    return {
+        "state_packet": packet,
+        "oracle": oracle_data,
+        "judge": judge_data,
+        "summary": (b_dir / "summary.md").read_text(encoding="utf-8"),
+        "patch_path": b_dir / "patch.diff",
+    }
+
+
+def list_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
+    """Return pending Morning Review proposals sorted by Gate 2 `Q` and role tie-breakers."""
+    p_dir = Path(proposals_dir)
+    if not p_dir.is_dir():
+        return []
+    ignored = {"applied", "old", "quarantine"}
+    records: list[dict[str, Any]] = []
+    for entry in sorted(p_dir.iterdir()):
+        if not entry.is_dir() or entry.name in ignored:
+            continue
+        packet_path = entry / "state-packet.v1.json"
+        judge_path = entry / "judge.json"
+        oracle_path = entry / "oracle.json"
+        if not packet_path.is_file():
+            continue
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        judge_data = json.loads(judge_path.read_text(encoding="utf-8")) if judge_path.is_file() else {}
+        oracle_data = json.loads(oracle_path.read_text(encoding="utf-8")) if oracle_path.is_file() else {}
+        records.append(
+            {
+                "proposal_id": packet.get("proposal_id", entry.name),
+                "bot_name": packet.get("bot_name"),
+                "role": packet.get("role", "custom"),
+                "rebase_status": packet.get("rebase_status", "UNKNOWN"),
+                "q_score": float(judge_data.get("q_score", 0.0)),
+                "s_test": int(oracle_data.get("s_test", 0)),
+                "upstream_dep_order": int(judge_data.get("upstream_dep_order", 0)),
+                "s_blast": float(judge_data.get("s_blast", 0.0)),
+                "created_at": packet.get("created_at"),
+                "bundle_dir": str(entry),
+            }
+        )
+
+    return sorted(
+        records,
+        key=lambda r: (
+            -float(r["q_score"]),
+            ROLE_CRITICALITY.get(str(r["role"]), 99),
+            int(r["upstream_dep_order"]),
+            float(r["s_blast"]),
+            str(r["proposal_id"]),
+        ),
+    )
+
+
+def apply_proposal_bundle(
+    repo_root: str | Path,
+    proposals_dir: str | Path,
+    proposal_id: str,
+) -> Path:
+    """Verify integrity and apply `patch.diff` onto `repo_root` via `git am --3way`, then archive to `applied/`."""
+    root = Path(os.path.realpath(repo_root))
+    p_dir, bundle_dir = _resolve_contained_bundle_dir(
+        proposals_dir, proposal_id, label="proposal_id", must_exist=True
+    )
+
+    verified = verify_bundle_integrity(bundle_dir)
+    patch_path = Path(os.path.realpath(verified["patch_path"]))
+    try:
+        patch_path.relative_to(bundle_dir)
+    except ValueError as exc:
+        raise BundleIntegrityError(f"Patch path '{patch_path}' escapes bundle '{bundle_dir}'.") from exc
+
+    rebase_probe = subprocess.run(
+        ["git", "rev-parse", "--git-path", "rebase-apply"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    rebase_apply_dir = None
+    if rebase_probe.returncode == 0 and rebase_probe.stdout.strip():
+        candidate = Path(rebase_probe.stdout.strip())
+        rebase_apply_dir = candidate if candidate.is_absolute() else (root / candidate)
+        if rebase_apply_dir.exists():
+            raise BundleApplyError(
+                f"Cannot apply '{proposal_id}': an existing git am/rebase is already in progress ({rebase_apply_dir})."
+            )
+
+    proc = subprocess.run(
+        ["git", "am", "--3way", "--", str(patch_path)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if rebase_apply_dir is None or rebase_apply_dir.exists():
+            subprocess.run(["git", "am", "--abort"], cwd=root, capture_output=True, text=True, shell=False, check=False)
+        raise BundleApplyError(
+            f"git am --3way failed for '{proposal_id}': {(proc.stderr or proc.stdout).strip()}"
+        )
+
+    return archive_to_old(bundle_dir, old_dir=p_dir / "applied", root_dir=p_dir)
+
+
+def dismiss_proposal_bundle(
+    proposals_dir: str | Path,
+    proposal_id: str,
+    *,
+    reason: str = "",
+    revision_note: str | None = None,
+) -> Path:
+    """Archive a dismissed or revision-requested proposal bundle into `.bot-proposals/old/` (0 deletes)."""
+    p_dir, bundle_dir = _resolve_contained_bundle_dir(
+        proposals_dir, proposal_id, label="proposal_id", must_exist=True
+    )
+
+    packet_path = bundle_dir / "state-packet.v1.json"
+    if packet_path.is_file() and not packet_path.is_symlink():
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        packet["dismiss_reason"] = reason
+        if revision_note is not None:
+            packet["revision_note"] = revision_note
+        atomic_write_json(packet_path, packet)
+
+    return archive_to_old(bundle_dir, old_dir=p_dir / "old", root_dir=p_dir)

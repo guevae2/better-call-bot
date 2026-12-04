@@ -1,0 +1,248 @@
+"""Standalone write-time linter (secrets, PII, banned prose, byte caps) and zero-delete archiver."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+from typing import Literal
+
+MAX_NOTE_BYTES = 200 * 1024  # 204,800 B
+MAX_SNAPSHOT_BYTES = 16 * 1024  # 16,384 B
+
+LINE_BREAK_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
+MARKDOWN_LINK_TARGET_RE = re.compile(r"\]\((?:file|https?)://(?:[^\s()]+|\([^\s()]*\))+\)")
+
+MODEL_RE = re.compile(
+    r"\b(deep[- ]?seek|qwen\w*|haiku|sonnet|opus|claude|gemma|mistral|mixtral|"
+    r"gpt-?\d\w*|glm-?\d\w*|kimi|minimax|gemini|grok|"
+    r"llama(?![-.](cpp|server|bench|cli|quantize)))\b",
+    re.I,
+)
+
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("OpenAI-style secret key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
+    ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{20,}")),
+    ("GitHub PAT (ghp_)", re.compile(r"\bghp_[A-Za-z0-9]{20,}")),
+    ("GitHub OAuth token (gho_)", re.compile(r"\bgho_[A-Za-z0-9]{20,}")),
+    ("GitHub fine-grained PAT (github_pat_)", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
+    ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{12,}")),
+    ("Google API key (AIza)", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("Google OAuth client secret (GOCSPX)", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
+    ("Bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}")),
+    (
+        "Inline .env secret assignment",
+        re.compile(
+            r"(?im)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]+_)?"
+            r"(?:api_?key|api_?token|secret(?:_key|_access_key)?|client_secret|"
+            r"(?:access|refresh|auth|bearer)_token|token|signing_key|"
+            r"private_key|password|passwd|pwd)\s*[:=]\s*['\"]?[^\s'\"]{8,}"
+        ),
+    ),
+    ("US SSN PII", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+)
+
+
+class LintError(ValueError):
+    """Raised when generated content violates size, secret/PII, or banned-prose rules."""
+
+    def __init__(self, message: str, *, rule: str, sha256: str) -> None:
+        super().__init__(message)
+        self.rule = rule
+        self.sha256 = sha256
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def normalize_line_breaks(text: str) -> str:
+    """Normalize CRLF, CR, and Unicode line/paragraph separators to `\n`."""
+    return LINE_BREAK_RE.sub("\n", text)
+
+
+def scan_secrets(text: str) -> list[str]:
+    """Return matching secret/PII rule labels without returning any matched literals."""
+    hits: list[str] = []
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            hits.append(label)
+    return hits
+
+
+def redact_secrets(text: str) -> str:
+    """Replace any secret/PII literals in `text` with `[REDACTED:<rule>]`."""
+    redacted = text
+    for label, pattern in SECRET_PATTERNS:
+        redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
+    return redacted
+
+
+def check_no_secrets(text: str, *, field_name: str = "content") -> None:
+    """Raise `LintError` if `text` contains any credential or PII match."""
+    hits = scan_secrets(text)
+    if hits:
+        rule = f"secret:{hits[0]}"
+        raise LintError(
+            f"Rejected {field_name}: detected possible secret/PII ({hits[0]}). "
+            "Remove credentials before persisting.",
+            rule=rule,
+            sha256=_digest(text),
+        )
+
+
+def check_no_banned_prose(text: str, *, field_name: str = "content") -> None:
+    """Reject banned AI vendor/model names in prose while ignoring markdown link targets."""
+    prose = MARKDOWN_LINK_TARGET_RE.sub("](LINK)", text)
+    match = MODEL_RE.search(prose)
+    if match:
+        raise LintError(
+            f"Rejected {field_name}: AI vendor/model name '{match.group(0)}' is not allowed in prose. "
+            "Use role or tier names instead.",
+            rule="banned_model_prose",
+            sha256=_digest(text),
+        )
+
+
+def validate_markdown_note(
+    content: str,
+    *,
+    max_bytes: int = MAX_NOTE_BYTES,
+    check_banned_prose: bool = True,
+    field_name: str = "note",
+) -> None:
+    """Validate non-empty Markdown content against byte cap, secrets/PII, and banned prose."""
+    if not isinstance(content, str) or not content.strip():
+        raise LintError(
+            f"{field_name.capitalize()} must be non-empty Markdown text.",
+            rule="empty_content",
+            sha256=_digest(content or ""),
+        )
+    size = len(content.encode("utf-8"))
+    if size > max_bytes:
+        raise LintError(
+            f"{field_name.capitalize()} exceeds maximum size of {max_bytes} bytes (got {size} bytes).",
+            rule="max_bytes_exceeded",
+            sha256=_digest(content),
+        )
+    check_no_secrets(content, field_name=field_name)
+    if check_banned_prose:
+        check_no_banned_prose(content, field_name=field_name)
+
+
+def validate_patch_content(patch_text: str) -> None:
+    """Validate unified diff/patch content against secret/PII leakage."""
+    if not isinstance(patch_text, str):
+        raise LintError("Patch content must be a string.", rule="invalid_patch", sha256=_digest(""))
+    check_no_secrets(patch_text, field_name="patch")
+
+
+def validate_artifact(
+    kind: Literal["summary", "inbox", "snapshot", "patch"],
+    content: str,
+) -> None:
+    """Validate a BCB artifact according to its kind."""
+    if kind == "patch":
+        validate_patch_content(content)
+        return
+    if kind == "snapshot":
+        validate_markdown_note(
+            content,
+            max_bytes=MAX_SNAPSHOT_BYTES,
+            check_banned_prose=True,
+            field_name="snapshot",
+        )
+        return
+    if kind in ("summary", "inbox"):
+        validate_markdown_note(
+            content,
+            max_bytes=MAX_NOTE_BYTES,
+            check_banned_prose=True,
+            field_name=kind,
+        )
+        return
+    raise ValueError(f"Unsupported artifact kind: {kind!r}")
+
+
+def _assert_contained(target: Path, root: Path, *, resolve_final: bool = True) -> Path:
+    resolved_root = Path(os.path.realpath(root))
+    if resolve_final:
+        resolved_target = Path(os.path.realpath(target))
+    else:
+        resolved_target = Path(os.path.realpath(target.parent)) / target.name
+    try:
+        resolved_target.relative_to(resolved_root)
+    except ValueError as exc:
+        raise LintError(
+            f"Path '{target}' escapes containment root '{root}'.",
+            rule="path_escape",
+            sha256=_digest(str(target)),
+        ) from exc
+    return resolved_target
+
+
+def archive_to_old(
+    source_path: str | Path,
+    old_dir: str | Path | None = None,
+    *,
+    root_dir: str | Path | None = None,
+    now: datetime | None = None,
+) -> Path:
+    """Move `source_path` collision-safely into `old/` without deleting data.
+
+    Moves symlinks as symlinks (never dereferencing to move the link target) and
+    serializes archive collision resolution under `AtomicFileLock`.
+    Returns the destination `Path` inside `old_dir`.
+    """
+    from better_call_bot.storage.locking import AtomicFileLock
+
+    src = Path(source_path)
+    if not src.exists() and not src.is_symlink():
+        raise FileNotFoundError(f"Cannot archive missing path: {src}")
+
+    src_parent_real = Path(os.path.realpath(src.parent))
+    src_entry = src_parent_real / src.name
+    if root_dir is not None:
+        root_p = Path(root_dir)
+        _assert_contained(src_entry, root_p, resolve_final=False)
+        _assert_contained(src_entry, root_p, resolve_final=True)
+
+    dest_dir = Path(old_dir) if old_dir is not None else src_entry.parent / "old"
+    if root_dir is not None:
+        _assert_contained(dest_dir, Path(root_dir), resolve_final=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir_real = Path(os.path.realpath(dest_dir))
+    if root_dir is not None:
+        _assert_contained(dest_dir_real, Path(root_dir), resolve_final=True)
+
+    is_regular_file = src_entry.is_file() and not src_entry.is_symlink()
+    if is_regular_file and src_entry.suffix:
+        stem = src_entry.stem
+        suffix = src_entry.suffix
+    else:
+        stem = src_entry.name
+        suffix = ""
+
+    with AtomicFileLock(dest_dir_real / ".archive"):
+        candidate = dest_dir_real / src_entry.name
+        if candidate.exists() or candidate.is_symlink():
+            stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
+            candidate = dest_dir_real / f"{stem}-{stamp}{suffix}"
+            counter = 1
+            while candidate.exists() or candidate.is_symlink():
+                candidate = dest_dir_real / f"{stem}-{stamp}-{counter}{suffix}"
+                counter += 1
+
+        if is_regular_file:
+            try:
+                os.link(src_entry, candidate)
+                os.unlink(src_entry)
+                return candidate
+            except OSError:
+                pass
+        shutil.move(str(src_entry), str(candidate))
+        return candidate
