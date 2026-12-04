@@ -1,4 +1,4 @@
-export type DashboardTab = "morning_review" | "fleet" | "history";
+export type DashboardTab = "morning_review" | "fleet" | "workshop" | "history";
 
 export type ProposalAction = "apply" | "draft_pr" | "revise" | "dismiss";
 
@@ -62,6 +62,9 @@ export interface BotFleetItem {
   trigger_type?: TriggerType | string;
   cron?: string | null;
   cooldown_seconds?: number;
+  last_updated?: string | null;
+  last_title?: string | null;
+  blocked_reason?: string | null;
 }
 
 export interface RepoConfigSummary {

@@ -18,6 +18,8 @@ import {
 } from "./dom";
 import { BoundedToolClient } from "./rpc";
 import "./styles.css";
+import { createWorkshopController } from "./workshop/controller";
+import type { ThemeMode } from "./workshop/types";
 import type {
   ActiveDrawer,
   AuditLogEntry,
@@ -79,7 +81,7 @@ interface AppStore {
   connected: boolean;
 }
 
-const VALID_TABS: readonly DashboardTab[] = ["morning_review", "fleet", "history"];
+const VALID_TABS: readonly DashboardTab[] = ["morning_review", "fleet", "workshop", "history"];
 const ACTIVE_STAGES = new Set<BotStage>(["pulling_inbox", "worktree", "running_tests", "scoring"]);
 const VALID_STAGES = new Set<BotStage>([
   "idle",
@@ -131,6 +133,10 @@ function sortProposals(proposals: ProposalItem[]): ProposalItem[] {
     if (scoreDiff !== 0) return scoreDiff;
     return String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
   });
+}
+
+function readThemeMode(): ThemeMode {
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
 }
 
 function applyHostContext(ctx: McpUiHostContext | undefined): void {
@@ -592,13 +598,25 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 async function startDashboard(root: HTMLElement): Promise<void> {
-  const app = new App({ name: "Better Call Bot", version: "1.2.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Better Call Bot", version: "1.3.0" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
   let refreshInFlight = false;
   let activeLoad: Promise<void> | null = null;
   let fetchSeq = 0;
+
+  const workshop = createWorkshopController({
+    initialTheme: readThemeMode(),
+    onOpenMorningReview: () => switchTab("morning_review"),
+    onOpenFleet: () => switchTab("fleet"),
+    onAddBotInFleet: () => {
+      switchTab("fleet");
+      openDrawer("bot");
+    },
+  });
+  workshop.setHidden(document.hidden);
+  window.addEventListener("pagehide", () => workshop.dispose(), { once: true });
 
   const s: AppStore = {
     loading: true,
@@ -644,10 +662,11 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   function shouldPoll(): boolean {
+    const activeTab = normalizeTab(s.uiState.active_tab);
     return (
       s.connected &&
       s.hasLoadedOnce &&
-      normalizeTab(s.uiState.active_tab) === "fleet" &&
+      (activeTab === "fleet" || activeTab === "workshop") &&
       !document.hidden &&
       s.bots.some((b) => ACTIVE_STAGES.has(normalizeStage(b.stage, b.status)))
     );
@@ -679,6 +698,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     s.bots = Array.isArray(payload.bots) ? payload.bots : [];
     if (payload.repo_config) s.repoConfig = payload.repo_config;
     s.uiState.filter_role = effectiveFilterRole();
+    workshop.syncSnapshot({ bots: s.bots, proposals: s.proposals, exceptions: s.exceptions });
   }
 
   async function pollFleetOnce(): Promise<void> {
@@ -696,7 +716,9 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       if (seq !== fetchSeq || !shouldPoll()) return;
       if (!payload.error) {
         applyDashboardPayload(payload, requestedRepo);
-        if (s.activeDrawer) {
+        if (normalizeTab(s.uiState.active_tab) === "workshop") {
+          // workshop.syncSnapshot already ran inside applyDashboardPayload.
+        } else if (s.activeDrawer) {
           document.getElementById("bcb-fleet-grid-wrap")?.replaceWith(
             renderFleetGridView(
               s.bots,
@@ -836,8 +858,9 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     ++fetchSeq;
     s.uiState.active_tab = tab;
     persistUiState(true);
-    if (tab !== "fleet") clearPollTimer();
+    if (tab !== "fleet" && tab !== "workshop") clearPollTimer();
     if (tab === "history") void loadAuditLog(true);
+    workshop.setVisible(tab === "workshop" && !s.loading);
     render();
     syncPolling();
   }
@@ -1174,6 +1197,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     const tabs: Array<{ id: DashboardTab; label: string; count?: number }> = [
       { id: "morning_review", label: "Morning Review", count: s.proposals.length },
       { id: "fleet", label: "Fleet", count: s.bots.length },
+      { id: "workshop", label: "Workshop", count: s.bots.length },
       { id: "history", label: "History" },
     ];
     return el(
@@ -1186,6 +1210,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
           {
             type: "button",
             role: "tab",
+            dataset: { tab: t.id },
             ariaSelected: String(isActive),
             className: `bcb-tab${isActive ? " bcb-tab-active" : ""}`,
             onClick: () => switchTab(t.id),
@@ -1552,7 +1577,17 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function render(): void {
     const activeTab = normalizeTab(s.uiState.active_tab);
-    const body = activeTab === "fleet" ? renderFleet() : activeTab === "history" ? renderHistory() : renderMorningReview();
+    const isWorkshop = activeTab === "workshop";
+    workshop.setTheme(readThemeMode());
+    workshop.setVisible(isWorkshop && !s.loading);
+    const body =
+      activeTab === "fleet"
+        ? renderFleet()
+        : isWorkshop
+          ? (s.loading ? renderSkeletons() : workshop.element)
+          : activeTab === "history"
+            ? renderHistory()
+            : renderMorningReview();
     const children: Array<HTMLElement | null> = [
       renderHeader(),
       renderTabs(),
@@ -1564,6 +1599,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   document.addEventListener("visibilitychange", () => {
+    workshop.setHidden(document.hidden);
     if (document.hidden) {
       clearPollTimer();
     } else {
@@ -1613,7 +1649,10 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     render();
   };
 
-  app.onhostcontextchanged = (ctx) => applyHostContext(ctx);
+  app.onhostcontextchanged = (ctx) => {
+    applyHostContext(ctx);
+    workshop.setTheme(readThemeMode());
+  };
 
   render();
 
@@ -1621,6 +1660,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     await app.connect();
     s.connected = true;
     applyHostContext(app.getHostContext());
+    workshop.setTheme(readThemeMode());
     s.capabilities = detectCapabilities(app);
     await loadDashboard(false);
   } catch (err) {

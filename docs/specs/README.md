@@ -1,12 +1,12 @@
 # Better Call Bot (`BCB`) — Compiled Parent Specification Index
 
 - **Master Spec:** [SPEC.md](file:///home/ed/Dev/better-call-bot/SPEC.md)
-- **Approved Architecture Plans:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md) (`v1.0.0`) & [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-async-bus-fleet-ui-20261204-1646.md) (`v1.1.0`)
-- **Current Verified Baseline:** `guevae2/better-call-bot` (`main` at `7de0175`, `v1.1.1`, `250/250` `pytest` passing, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
+- **Approved Architecture Plans:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md) (`v1.0.0`) & [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-async-bus-fleet-ui-20261204-1646.md) (`v1.1.0`), & [BCB plan - bcb-v1-3-pixel-workshop-20261204-2335.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-3-pixel-workshop-20261204-2335.md) (`v1.3.0`)
+- **Current Verified Baseline:** `guevae2/better-call-bot` (`main`, `v1.3.0`, `310/310` `pytest` passing + `7/7` `ui/test.mjs`, `dashboard.html` `289,165 B` / `282.39 KiB`, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
 
 ---
 
-## Compiled Specification Matrix (Phases 1–5C)
+## Compiled Specification Matrix (Phases 1–7)
 
 | Phase | Release | Spec File | Core Modules Delivered | Requirements (P0 / P1 / P2) | Cumulative Test Gate |
 | :---: | :---: | :--- | :--- | :---: | :---: |
@@ -19,7 +19,8 @@
 | **Phase 5B** | `v1.1.0-beta` | [`docs/specs/PHASE_5B_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5B_SPEC.md) | `gates/github_trigger.py`, `scheduler.py` (`github-pr`, `github-inbox`, `antigravity-sidecar`, `windows-task`), `watcher.py`, `dispatcher.py` (`handler`/`runner`), `cli.py` (`--from-github-event`, `bcb watch`), `G12` | `4` P0, `1` P1, `0` P2 | `>= 184 / 184` (`+26`) |
 | **Phase 5C** | `v1.1.0` | [`docs/specs/PHASE_5C_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5C_SPEC.md) | `stop_policy.py` (`VALID_BOT_STAGES`), `actions.py` + `mcp_server.py` (`upsert_bot`, `update_repo_config`), animated `ui/src/*` -> `static/dashboard.html`, `G13`, `1.1.0` bump | `5` P0, `1` P1, `0` P2 | `>= 178 / 178` (`+14`; `221/221` at `dc5e1aa`) |
 | **Phase 5D** | `v1.1.1` | [`docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md) | `scheduler.py` (`agent_permissions`, `--tz`, `--all-repos`, `--install`), `watcher.py` (decoupled `304`, zero-write `--dry-run`, `run_watch_all_repos()`, `--title=`, `agentapi` fallback), `cli.py` (`bcb watch --all-repos`, `bcb doctor` sidecar checks), `G14` | `5` P0, `3` P1, `0` P2 | `250 / 250` (`+29` @ `7de0175`) |
-| **Phase 6** | `v1.2.0` (Approved) | [`docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md) | `watcher.py` (`wake-thread.json`, `get-conversation-metadata` probe, `send-message` rolling append, rotation caps, `--reset-thread`), `scheduler.py` + `cli.py` (`--thread-mode`, `wake_thread` diagnostics), `G15` | `5` P0, `3` P1, `0` P2 | `>= 272 / 272` (`+22`) |
+| **Phase 6** | `v1.2.0` | [`docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md) | `watcher.py` (`wake-thread.json`, `get-conversation-metadata` probe, `send-message` rolling append, rotation caps, `--reset-thread`), `scheduler.py` + `cli.py` (`--thread-mode`, `wake_thread` diagnostics), `G15` | `5` P0, `3` P1, `0` P2 | `291 / 291` (`+41` @ `ce94a36`) |
+| **Phase 7** | `v1.3.0` | [`docs/specs/PHASE_7_V1_3_PIXEL_WORKSHOP_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_7_V1_3_PIXEL_WORKSHOP_SPEC.md) | `ui/src/workshop/*` (`320×180` dimetric `<canvas>`, `6` clickable stations + `stuck_alarm`, `5` `16×20` 1-byte RLE sprites, `8-slot` ring `7.84 px` min sep, `2,400 ms` corridor smoothstep, `12`/`60`/`0%` `rAF` gating, `DARK`/`LIGHT` palettes), `actions.py` (`last_updated`, `last_title`, `blocked_reason`), `ui/build.mjs` (`<= 320 KiB` + nested scan), `ui/test.mjs` | `6` P0, `3` P1, `0` P2 | `310 / 310` (`+19` + `7/7` `ui/test.mjs`) |
 
 ---
 
@@ -65,10 +66,15 @@
 - **Key Contracts:** Single global `--all-repos` default (`A1`), strict read-only review `agent_permissions` (`workspace_uris` + zero-wildcard `access_grants` per `A2`) + validated IANA `--tz`, decoupled remote `304` vs. local `.bot-proposals/` + inbox scans, zero-disk-mutation `--dry-run`, `[agentapi, "new-conversation", "--title=...", "--", "...repo=..."]` + fallback discovery, safe non-enabling `--install` (`old/` backup, never edits `config.json` — `G14`), read-only `bcb doctor` sidecar inspection, and live smoke test verified (`7de0175`).
 - **Entry / Exit Gate:** `v1.1.0` (`dc5e1aa`, `221/221`) green -> **`+29`** tests in `test_watcher_and_agentapi.py` + `1.1.1` parity -> **`250/250`** cumulative tests passing (`7de0175`).
 
-### Phase 6 (`v1.2.0` Approved) — Single Rolling Conversation Per Repo
+### Phase 6 (`v1.2.0` Release) — Single Rolling Conversation Per Repo
 - **Spec:** [`docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md)
 - **Key Contracts:** Per-repo atomic `<repo>/.bcb/wake-thread.json` + `.bcb/wake-thread-history.jsonl` archive; defensive `conversation_id` parsing (`extract_conversation_id()`); pre-append `agentapi get-conversation-metadata` liveness probe; `agentapi send-message` rolling append with `<= 1` fallback retry to `new-conversation`; configurable rotation caps (`max_thread_turns=20`, `max_thread_age_days=14`), `--thread-mode {rolling,fresh}`, `--reset-thread`, zero-write `--dry-run` preview, and `wake_thread` diagnostics (`G15`).
-- **Entry / Exit Gate:** `v1.1.1` (`7de0175`, `250/250`) green -> **`>= 22`** new tests in `test_rolling_thread_wake.py` + `1.2.0` parity -> **`>= 272/272`** cumulative tests passing.
+- **Entry / Exit Gate:** `v1.1.1` (`7de0175`, `250/250`) green -> `+41` tests & hardening across `test_rolling_thread_wake.py` + `1.2.0` parity -> **`291/291`** cumulative tests passing (`ce94a36`).
+
+### Phase 7 (`v1.3.0` Release) — 2D Dimetric Pixel-Art Workshop
+- **Spec:** [`docs/specs/PHASE_7_V1_3_PIXEL_WORKSHOP_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_7_V1_3_PIXEL_WORKSHOP_SPEC.md)
+- **Key Contracts:** 4th `Workshop` tab hosting a `320×180` logical dimetric (`2:1`, `S ∈ {1, 2, 3}`, `7×7` floor) pixel-art `<canvas>`; `6` clickable stations + non-clickable `stuck_alarm` visual beacon rendered in strict 3-pass Z-order; `5` compact `16×20` role sprites encoded via zero-length-safe 1-byte RLE (`<= 4,096 B`); `7.84 px`-minimum-separation `8-slot` crowd ring clamped to `[0.45, 6.25]` with `2,400 ms` corridor smoothstep walks; adaptive `rAF` gating (`60 fps` transit / `12 fps` idle / `0%` hidden or static); `DARK_PALETTE` + `LIGHT_PALETTE`; read-only `actions.py` additive fields (`last_updated`, `last_title`, `blocked_reason`, still `7` MCP tools); recursive `ui/build.mjs` scan with `<= 320 KiB` (`327,680 B`) bundle ceiling (`305 KiB` warn).
+- **Entry / Exit Gate:** `v1.2.0` (`ce94a36`, `291/291`) green -> **`+19`** `pytest` tests in `tests/test_workshop_ui.py` + `7/7` `node ui/test.mjs` + `dashboard.html` (`289,165 B` / `282.39 KiB`) + 2-cycle `/deep-solver` audit (`CLEAN`) + headless Chrome Dark/Light verified -> **`310/310`** cumulative tests passing.
 
 ---
 
@@ -99,6 +105,9 @@ npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3
 # Phase 5D / v1.1.1 Release Gate (250/250 @ 7de0175)
 uv run --python 3.12 pytest tests/test_watcher_and_agentapi.py -v && npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
 
-# Phase 6 / v1.2.0 Release Gate (>= 272 cumulative)
+# Phase 6 / v1.2.0 Release Gate (291/291 @ ce94a36)
 uv run --python 3.12 pytest tests/test_rolling_thread_wake.py -v && npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
+
+# Phase 7 / v1.3.0 Release Gate (310/310 + 7/7 ui/test.mjs)
+node ui/test.mjs && npm --prefix ui run typecheck && node ui/build.mjs --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
 ```

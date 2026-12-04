@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as viteBuild } from "vite";
 
-const MAX_BYTES = 250 * 1024; // 256,000 bytes (< 250 KiB)
+const MAX_BYTES = 320 * 1024; // 327,680 bytes (<= 320 KiB)
+const WARN_BYTES = 305 * 1024; // 312,320 bytes (soft warning ceiling)
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,10 +32,17 @@ const BANNED_SOURCE_PATTERNS = [
   { name: "sessionStorage", re: /\bsessionStorage\b/ },
   { name: "fetch(", re: /\bfetch\s*\(/ },
   { name: "XMLHttpRequest", re: /\bXMLHttpRequest\b/ },
+  { name: "WebSocket", re: /\bWebSocket\b/ },
+];
+
+const WORKSHOP_DIR = path.join(SRC_DIR, "workshop");
+const WORKSHOP_BANNED_PATTERNS = [
+  { name: "http(s)://", re: /https?:\/\//i },
 ];
 
 const EXPECTED_MARKERS = [
   "bcb-dashboard",
+  "bcb-workshop",
   "Better Call Bot",
   "app_get_dashboard_state",
   "app_preview_action",
@@ -48,17 +56,51 @@ function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-function scanSources() {
-  const entries = fs.readdirSync(SRC_DIR, { withFileTypes: true });
+function collectSourceFiles(dir) {
+  const results = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".ts")) continue;
-    const fullPath = path.join(SRC_DIR, entry.name);
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(
+        `Security scan failed: symlinked source path "${path.relative(REPO_ROOT, fullPath)}" is not allowed.`,
+      );
+    }
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (entry.isFile() && /\.(?:tsx?|css|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function scanSources() {
+  const indexHtml = path.join(UI_DIR, "index.html");
+  const files = collectSourceFiles(SRC_DIR);
+  if (fs.existsSync(indexHtml)) {
+    const st = fs.lstatSync(indexHtml);
+    if (st.isSymbolicLink()) {
+      throw new Error("Security scan failed: ui/index.html cannot be a symlink.");
+    }
+    files.push(indexHtml);
+  }
+  for (const fullPath of files) {
     const content = fs.readFileSync(fullPath, "utf8");
     for (const rule of BANNED_SOURCE_PATTERNS) {
       if (rule.re.test(content)) {
         throw new Error(
           `Security scan failed: banned pattern "${rule.name}" found in ${path.relative(REPO_ROOT, fullPath)}`,
         );
+      }
+    }
+    if (fullPath.startsWith(WORKSHOP_DIR + path.sep)) {
+      for (const rule of WORKSHOP_BANNED_PATTERNS) {
+        if (rule.re.test(content)) {
+          throw new Error(
+            `Security scan failed: banned pattern "${rule.name}" found in ${path.relative(REPO_ROOT, fullPath)}`,
+          );
+        }
       }
     }
   }
@@ -69,9 +111,14 @@ function validateCompiledHtml(html) {
   if (byteLength === 0) {
     throw new Error("Compiled dashboard.html is empty.");
   }
-  if (byteLength >= MAX_BYTES) {
+  if (byteLength > MAX_BYTES) {
     throw new Error(
-      `Compiled dashboard.html is ${byteLength} bytes, exceeding limit of ${MAX_BYTES} bytes (< 250 KiB).`,
+      `Compiled dashboard.html is ${byteLength} bytes, exceeding limit of ${MAX_BYTES} bytes (<= 320 KiB).`,
+    );
+  }
+  if (byteLength > WARN_BYTES) {
+    console.warn(
+      `[bcb-ui] WARNING: dashboard.html is ${byteLength} bytes, above soft target of ${WARN_BYTES} bytes (305 KiB).`,
     );
   }
 

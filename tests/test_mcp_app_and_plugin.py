@@ -233,10 +233,10 @@ def test_visibility_and_csp_resource_mime_and_no_csp() -> None:
 # --- 5-9: FR-P3-03 & FR-P3-04 UI Bundle, Build Parity, DOM Safety & Host Capabilities ---
 
 
-def test_ui_bundle_exists_and_under_250kib() -> None:
+def test_ui_bundle_exists_and_under_320kib() -> None:
     assert STATIC_DASHBOARD.is_file(), "Compiled static/dashboard.html must exist"
     raw = STATIC_DASHBOARD.read_bytes()
-    assert 1024 < len(raw) < 250 * 1024
+    assert 1024 < len(raw) <= 320 * 1024
 
     async def _read():
         async with Client(mcp_server.mcp) as client:

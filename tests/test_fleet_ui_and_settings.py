@@ -691,8 +691,8 @@ def test_repo_config_toctou_and_symlink_guard(tmp_path: Path) -> None:
 def test_ui_bundle_size_csp_dom_safety_and_reduced_motion() -> None:
     assert STATIC_DASHBOARD.is_file()
     raw = STATIC_DASHBOARD.read_bytes()
-    assert len(raw) <= 245_760, f"dashboard.html exceeded 240 KiB soft cap: {len(raw)} B"
-    assert len(raw) < 256_000, f"dashboard.html exceeded 250 KiB hard cap: {len(raw)} B"
+    assert len(raw) <= 312_320, f"dashboard.html exceeded 305 KiB soft cap: {len(raw)} B"
+    assert len(raw) <= 327_680, f"dashboard.html exceeded 320 KiB hard cap: {len(raw)} B"
 
     html = STATIC_DASHBOARD.read_text(encoding="utf-8")
     for forbidden in ("innerHTML", "outerHTML", "localStorage", "sessionStorage", 'type="password"', "type='password'"):
@@ -733,7 +733,7 @@ def test_ui_bundle_size_csp_dom_safety_and_reduced_motion() -> None:
 
 
 def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
-    src_texts = "\n".join(p.read_text(encoding="utf-8") for p in sorted((UI_DIR / "src").glob("*.ts")))
+    src_texts = "\n".join(p.read_text(encoding="utf-8") for p in sorted((UI_DIR / "src").rglob("*.ts")))
     assert 'type="password"' not in src_texts
     assert "visibilitychange" in src_texts
     assert "local_http" in src_texts
@@ -741,24 +741,24 @@ def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
 
 
 def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.2.0"
+    assert __version__ == "1.3.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.2.0"
+    assert pyproject["project"]["version"] == "1.3.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.2.0"
+    assert plugin_json["version"] == "1.3.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.2.0"
+    assert ui_pkg["version"] == "1.3.0"
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.2.0"
+    assert ui_lock["version"] == "1.3.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.2.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.3.0"
 
     for doc_rel in (
         "README.md",
@@ -767,6 +767,7 @@ def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixtu
         "docs/specs/PHASE_5C_SPEC.md",
         "docs/specs/PHASE_5D_SIDECAR_WAKE_SPEC.md",
         "docs/specs/PHASE_6_V1_2_ROLLING_THREAD_SPEC.md",
+        "docs/specs/PHASE_7_V1_3_PIXEL_WORKSHOP_SPEC.md",
         "docs/specs/README.md",
     ):
         doc_path = REPO_ROOT / doc_rel

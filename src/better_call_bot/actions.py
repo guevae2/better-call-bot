@@ -53,7 +53,7 @@ MAX_NOTE_BYTES = 8192
 VALID_ACTIONS = frozenset(
     {"apply", "draft_pr", "revise", "dismiss", "upsert_bot", "update_repo_config"}
 )
-VALID_TABS = frozenset({"morning_review", "fleet", "history"})
+VALID_TABS = frozenset({"morning_review", "fleet", "workshop", "history"})
 ALLOWED_UPSERT_BOT_KEYS = frozenset(
     {
         "name",
@@ -528,14 +528,52 @@ def _scan_proposals(
     return proposals
 
 
+def _parse_iso_optional(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return stop_policy._parse_iso(cleaned)
+    except (ValueError, TypeError):
+        return None
+
+
+def _redact_and_truncate(text: str | None, limit: int) -> str | None:
+    if not text:
+        return None
+    cleaned = " ".join(redact_secrets(str(text)).split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= limit:
+        return cleaned
+    if limit <= 3:
+        return cleaned[:limit]
+    return f"{cleaned[: limit - 3].rstrip()}..."
+
+
+def _extract_proposal_title(proposal: Mapping[str, Any]) -> str | None:
+    raw_summary = str(proposal.get("summary") or "")
+    for line in raw_summary.splitlines():
+        cleaned = line.strip().lstrip("#").strip()
+        if cleaned:
+            return _redact_and_truncate(cleaned, 80)
+    proposal_id = str(proposal.get("proposal_id") or "").strip()
+    return _redact_and_truncate(proposal_id, 80)
+
+
 def _scan_bots_and_exceptions(
     repo_root: Path,
     bcb_dir: Path,
     exceptions: list[dict[str, str]],
     *,
+    proposals: Sequence[Mapping[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     bots_by_key: dict[str, dict[str, Any]] = {}
+    failure_sig_by_key: dict[str, str | None] = {}
+    spec_mtime_by_key: dict[str, datetime] = {}
     ledger_path = bcb_dir / "bot-ledger.json"
     now_dt = _utc_now(now)
     live_lease_cached: bool | None = None
@@ -626,6 +664,12 @@ def _scan_bots_and_exceptions(
                         "stage_updated_at": stage_updated_at,
                         "active_task_id": active_task_id,
                     }
+                    raw_sig = entry.get("last_failure_sig")
+                    failure_sig_by_key[str(key)] = (
+                        str(raw_sig).strip()
+                        if raw_sig is not None and str(raw_sig).strip()
+                        else None
+                    )
                     if status == "STUCK":
                         sig = entry.get("last_failure_sig")
                         exceptions.append(
@@ -699,8 +743,124 @@ def _scan_bots_and_exceptions(
                     "cooldown_seconds": spec.trigger.cooldown_seconds,
                 }
             )
+            try:
+                if not md.is_symlink():
+                    spec_mtime_by_key[target_key] = datetime.fromtimestamp(
+                        md.stat().st_mtime, tz=timezone.utc
+                    )
+            except OSError:
+                pass
 
-    return [bots_by_key[k] for k in sorted(bots_by_key)]
+    effective_proposals: Sequence[Mapping[str, Any]]
+    if proposals is not None:
+        effective_proposals = proposals
+    else:
+        raw_p_dir = repo_root / ".bot-proposals"
+        if raw_p_dir.is_symlink():
+            if not any(
+                exc.get("kind") == "source_unavailable" and exc.get("source") == ".bot-proposals"
+                for exc in exceptions
+            ):
+                exceptions.append(
+                    {
+                        "kind": "source_unavailable",
+                        "source": ".bot-proposals",
+                        "detail": "Invalid .bot-proposals directory: symlink is forbidden.",
+                    }
+                )
+            effective_proposals = ()
+        elif raw_p_dir.is_dir():
+            try:
+                p_dir = _proposals_dir(repo_root)
+                effective_proposals = _scan_proposals(repo_root, p_dir, exceptions)
+            except ActionError as exc:
+                if not any(
+                    item.get("kind") == "source_unavailable" and item.get("source") == ".bot-proposals"
+                    for item in exceptions
+                ):
+                    exceptions.append(
+                        {
+                            "kind": "source_unavailable",
+                            "source": ".bot-proposals",
+                            "detail": str(exc),
+                        }
+                    )
+                effective_proposals = ()
+        else:
+            effective_proposals = ()
+
+    min_utc = datetime.min.replace(tzinfo=timezone.utc)
+    newest_prop_by_bot: dict[
+        str, tuple[tuple[int, datetime, str], Mapping[str, Any], datetime | None]
+    ] = {}
+    for prop in effective_proposals:
+        if not isinstance(prop, Mapping):
+            continue
+        p_bot_name = str(prop.get("bot_name") or "").strip()
+        if not p_bot_name:
+            continue
+        created_dt = _parse_iso_optional(prop.get("created_at"))
+        prop_id = str(prop.get("proposal_id") or "")
+        sort_key = (1 if created_dt is not None else 0, created_dt or min_utc, prop_id)
+        existing = newest_prop_by_bot.get(p_bot_name)
+        if existing is None or sort_key > existing[0]:
+            newest_prop_by_bot[p_bot_name] = (sort_key, prop, created_dt)
+
+    stuck_detail_by_source: dict[str, str] = {}
+    for exc in exceptions:
+        if exc.get("kind") == "STUCK":
+            src = str(exc.get("source") or "").strip()
+            detail = str(exc.get("detail") or "").strip()
+            if src and detail and src not in stuck_detail_by_source:
+                stuck_detail_by_source[src] = detail
+
+    result: list[dict[str, Any]] = []
+    for key in sorted(bots_by_key):
+        bot = bots_by_key[key]
+        bot_name = str(bot.get("name") or key.split("::")[-1]).strip()
+        matched = newest_prop_by_bot.get(bot_name) if bot_name else None
+        newest_prop = matched[1] if matched is not None else None
+        prop_created_dt = matched[2] if matched is not None else None
+
+        ts_candidates: list[datetime] = []
+        for raw_ts in (bot.get("stage_updated_at"), bot.get("last_run_at")):
+            parsed = _parse_iso_optional(raw_ts)
+            if parsed is not None:
+                ts_candidates.append(parsed)
+        if prop_created_dt is not None:
+            ts_candidates.append(prop_created_dt)
+        spec_mtime = spec_mtime_by_key.get(key)
+        if spec_mtime is not None:
+            ts_candidates.append(spec_mtime)
+
+        last_updated = _iso_utc(max(ts_candidates)) if ts_candidates else None
+        last_title = _extract_proposal_title(newest_prop) if newest_prop is not None else None
+
+        blocked_reason: str | None = None
+        if bot.get("status") == "STUCK" or bot.get("stage") == "stuck":
+            sig = failure_sig_by_key.get(key)
+            exc_detail = stuck_detail_by_source.get(key) or (
+                stuck_detail_by_source.get(bot_name) if bot_name else None
+            )
+            if sig and (not exc_detail or len(exc_detail) > 140):
+                raw_reason = f"STUCK (last_failure_sig={sig})"
+            elif exc_detail:
+                raw_reason = exc_detail
+            elif sig:
+                raw_reason = f"STUCK (last_failure_sig={sig})"
+            else:
+                raw_reason = f"Bot '{key}' is stuck."
+            blocked_reason = _redact_and_truncate(raw_reason, 140)
+        elif newest_prop is not None:
+            raw_err = newest_prop.get("integrity_error")
+            if isinstance(raw_err, str) and raw_err.strip():
+                blocked_reason = _redact_and_truncate(raw_err, 140)
+
+        bot["last_updated"] = last_updated
+        bot["last_title"] = last_title
+        bot["blocked_reason"] = blocked_reason
+        result.append(bot)
+    return result
 
 
 def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
@@ -791,7 +951,9 @@ def get_dashboard_state(
                 )
 
     proposals = _scan_proposals(repo_root, p_dir, exceptions)
-    bots = _scan_bots_and_exceptions(repo_root, bcb_dir, exceptions, now=now)
+    bots = _scan_bots_and_exceptions(
+        repo_root, bcb_dir, exceptions, proposals=proposals, now=now
+    )
 
     return {
         "repo_path": str(repo_root),

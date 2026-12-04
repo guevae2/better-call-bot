@@ -102,12 +102,18 @@ proposal without mutating the primary branch.
      `.bcb/pr-drafts/` fallback, or `.bot-proposals/old/` zero-delete
      archiving, and appending an entry to `.bcb/audit.jsonl`.
 
-## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.2.0`)
+## Fleet Telemetry, Pixel Workshop, `+ Add Bot` & Workspace Settings (`v1.3.0`)
 
 - **Stage Progress & Auto-Heal:** Each Fleet card displays the 6-node
   lifecycle track (`pulling_inbox` -> `worktree` -> `running_tests` ->
   `scoring` -> `ready`/`stuck`) with active-only `4 s` polling. Transient
   stages without a live PID lease after `120 s` auto-heal to `idle` or `stuck`.
+- **Workshop Tab (`v1.3.0`):** Switch to **Workshop** (`tab="workshop"`) to view a
+  `320×180` 2:1 dimetric pixel-art canvas showing workers walking between
+  stations (`Inbox Bench`, `Work Terminal`, `Test Rig`, `Judge Desk`,
+  `Ready Shelf`, `Waiting Couch`) + a pulsing `stuck_alarm` beacon when any
+  worker is `STUCK`, with hover tooltips, worker inspector links,
+  Dark/Light palettes, and `Motion: Auto | Static` CPU gating (`0%` when paused).
 - **Zero-Secret Bot & Config Authoring (`G13`):**
   - Use **+ Add Bot** or **Configure** in the Fleet tab (`upsert_bot`) and
     **Workspace Settings** (`update_repo_config`) via `app_preview_action` +

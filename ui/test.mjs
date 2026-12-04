@@ -1,0 +1,426 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { WorkshopEngine } from "./src/workshop/engine.ts";
+import {
+  CORRIDOR_WAYPOINT,
+  FLOOR_MAX,
+  FLOOR_MIN,
+  LOGICAL_H,
+  LOGICAL_W,
+  STATION_SLOT_OFFSETS,
+  STATIONS,
+  computeIntegerScale,
+  computeSlotPosition,
+  getPropDrawCoords,
+  getStationDef,
+  gridToScreen,
+  screenToGrid,
+} from "./src/workshop/geometry.ts";
+import { hitTestWorkshop } from "./src/workshop/hitTest.ts";
+import { DARK_PALETTE, LIGHT_PALETTE } from "./src/workshop/palettes.ts";
+import { buildRenderPassItems } from "./src/workshop/renderer.ts";
+import {
+  BUBBLE_DURATION_MS,
+  WALK_DURATION_MS,
+  mapBotToStation,
+  mapRole,
+  smoothstep,
+  stepWorkers,
+  syncWorkersSnapshot,
+} from "./src/workshop/router.ts";
+import {
+  MAX_SPRITE_PAYLOAD_BYTES,
+  ROLE_SPRITES,
+  SPRITE_PIXEL_COUNT,
+  TOTAL_SPRITE_PAYLOAD_BYTES,
+  decodeRleSprite,
+  encodeRleSprite,
+} from "./src/workshop/sprites.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+test("FR-P7-01: logical dimensions and integer scale clamping 1..3", () => {
+  assert.equal(LOGICAL_W, 320);
+  assert.equal(LOGICAL_H, 180);
+  assert.equal(computeIntegerScale(0), 1);
+  assert.equal(computeIntegerScale(319), 1);
+  assert.equal(computeIntegerScale(320), 1);
+  assert.equal(computeIntegerScale(639), 1);
+  assert.equal(computeIntegerScale(640), 2);
+  assert.equal(computeIntegerScale(959), 2);
+  assert.equal(computeIntegerScale(960), 3);
+  assert.equal(computeIntegerScale(1600), 3);
+});
+
+test("FR-P7-02: dimetric gridToScreen/screenToGrid roundtrip, stations, and 3-pass Z-sort", () => {
+  const sampleCoords = [
+    [0, 0],
+    [3.0, 3.0],
+    [1.2, 3.4],
+    [5.8, 1.2],
+    [5.0, 5.6],
+    [6.5, 2.25],
+  ];
+  for (const [gx, gy] of sampleCoords) {
+    const { sx, sy } = gridToScreen(gx, gy);
+    const rt = screenToGrid(sx, sy);
+    assert.ok(Math.abs(rt.gx - gx) < 1e-6, `gx roundtrip failed for ${gx}`);
+    assert.ok(Math.abs(rt.gy - gy) < 1e-6, `gy roundtrip failed for ${gy}`);
+  }
+
+  assert.equal(STATIONS.length, 7);
+  const stuckAlarm = getStationDef("stuck_alarm");
+  assert.equal(stuckAlarm.clickable, false);
+  assert.equal(stuckAlarm.gx, 5.8);
+  assert.equal(stuckAlarm.gy, 1.2);
+
+  for (const id of [
+    "inbox_bench",
+    "work_terminal",
+    "test_rig",
+    "judge_desk",
+    "ready_shelf",
+    "waiting_couch",
+  ]) {
+    assert.equal(getStationDef(id).clickable, true);
+  }
+
+  const workers = syncWorkersSnapshot([], [
+    { bot_key: "a", name: "a", role: "bug_hunter", enabled: true, status: "active", stage: "worktree", runs_today: 1, last_run_at: null },
+    { bot_key: "b", name: "b", role: "project_researcher", enabled: true, status: "active", stage: "scoring", runs_today: 1, last_run_at: null },
+  ]);
+  workers[0].bubbleText = "Coding";
+  const items = buildRenderPassItems(workers);
+
+  let prevPass = 0;
+  let prevPass2Depth = -Infinity;
+  for (const item of items) {
+    assert.ok(item.pass >= prevPass, "Passes must be non-decreasing");
+    if (item.pass !== prevPass) {
+      prevPass = item.pass;
+      if (item.pass === 2) prevPass2Depth = -Infinity;
+    }
+    if (item.pass === 2) {
+      assert.ok(item.depth >= prevPass2Depth - 1e-6, "Pass 2 items must be Y-sorted by gx+gy");
+      prevPass2Depth = item.depth;
+    }
+  }
+  assert.equal(items[0].pass, 1);
+  assert.equal(items[items.length - 1].pass, 3);
+});
+
+test("FR-P7-03: 5x2 RLE sprites decode cleanly to 320 pixels within 4096 B budget", () => {
+  assert.ok(TOTAL_SPRITE_PAYLOAD_BYTES <= MAX_SPRITE_PAYLOAD_BYTES, `Payload ${TOTAL_SPRITE_PAYLOAD_BYTES} > 4096`);
+  const roles = ["scanner", "fixer", "tester", "reviewer", "worker"];
+  const frame0Sigs = new Set();
+
+  for (const role of roles) {
+    const pair = ROLE_SPRITES[role];
+    assert.equal(pair.length, 2);
+    for (let f = 0; f < 2; f++) {
+      const encoded = pair[f];
+      let sumRuns = 0;
+      for (const byte of encoded) {
+        const runLen = ((byte >> 4) & 0x0f) + 1;
+        assert.ok(runLen >= 1 && runLen <= 16);
+        sumRuns += runLen;
+      }
+      assert.equal(sumRuns, SPRITE_PIXEL_COUNT);
+      const decoded = decodeRleSprite(encoded);
+      assert.equal(decoded.length, SPRITE_PIXEL_COUNT);
+      assert.ok(decoded.some((px) => px !== 0));
+    }
+    const px0 = decodeRleSprite(pair[0]);
+    const px1 = decodeRleSprite(pair[1]);
+    const sig0 = Array.from(px0).join(",");
+    const sig1 = Array.from(px1).join(",");
+    assert.notEqual(sig0, sig1, `${role} frame 0 and 1 should animate`);
+    frame0Sigs.add(sig0);
+  }
+  assert.equal(frame0Sigs.size, 5, "All 5 roles must be visually distinct");
+
+  // Malformed payload falls back to valid 320-px silhouette
+  const fallbackEmpty = decodeRleSprite(new Uint8Array(0));
+  assert.equal(fallbackEmpty.length, SPRITE_PIXEL_COUNT);
+  assert.ok(fallbackEmpty.some((px) => px !== 0));
+
+  const fallbackShort = decodeRleSprite(Uint8Array.from([0x11]));
+  assert.equal(fallbackShort.length, SPRITE_PIXEL_COUNT);
+
+  // Encode/decode roundtrip
+  const roundtrip = decodeRleSprite(encodeRleSprite(decodeRleSprite(ROLE_SPRITES.fixer[0])));
+  assert.deepEqual(roundtrip, decodeRleSprite(ROLE_SPRITES.fixer[0]));
+});
+
+test("FR-P7-04: role/stage mapping, 8-slot separation >= 7.8px, floor clamp, and 2400ms corridor walk", () => {
+  assert.equal(mapRole("security_hunter", "bot"), "scanner");
+  assert.equal(mapRole("bug_hunter", "bot"), "fixer");
+  assert.equal(mapRole("recursive_improver", "bot"), "tester");
+  assert.equal(mapRole("project_researcher", "bot"), "reviewer");
+  assert.equal(mapRole("custom", "generic-helper"), "worker");
+  assert.equal(mapRole("custom", "vuln-scanner"), "scanner");
+
+  const stageCases = [
+    ["pulling_inbox", "inbox_bench"],
+    ["worktree", "work_terminal"],
+    ["running_tests", "test_rig"],
+    ["scoring", "judge_desk"],
+    ["ready", "ready_shelf"],
+    ["idle", "waiting_couch"],
+    ["stuck", "waiting_couch"],
+  ];
+  for (const [stage, expectedStation] of stageCases) {
+    assert.equal(mapBotToStation({ stage, status: "active" }).station, expectedStation);
+  }
+  assert.equal(mapBotToStation({ stage: "idle", status: "STUCK" }).isStuck, true);
+  assert.equal(mapBotToStation({ status: "working" }).station, "work_terminal");
+  assert.equal(mapBotToStation({ status: "pending_review" }).station, "judge_desk");
+
+  // Verify all 28 pairwise distances in STATION_SLOT_OFFSETS >= 7.8 px
+  assert.equal(STATION_SLOT_OFFSETS.length, 8);
+  let pairsChecked = 0;
+  for (let i = 0; i < STATION_SLOT_OFFSETS.length; i++) {
+    for (let j = i + 1; j < STATION_SLOT_OFFSETS.length; j++) {
+      const [ox1, oy1] = STATION_SLOT_OFFSETS[i];
+      const [ox2, oy2] = STATION_SLOT_OFFSETS[j];
+      const p1 = gridToScreen(ox1, oy1);
+      const p2 = gridToScreen(ox2, oy2);
+      const dist = Math.hypot(p2.sx - p1.sx, p2.sy - p1.sy);
+      assert.ok(dist >= 7.8, `Pair (${i},${j}) separation ${dist.toFixed(2)} < 7.8px`);
+      pairsChecked++;
+    }
+  }
+  assert.equal(pairsChecked, 28);
+
+  // Verify floor clamping AND >= 7.8px separation across ALL 6 stations (clamped positions)
+  assert.equal(FLOOR_MIN, 0.45);
+  assert.equal(FLOOR_MAX, 6.25);
+  for (const st of STATIONS) {
+    if (!st.clickable) continue;
+    const positions = [];
+    for (let slot = 0; slot < 8; slot++) {
+      const pos = computeSlotPosition(st.id, slot);
+      assert.ok(pos.gx >= FLOOR_MIN && pos.gx <= FLOOR_MAX);
+      assert.ok(pos.gy >= FLOOR_MIN && pos.gy <= FLOOR_MAX);
+      positions.push(gridToScreen(pos.gx, pos.gy));
+    }
+    for (let i = 0; i < positions.length; i++) {
+      for (let j = i + 1; j < positions.length; j++) {
+        const dist = Math.hypot(positions[j].sx - positions[i].sx, positions[j].sy - positions[i].sy);
+        assert.ok(dist >= 7.8, `Station ${st.id} clamped slots (${i},${j}) separation ${dist.toFixed(2)} < 7.8px`);
+      }
+    }
+    for (let slot = 8; slot < 12; slot++) {
+      const pos = computeSlotPosition(st.id, slot);
+      assert.ok(pos.gx >= FLOOR_MIN && pos.gx <= FLOOR_MAX);
+      assert.ok(pos.gy >= FLOOR_MIN && pos.gy <= FLOOR_MAX);
+    }
+  }
+
+  // Verify 2,400ms smoothstep corridor walk
+  assert.equal(smoothstep(0), 0);
+  assert.equal(smoothstep(0.5), 0.5);
+  assert.equal(smoothstep(1), 1);
+
+  const bot = {
+    bot_key: "fixer-1",
+    name: "fixer-1",
+    role: "bug_hunter",
+    enabled: true,
+    status: "idle",
+    stage: "idle",
+    runs_today: 0,
+    last_run_at: null,
+  };
+  let workers = syncWorkersSnapshot([], [bot]);
+  assert.equal(workers[0].station, "waiting_couch");
+  assert.equal(workers[0].walkProgress, 1);
+
+  // Transition to work_terminal -> triggers 2,400ms corridor walk via (3.0, 3.0)
+  workers = syncWorkersSnapshot(workers, [{ ...bot, stage: "worktree", status: "active" }]);
+  assert.equal(workers[0].station, "work_terminal");
+  assert.equal(workers[0].walkProgress, 0);
+  assert.equal(workers[0].viaCorridor, true);
+
+  // Step halfway (1200ms) -> passes near corridor waypoint (3.0, 3.0)
+  const mid = stepWorkers(workers, WALK_DURATION_MS / 2);
+  assert.equal(mid.hasActiveWalk, true);
+  assert.ok(Math.abs(workers[0].walkProgress - 0.5) < 1e-6);
+  const distToHub = Math.hypot(workers[0].x - CORRIDOR_WAYPOINT[0], workers[0].y - CORRIDOR_WAYPOINT[1]);
+  assert.ok(distToHub < 1.5, `Expected worker near corridor waypoint, dist=${distToHub}`);
+
+  // Step remaining 1200ms -> arrives and shows speech bubble
+  const end = stepWorkers(workers, WALK_DURATION_MS / 2);
+  assert.equal(end.hasActiveWalk, false);
+  assert.equal(workers[0].walkProgress, 1);
+  assert.equal(workers[0].x, workers[0].targetX);
+  assert.equal(workers[0].y, workers[0].targetY);
+  assert.equal(workers[0].bubbleText, "Coding");
+  assert.equal(workers[0].bubbleRemainingMs, BUBBLE_DURATION_MS);
+
+  // Bubble expires after 3000ms
+  stepWorkers(workers, BUBBLE_DURATION_MS);
+  assert.equal(workers[0].bubbleText, null);
+});
+
+test("FR-P7-05 & FR-P7-07: WorkshopEngine rAF gating (0/12/60 fps) and theme preservation", () => {
+  let nextId = 1;
+  let nowMs = 1000;
+  const scheduled = new Map();
+  let renderCount = 0;
+
+  const engine = new WorkshopEngine(
+    () => {
+      renderCount++;
+    },
+    {
+      requestFrame: (cb) => {
+        const id = nextId++;
+        scheduled.set(id, cb);
+        return id;
+      },
+      cancelFrame: (id) => {
+        scheduled.delete(id);
+      },
+      now: () => nowMs,
+    },
+  );
+
+  const bot = {
+    bot_key: "tester-1",
+    name: "tester-1",
+    role: "recursive_improver",
+    enabled: true,
+    status: "idle",
+    stage: "idle",
+    runs_today: 0,
+    last_run_at: null,
+  };
+
+  const runNextFrame = () => {
+    const id = engine.currentRafId;
+    assert.notEqual(id, null);
+    const cb = scheduled.get(id);
+    scheduled.delete(id);
+    cb(nowMs);
+  };
+
+  // Hidden / inactive tab -> 0% CPU (rafId === null)
+  engine.syncBots([bot]);
+  assert.equal(engine.currentRafId, null);
+  assert.equal(engine.targetFps, 0);
+  assert.equal(scheduled.size, 0);
+
+  // Become visible -> 12 fps idle loop
+  engine.setVisible(true);
+  assert.notEqual(engine.currentRafId, null);
+  assert.equal(engine.targetFps, 12);
+
+  // 16ms tick during 12fps idle should NOT trigger an animation render step
+  const beforeIdleRenders = renderCount;
+  nowMs += 16;
+  runNextFrame();
+  assert.equal(renderCount, beforeIdleRenders);
+
+  // +85ms tick -> triggers 12fps idle render
+  nowMs += 85;
+  runNextFrame();
+  assert.equal(renderCount, beforeIdleRenders + 1);
+
+  // Trigger transition walk -> jumps to 60 fps
+  engine.syncBots([{ ...bot, stage: "running_tests", status: "active" }]);
+  assert.equal(engine.hasActiveWalk, true);
+  assert.equal(engine.targetFps, 60);
+
+  // Step 16ms -> 60fps accepts 16ms ticks!
+  const beforeWalkRenders = renderCount;
+  nowMs += 16;
+  runNextFrame();
+  assert.equal(renderCount, beforeWalkRenders + 1);
+  const midProgress = engine.getSnapshot().workers[0].walkProgress;
+  assert.ok(midProgress > 0 && midProgress < 1);
+
+  // Live theme switch preserves walkProgress!
+  assert.notDeepEqual(DARK_PALETTE.floorA, LIGHT_PALETTE.floorA);
+  assert.equal(DARK_PALETTE.spritePalette.length, 16);
+  assert.equal(LIGHT_PALETTE.spritePalette.length, 16);
+  engine.setTheme("light");
+  assert.equal(engine.getSnapshot().theme, "light");
+  assert.equal(engine.getSnapshot().workers[0].walkProgress, midProgress);
+
+  // Finish walk in 100ms increments -> auto-throttles back to 12 fps
+  for (let i = 0; i < 30 && engine.hasActiveWalk; i++) {
+    nowMs += 100;
+    runNextFrame();
+  }
+  assert.equal(engine.hasActiveWalk, false);
+  assert.equal(engine.targetFps, 12);
+
+  // Hide document -> rafId immediately becomes null
+  engine.setHidden(true);
+  assert.equal(engine.currentRafId, null);
+  assert.equal(engine.targetFps, 0);
+  assert.equal(scheduled.size, 0);
+
+  // Unhide then switch to Motion: Static -> rafId immediately becomes null
+  engine.setHidden(false);
+  assert.notEqual(engine.currentRafId, null);
+  engine.setMotionMode("static");
+  assert.equal(engine.currentRafId, null);
+  assert.equal(engine.targetFps, 0);
+  assert.equal(scheduled.size, 0);
+});
+
+test("FR-P7-08: hitTestWorkshop prioritizes frontmost worker and ignores stuck_alarm", () => {
+  const workers = syncWorkersSnapshot([], [
+    { bot_key: "back-bot", name: "back-bot", role: "bug_hunter", enabled: true, status: "active", stage: "worktree", runs_today: 0, last_run_at: null },
+    { bot_key: "front-bot", name: "front-bot", role: "project_researcher", enabled: true, status: "active", stage: "scoring", runs_today: 0, last_run_at: null },
+  ]);
+  // Force overlapping positions with front-bot slightly in front (higher gx+gy)
+  workers[0].x = 2.0;
+  workers[0].y = 2.0;
+  workers[1].x = 2.05;
+  workers[1].y = 2.05;
+
+  const frontScreen = gridToScreen(workers[1].x, workers[1].y);
+  const hitWorker = hitTestWorkshop(frontScreen.sx, frontScreen.sy - 8, workers);
+  assert.ok(hitWorker);
+  assert.equal(hitWorker.kind, "worker");
+  if (hitWorker.kind === "worker") {
+    assert.equal(hitWorker.workerId, "front-bot");
+  }
+
+  // Station hitbox hits both offset drawn prop and station floor mat
+  const wt = getStationDef("work_terminal");
+  const wtMatPos = gridToScreen(wt.gx, wt.gy);
+  const wtPropCoords = getPropDrawCoords(wt);
+  const wtPropPos = gridToScreen(wtPropCoords.gx, wtPropCoords.gy);
+  for (const pt of [
+    { sx: wtMatPos.sx, sy: wtMatPos.sy },
+    { sx: wtPropPos.sx, sy: wtPropPos.sy - 8 },
+  ]) {
+    const hitStation = hitTestWorkshop(pt.sx, pt.sy, []);
+    assert.ok(hitStation);
+    assert.equal(hitStation.kind, "station");
+    if (hitStation.kind === "station") {
+      assert.equal(hitStation.station, "work_terminal");
+    }
+  }
+
+  // stuck_alarm MUST NOT be clickable
+  const alarm = getStationDef("stuck_alarm");
+  const alarmPos = gridToScreen(alarm.gx, alarm.gy);
+  assert.equal(hitTestWorkshop(alarmPos.sx, alarmPos.sy - 8, []), null);
+});
+
+test("FR-P7-01 & FR-P7-09: UI integration markers and security scan compliance", () => {
+  const appTs = fs.readFileSync(path.join(__dirname, "src", "app.ts"), "utf8");
+  assert.ok(appTs.includes('"workshop"'));
+  assert.ok(appTs.includes('dataset: { tab: t.id }'));
+  assert.ok(appTs.includes('normalizeTab(s.uiState.active_tab)') && appTs.includes(': "morning_review"'));
+  assert.ok(appTs.includes('activeTab === "fleet" || activeTab === "workshop"'));
+});

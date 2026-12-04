@@ -1,4 +1,4 @@
-# Better Call Bot (`BCB`) — `v1.2.0` Architecture Guide
+# Better Call Bot (`BCB`) — `v1.3.0` Architecture Guide
 
 Better Call Bot (`BCB`) is a standalone, `$0.00/mo`-capable Git repository worker engine with deterministic 3-gate governance, locked `git worktree` sandboxes, a native MCP App Morning Review UI, and an optional `GoogleEcosystemAdapter`.
 
@@ -39,14 +39,14 @@ better-call-bot/
 │   ├── scheduler.py               # Non-destructive $0 templates (systemd, launchd, agy-schedule, GHA, sidecar, windows-task)
 │   ├── mcp_server.py              # stdio FastMCP App server (bcb-mcp, locked at 7 tools)
 │   ├── actions.py                 # Morning Review state, stage auto-heal, 2-step preview/confirm, upsert_bot/update_repo_config
-│   ├── static/dashboard.html      # Pre-built single-file UI (< 250 KiB)
+│   ├── static/dashboard.html      # Pre-built single-file UI (<= 320 KiB)
 │   ├── storage/                   # locking.py, worktree.py, bundler.py
 │   ├── gates/                     # dispatch.py, oracle.py, judge.py, stop_policy.py, github_trigger.py
 │   ├── workers/                   # llm_bridge.py, base.py, bug_hunter.py, security_hunter.py, project_researcher.py, recursive_improver.py
 │   └── adapters/                  # base.py (WorkspaceAdapter + StandaloneAdapter), ecosystem.py (GoogleEcosystemAdapter)
 ├── plugin/better-call-bot/        # Portable Antigravity plugin bundle (10-key plugin.json + bin/bcb-mcp)
 ├── skills/better-call-bot/        # Companion authoring & Morning Review skill
-└── ui/                            # Vite + TypeScript source for static/dashboard.html
+└── ui/                            # Vite + TypeScript source for static/dashboard.html (incl. src/workshop/)
 ```
 
 ---
@@ -104,8 +104,9 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
   - `app_toggle_bot`
   - `app_save_ui_state`
   - `app_get_audit_log` (capped at `<= 200` rows)
-- **Sandbox & Integrity:** `ui/build.mjs` compiles `ui/src/*` into a self-contained `static/dashboard.html` (`< 250 KiB`, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, `prefers-reduced-motion` CSS transitions, active-only `4 s` Fleet polling (`run_conflict_tagger=False`), and host-capability gating (`app.getHostCapabilities()`). `MERGE_READY` renders only when `oracle.json` (`s_test == 1`) matches `patch_sha256` and `verdict_sha256`.
-- **Stage Telemetry & Auto-Heal (`stop_policy.py`, `actions.py`):** `record_bot_stage()` atomically records `VALID_BOT_STAGES` (`idle`, `pulling_inbox`, `worktree`, `running_tests`, `scoring`, `ready`, `stuck`), `stage_updated_at`, and `active_task_id` in `.bcb/bot-ledger.json`. `_scan_bots_and_exceptions()` checks `ProcessLeaseRegistry` and auto-heals any transient stage without a live PID lease and `age > 120 s` to `stuck` or `idle`.
+- **Sandbox & Integrity:** `ui/build.mjs` recursively scans `ui/src/**` and compiles `ui/src/*` into a self-contained `static/dashboard.html` (`<= 320 KiB` / `327,680 B` hard ceiling, `305 KiB` warn, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, `prefers-reduced-motion` CSS + canvas transitions, active-only `4 s` Fleet/Workshop polling (`run_conflict_tagger=False`), and host-capability gating (`app.getHostCapabilities()`). `MERGE_READY` renders only when `oracle.json` (`s_test == 1`) matches `patch_sha256` and `verdict_sha256`.
+- **2D Pixel Workshop (`v1.3.0`, `ui/src/workshop/`):** 4th `Workshop` tab (`[data-tab="workshop"]`) rendering a `320×180` logical 2:1 dimetric `<canvas>` (`S ∈ {1, 2, 3}`, `image-rendering: pixelated`) with `6` clickable stations + non-clickable `stuck_alarm` beacon, 3-pass Z-sorting, `5` `16×20` 1-byte RLE role sprites (`<= 4,096 B` raw), `8-slot` offset ring (`>= 7.8 px` separation inside `[0.45, 6.25]`), `2,400 ms` corridor smoothstep walks, adaptive `rAF` gating (`60 fps` transit / `12 fps` idle / `0%` hidden or static), `DARK_PALETTE` + `LIGHT_PALETTE`, hover tooltip + inspector deep links, and additive read-only telemetry (`last_updated`, `last_title`, `blocked_reason` in `actions.py`).
+- **Stage Telemetry & Auto-Heal (`stop_policy.py`, `actions.py`):** `record_bot_stage()` atomically records `VALID_BOT_STAGES` (`idle`, `pulling_inbox`, `worktree`, `running_tests`, `scoring`, `ready`, `stuck`), `stage_updated_at`, and `active_task_id` in `.bcb/bot-ledger.json`. `_scan_bots_and_exceptions()` checks `ProcessLeaseRegistry` and auto-heals any transient stage without a live PID lease and `age > 120 s` to `stuck` or `idle`, plus attaches read-only `last_updated`, `last_title`, and `blocked_reason` metadata.
 - **2-Step Tokenized Mutations (`actions.py`):** `app_preview_action` runs dry-run validation, binds `patch_sha256`/`verdict_sha256` (or `prior_manifest_sha256`/`prior_config_sha256` for `upsert_bot` and `update_repo_config`), and mints a single-use `300 s` `approval_id` in `.bcb/approvals.json` under `AtomicFileLock`. `app_confirm_action(approval_id)` atomically consumes the token, verifies no TOCTOU drift, executes `git am --3way` / `gh pr create --draft` (or `.bcb/pr-drafts/` fallback) / `old/` archive / `.bcb/spec-history/old/` zero-delete config archival, and logs to `.bcb/audit.jsonl`. Zero credential fields exist anywhere in UI payloads (`G13`).
 
 ---
