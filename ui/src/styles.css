@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bcb-safe-top: 0px;
   --bcb-safe-right: 0px;
   --bcb-safe-bottom: 0px;
@@ -30,6 +31,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bcb-bg-primary: var(--color-background-primary, #ffffff);
   --bcb-bg-secondary: var(--color-background-secondary, #f6f8fa);
   --bcb-bg-tertiary: var(--color-background-tertiary, #eef2f6);
@@ -201,6 +203,11 @@ body {
   border-radius: 6px;
   padding: 5px 8px;
   outline: none;
+}
+
+.bcb-select option {
+  background: var(--bcb-bg-secondary);
+  color: var(--bcb-text-primary);
 }
 
 .bcb-select:focus-visible,

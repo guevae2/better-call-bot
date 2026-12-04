@@ -47,7 +47,11 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   if (node instanceof HTMLButtonElement || node instanceof HTMLInputElement) {
     if (opts.type) node.type = opts.type;
   }
-  if (node instanceof HTMLInputElement || node instanceof HTMLSelectElement) {
+  if (
+    node instanceof HTMLInputElement ||
+    node instanceof HTMLSelectElement ||
+    node instanceof HTMLOptionElement
+  ) {
     if (opts.value !== undefined) node.value = opts.value;
   }
   if (node instanceof HTMLInputElement) {

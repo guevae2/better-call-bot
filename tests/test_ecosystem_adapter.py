@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -1018,10 +1019,12 @@ def test_isolation_ast_zero_forbidden_imports_shell_true_and_mcp_7_tools(
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
-    assert __version__ == "1.0.0"
-    assert pyproject["project"]["version"] == "1.0.0"
+    assert re.fullmatch(r"1\.\d+\.\d+", __version__)
+    assert pyproject["project"]["version"] == __version__
     plugin_manifest = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_manifest["version"] == "1.0.0"
+    assert plugin_manifest["version"] == __version__
+    ui_manifest = json.loads((REPO_ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
+    assert ui_manifest["version"] == __version__
 
     # MCP server tool surface remains strictly locked at 7 tools (1 model-visible + 6 app-only)
     tools = asyncio.run(mcp_server.mcp.list_tools())

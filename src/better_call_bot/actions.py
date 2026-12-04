@@ -52,9 +52,28 @@ def _iso_utc(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _find_enclosing_repo_root(resolved: Path, allowed_real: Path | None = None) -> Path:
+    """Walk upward from `resolved` to the nearest Git/BCB workspace root, staying within `allowed_real`."""
+    for candidate in (resolved, *resolved.parents):
+        if allowed_real is not None:
+            try:
+                candidate.relative_to(allowed_real)
+            except ValueError:
+                break
+        if (
+            (candidate / ".git").exists()
+            or (candidate / ".bots").is_dir()
+            or (candidate / ".bcb").is_dir()
+            or (candidate / ".bot-proposals").is_dir()
+        ):
+            return candidate
+    return resolved
+
+
 def resolve_safe_repo_path(repo_path: str | Path | None = None) -> Path:
     """Resolve `repo_path` safely, rejecting `..` traversal, null bytes, and root escapes."""
-    if repo_path is None or (isinstance(repo_path, str) and not repo_path.strip()):
+    default_lookup = repo_path is None or (isinstance(repo_path, str) and not repo_path.strip())
+    if default_lookup:
         raw_path = Path.cwd()
     else:
         raw_str = str(repo_path)
@@ -67,14 +86,16 @@ def resolve_safe_repo_path(repo_path: str | Path | None = None) -> Path:
 
     resolved = Path(os.path.realpath(raw_path))
     allowed_root = os.environ.get("BCB_ALLOWED_ROOT", "").strip()
-    if allowed_root:
-        allowed_real = Path(os.path.realpath(allowed_root))
+    allowed_real: Path | None = Path(os.path.realpath(allowed_root)) if allowed_root else None
+    if allowed_real is not None:
         try:
             resolved.relative_to(allowed_real)
         except ValueError as exc:
             raise ActionError(
                 f"repo_path '{repo_path}' escapes allowed root '{allowed_real}'."
             ) from exc
+    if default_lookup:
+        return _find_enclosing_repo_root(resolved, allowed_real)
     return resolved
 
 

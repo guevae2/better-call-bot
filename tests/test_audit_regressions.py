@@ -743,3 +743,56 @@ def test_verifier_round2_seven_bypasses(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(llm_bridge, "pinned_http_request", _raise_remote_disc)
     with pytest.raises(LLMBridgeError, match="transport failed"):
         llm_bridge.invoke_llm(v_l, sp_l, [{"role": "user", "content": "hi"}])
+
+
+def test_dashboard_default_repo_walks_to_enclosing_root_and_ui_option_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from better_call_bot import actions
+
+    repo = tmp_path / "bcb_repo"
+    _init_git_repo(repo, {"README.md": "hi\n"})
+    (repo / ".bots").mkdir()
+    (repo / ".bots" / "bug-hunter.md").write_text(
+        "---\n"
+        "name: bug-hunter\n"
+        "role: bug_hunter\n"
+        "mode: semi\n"
+        "enabled: false\n"
+        'version: "1.0.0"\n'
+        "model_tier: tier_2_balanced\n"
+        "llm_backend: ide\n"
+        'goal: "Scan"\n'
+        "trigger:\n"
+        "  type: manual\n"
+        "allowed_tools:\n"
+        "  - read_file\n"
+        "forbidden_paths:\n"
+        '  - ".git/"\n'
+        "gate_thresholds:\n"
+        "  min_oracle_score: 0.75\n"
+        "  max_blast_radius: 0.20\n"
+        "  delivery: local_bundle\n"
+        "resource_limits:\n"
+        "  max_retries: 2\n"
+        "---\nCheck.\n",
+        encoding="utf-8",
+    )
+    sub = repo / "plugin" / "better-call-bot"
+    sub.mkdir(parents=True)
+
+    monkeypatch.chdir(sub)
+    state = actions.get_dashboard_state(repo_path=None, ui_state_path=tmp_path / "ui.json")
+    assert Path(state["repo_path"]) == repo.resolve()
+    assert [b["bot_key"] for b in state["bots"]] == ["bcb_repo::bug-hunter"]
+
+    # Standalone temp dir without .git / .bots / .bcb / .bot-proposals stays scoped to cwd
+    plain = tmp_path / "plain_dir"
+    plain.mkdir()
+    monkeypatch.chdir(plain)
+    plain_state = actions.get_dashboard_state(repo_path=None, ui_state_path=tmp_path / "ui2.json")
+    assert Path(plain_state["repo_path"]) == plain.resolve()
+    assert plain_state["bots"] == []
+
+    dom_ts = Path("ui/src/dom.ts") if Path("ui/src/dom.ts").exists() else Path(__file__).resolve().parents[1] / "ui" / "src" / "dom.ts"
+    assert "HTMLOptionElement" in dom_ts.read_text(encoding="utf-8")
