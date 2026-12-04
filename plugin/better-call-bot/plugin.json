@@ -1,0 +1,16 @@
+{
+  "name": "better-call-bot",
+  "displayName": "Better Call Bot",
+  "version": "0.3.0",
+  "description": "Standalone $0-friendly repository worker engine with 3-gate governance and Morning Review UI.",
+  "author": "Better Call Bot Contributors",
+  "homepage": "https://github.com/guevae2/better-call-bot",
+  "repository": "https://github.com/guevae2/better-call-bot",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the BCB Morning Review dashboard for this repository",
+    "Author a new .bots/ declarative worker in semi mode",
+    "Inspect pending .bot-proposals bundles and STUCK exceptions"
+  ],
+  "disabled": false
+}

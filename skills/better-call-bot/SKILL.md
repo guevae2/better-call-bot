@@ -1,0 +1,103 @@
+---
+name: better-call-bot
+description: >-
+  Author declarative .bots/*.md workers, enforce semi vs. auto safety rules,
+  and triage verified .bot-proposals bundles in the Better Call Bot Morning
+  Review workflow.
+---
+
+# Better Call Bot (`BCB`)
+
+Better Call Bot is a standalone repository worker engine with 3-gate
+governance, isolated `git worktree` sandboxes, and a Morning Review UI.
+
+## Authoring `.bots/<name>.md` Workers
+
+Create declarative bot manifests under `.bots/<name>.md` using YAML
+frontmatter and Markdown instructions:
+
+```yaml
+---
+name: bug-hunter
+role: bug_hunter
+mode: semi
+enabled: true
+version: "1.0.0"
+model_tier: tier_2_balanced
+llm_backend: ide
+goal: Investigate failing tests and propose minimal verified patches.
+trigger:
+  type: manual
+  cooldown_seconds: 300
+allowed_tools:
+  - read_file
+  - search_ast
+  - git_diff_readonly
+  - run_oracle_suite
+forbidden_paths:
+  - ".git/"
+  - "auth/"
+gate_thresholds:
+  min_oracle_score: 0.75
+  max_blast_radius: 0.20
+  delivery: local_bundle
+resource_limits:
+  max_retries: 2
+  max_turns: 12
+  max_runs_per_day: 6
+  max_tokens_per_execution: 16384
+  hourly_token_cap: 65536
+  max_daily_proposals: 10
+  cost_cap_usd: 2.00
+  watchdog_timeout_seconds: 1800
+---
+
+Inspect failing tests in the repository and stage a concise summary and patch
+proposal without mutating the primary branch.
+```
+
+### Valid Roles and Tools
+
+- **Roles:** `bug_hunter`, `security_hunter`, `project_researcher`,
+  `recursive_improver`, `custom`.
+- **Read-only tools:** `read_file`, `search_ast`, `git_diff_readonly`,
+  `git_blame_context`, `run_oracle_suite`, `fetch_https_doc_safe`,
+  `list_hub_index`, `read_project_snapshot`, `read_recent_runs`,
+  `stage_notebook_source`, `draft_inbox_plan`.
+- **Worktree write tool:** `write_worktree_file` (only permitted in
+  `mode: auto`, and never permitted for `project_researcher`).
+
+## `mode: semi` vs. `mode: auto` Safety Rules
+
+- **`mode: semi` (default safe co-pilot):**
+  - Strictly read-only on repository branches and worktrees.
+  - `write_worktree_file` is forbidden by both `spec.py` and `ActionVerdict`.
+  - Compatible with `llm_backend: ide` or `local_http`.
+  - Stages drafts into `.bcb/approval-queue/` for human review.
+- **`mode: auto` (unattended sandbox):**
+  - Provisions a locked temporary `.bcb/worktrees/<task-id>` sandbox.
+  - `llm_backend: ide` is forbidden; use loopback `local_http` (`127.0.0.1`,
+    `::1`, or `localhost`) or a public `https://` `official_api` endpoint.
+  - Cloud notebook interactive runners, tunnel hosts, and consumer OAuth
+    credential paths are blocked fail-closed.
+  - Gate 2A enforces `S_test == 1`, zero unapproved file deletions, secret
+    scanning, and G4 test immutability before Gate 2B promotes `Q >= 0.75`.
+  - Gate 3 trips `STUCK` after 2 consecutive identical failure signatures.
+
+## Morning Review Workflow
+
+1. Open **BCB Morning Review** (side pane) or **BCB Command Center** (global)
+   via `open_bcb_dashboard`, or inspect from the terminal with
+   `bcb status --repo .` and `bcb review --list`.
+2. Verify each proposal shows `MERGE_READY` (`s_test == 1`, `CLEAN` rebase,
+   and verified `patch_sha256` + `verdict_sha256` integrity). Any `STUCK` bot
+   or `source_unavailable` / `integrity` warning appears in the Exceptions
+   banner.
+3. Choose an action (**Apply**, **Draft PR**, **Ask to Revise**, or
+   **Dismiss**):
+   - Step 1 calls `app_preview_action` to run non-destructive checks and mint a
+     single-use `300 s` `approval_id`.
+   - Step 2 calls `app_confirm_action(approval_id)` only after explicit
+     confirmation, executing `git am --3way` (`applied/`), `gh pr create` /
+     `.bcb/pr-drafts/` fallback, or `.bot-proposals/old/` zero-delete
+     archiving, and appending an entry to `.bcb/audit.jsonl`.

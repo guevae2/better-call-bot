@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bcb": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/bcb-mcp", "--data-dir", "${PLUGIN_DATA}"]
+    }
+  }
+}

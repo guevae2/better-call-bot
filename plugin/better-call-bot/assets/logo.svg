@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Better Call Bot">
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="#0f172a" stroke="#38bdf8" stroke-width="5"/>
+  <rect x="30" y="38" width="68" height="48" rx="12" fill="#1e293b" stroke="#7dd3fc" stroke-width="4"/>
+  <circle cx="50" cy="60" r="7" fill="#38bdf8"/>
+  <circle cx="78" cy="60" r="7" fill="#38bdf8"/>
+  <path d="M48 75h32" stroke="#e2e8f0" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M64 22v14" stroke="#38bdf8" stroke-width="4.5" stroke-linecap="round"/>
+  <circle cx="64" cy="20" r="5" fill="#22c55e"/>
+  <path d="M36 96l10 10 18-16" fill="none" stroke="#22c55e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
