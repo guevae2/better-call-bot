@@ -11,10 +11,11 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 
 from better_call_bot import __version__
 from better_call_bot.action_gate import ActionVerdict, ActionVerdictError, evaluate_action_verdict
+from better_call_bot.adapters import resolve_adapter
 from better_call_bot.gates import dispatch, stop_policy
 from better_call_bot.linter import LintError
 from better_call_bot.scheduler import render_schedule
@@ -38,6 +39,15 @@ def _state_dir(repo: Path) -> Path:
 
 def _proposals_dir(repo: Path) -> Path:
     return repo / ".bot-proposals"
+
+
+def _resolve_cli_adapter_mode(args: argparse.Namespace) -> Literal["auto", "standalone", "ecosystem"]:
+    raw = getattr(args, "adapter", None)
+    if raw is None:
+        raw = os.environ.get("BCB_ADAPTER", "").strip().lower() or "auto"
+    if raw not in ("auto", "standalone", "ecosystem"):
+        raise ValueError(f"Invalid adapter mode '{raw}'; expected 'auto', 'standalone', or 'ecosystem'.")
+    return raw  # type: ignore[return-value]
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -173,6 +183,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     repo_cfg = load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     bot_spec = load_bot_spec(spec_path, bots_dir)
     verdict = evaluate_action_verdict(
         bot_spec,
@@ -226,6 +237,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     summary: dict[str, Any] = {
         "bot": bot_spec.name,
         "role": bot_spec.role,
+        "adapter": adapter.name,
         "resolved_mode": verdict.resolved_mode,
         "mode_source": verdict.mode_source,
         "verdict_sha256": verdict.verdict_sha256,
@@ -300,15 +312,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     bcb_dir = _state_dir(repo)
     p_dir = _proposals_dir(repo)
 
-    ledger_path = bcb_dir / "bot-ledger.json"
-    ledger = (
-        locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
-        if ledger_path.exists()
-        else {"version": 1, "bots": {}}
-    )
     leases_path = bcb_dir / "leases.json"
     active_leases: list[locking.LeaseRecord] = []
     if leases_path.exists():
@@ -321,11 +328,53 @@ def _cmd_status(args: argparse.Namespace) -> int:
             and locking.is_pid_alive(rec.pid, rec.process_start_time)
         ]
 
+    if getattr(args, "all_repos", False) and adapter.name == "ecosystem":
+        agg = adapter.aggregate_state(run_conflict_tagger=False)  # type: ignore[attr-defined]
+        proposals = agg["proposals"]
+        stuck = [
+            str(b.get("bot_key"))
+            for b in agg["bots"]
+            if isinstance(b, dict) and b.get("status") == "STUCK"
+        ]
+        payload = {
+            "repo": str(repo),
+            "adapter": adapter.name,
+            "all_repos": True,
+            "workspaces": agg["workspaces"],
+            "bots": agg["bots"],
+            "stuck_tasks": stuck,
+            "active_leases": [l.to_dict() for l in active_leases],
+            "pending_proposals": proposals,
+            "exceptions": agg["exceptions"],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"BCB Status (all-repos: {len(agg['workspaces'])} workspaces): "
+                f"{len(proposals)} pending proposals, {len(stuck)} STUCK, {len(active_leases)} leases"
+            )
+            for prop in proposals:
+                ws = prop.get("workspace_slug", "")
+                print(
+                    f"  - [{ws}] {prop['proposal_id']} [{prop['role']}] "
+                    f"Q={prop['q_score']:.3f} ({prop['rebase_status']})"
+                )
+        return 0
+
+    ledger_path = bcb_dir / "bot-ledger.json"
+    ledger = (
+        locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        if ledger_path.exists()
+        else {"version": 1, "bots": {}}
+    )
+
     proposals = bundler.list_proposals(p_dir)
     stuck = [k for k, v in (ledger.get("bots") or {}).items() if isinstance(v, dict) and v.get("status") == "STUCK"]
 
     payload = {
         "repo": str(repo),
+        "adapter": adapter.name,
         "bots": ledger.get("bots", {}),
         "stuck_tasks": stuck,
         "active_leases": [l.to_dict() for l in active_leases],
@@ -358,6 +407,7 @@ def _validate_draft_pr_branch(branch: str) -> str:
 
 def _cmd_review(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     bcb_dir = _state_dir(repo)
     p_dir = _proposals_dir(repo)
 
@@ -369,7 +419,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
         worktree.tag_proposal_conflicts(repo, p_dir)
 
     if args.list:
-        items = bundler.list_proposals(p_dir)
+        if getattr(args, "all_repos", False) and adapter.name == "ecosystem":
+            items = adapter.aggregate_state(run_conflict_tagger=False)["proposals"]  # type: ignore[attr-defined]
+        else:
+            items = bundler.list_proposals(p_dir)
         print(json.dumps(items, indent=2))
         return 0
 
@@ -541,8 +594,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             except BotSpecError as exc:
                 issues.append(f"{md.name}: {exc}")
 
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
+    targets = adapter.discover_workspaces()
+    adapter_warnings = list(getattr(adapter, "last_exceptions", []))
+
     report: dict[str, Any] = {
         "repo": str(repo),
+        "adapter": adapter.name,
+        "workspaces_discovered": len(targets),
+        "adapter_warnings": adapter_warnings,
         "git": git_proc.stdout.strip() if git_proc.returncode == 0 else "missing",
         "specs_checked": checked_specs,
         "stale_leases": stale_leases,
@@ -568,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Evaluate and run a declarative .bots/<name>.md worker.")
     p_run.add_argument("bot", help="Bot name (stem of .bots/<name>.md).")
     p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_run.add_argument("--mode", choices=["semi", "auto"], default=None)
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--signal", default="failing_test")
@@ -575,10 +636,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show bot ledger, STUCK tasks, leases, and pending proposals.")
     p_status.add_argument("--repo", default=".")
+    p_status.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    p_status.add_argument("--all-repos", action="store_true")
     p_status.add_argument("--json", action="store_true")
 
     p_rev = sub.add_parser("review", help="Inspect, apply, draft-PR, revise, or dismiss Morning Review bundles.")
     p_rev.add_argument("--repo", default=".")
+    p_rev.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    p_rev.add_argument("--all-repos", action="store_true")
     grp = p_rev.add_mutually_exclusive_group()
     grp.add_argument("--list", action="store_true")
     grp.add_argument("--show", metavar="ID")
@@ -597,6 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Validate Git, locks, specs, and ToS compliance.")
     p_doc.add_argument("--repo", default=".")
+    p_doc.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
 
     return parser
 

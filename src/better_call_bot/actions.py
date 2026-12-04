@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence, Set as AbstractSet
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -11,7 +12,7 @@ import re
 import secrets
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, Literal
 
 from better_call_bot.gates.judge import ROLE_CRITICALITY
 from better_call_bot.linter import (
@@ -633,6 +634,108 @@ def _dry_run_apply(repo_root: Path, patch_path: Path) -> tuple[bool, str]:
     return False, f"Dry-run apply check failed: {detail}"
 
 
+def _mint_approval_token(
+    bcb_dir: Path,
+    token_record: dict[str, Any],
+    now_dt: datetime,
+) -> tuple[str, datetime]:
+    """Atomically prune expired tokens and persist a new single-use 300s `approval_id`."""
+    expires_dt = now_dt + timedelta(seconds=APPROVAL_TTL_SECONDS)
+    approval_id = str(token_record.get("approval_id") or secrets.token_urlsafe(24))
+    approvals_path = bcb_dir / "approvals.json"
+    if approvals_path.exists() or approvals_path.is_symlink():
+        _assert_inside_dir(approvals_path, bcb_dir, label="approvals.json")
+
+    now_epoch = now_dt.timestamp()
+    stored_record = dict(token_record)
+    stored_record["approval_id"] = approval_id
+    stored_record["created_at"] = _iso_utc(now_dt)
+    stored_record["expires_at"] = _iso_utc(expires_dt)
+    stored_record["created_epoch"] = now_epoch
+    stored_record["expires_epoch"] = expires_dt.timestamp()
+
+    def _mint(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            state = {"version": 1, "tokens": {}}
+        tokens = state.get("tokens")
+        if not isinstance(tokens, dict):
+            tokens = {}
+        active_tokens = {}
+        for k, v in tokens.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                exp = float(v.get("expires_epoch", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if exp > now_epoch:
+                active_tokens[k] = v
+        active_tokens[approval_id] = stored_record
+        return {"version": 1, "tokens": active_tokens}
+
+    locking.update_json_locked(
+        approvals_path,
+        _mint,
+        default_factory=lambda: {"version": 1, "tokens": {}},
+    )
+    return approval_id, expires_dt
+
+
+def _consume_approval_token(
+    bcb_dir: Path,
+    approval_id: str,
+    repo_root: Path,
+    *,
+    proposal_id: str | None = None,
+    allowed_actions: AbstractSet[str] | None = None,
+    now_dt: datetime,
+) -> dict[str, Any] | None:
+    """Atomically consume a matching non-expired single-use token from `.bcb/approvals.json`."""
+    approvals_path = bcb_dir / "approvals.json"
+    if not approvals_path.exists():
+        return None
+    _assert_inside_dir(approvals_path, bcb_dir, label="approvals.json")
+
+    now_epoch = now_dt.timestamp()
+    consumed_holder: dict[str, dict[str, Any] | None] = {"token": None}
+
+    def _consume(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            return {"version": 1, "tokens": {}}
+        tokens = state.get("tokens")
+        if not isinstance(tokens, dict):
+            return {"version": 1, "tokens": {}}
+
+        active_tokens: dict[str, Any] = {}
+        for tid, rec in tokens.items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                exp = float(rec.get("expires_epoch", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if exp <= now_epoch:
+                continue
+            if tid == approval_id and rec.get("repo_path") == str(repo_root):
+                if proposal_id is not None and rec.get("proposal_id") != proposal_id:
+                    active_tokens[tid] = rec
+                    continue
+                if allowed_actions is not None and rec.get("action") not in allowed_actions:
+                    active_tokens[tid] = rec
+                    continue
+                consumed_holder["token"] = dict(rec)
+                continue
+            active_tokens[tid] = rec
+        return {"version": 1, "tokens": active_tokens}
+
+    locking.update_json_locked(
+        approvals_path,
+        _consume,
+        default_factory=lambda: {"version": 1, "tokens": {}},
+    )
+    return consumed_holder["token"]
+
+
 def preview_action(
     proposal_id: str,
     action: str,
@@ -720,57 +823,20 @@ def preview_action(
         detail = "Will archive dismissed bundle to .bot-proposals/old/ (zero deletes)."
 
     now_dt = _utc_now(now)
-    expires_dt = now_dt + timedelta(seconds=APPROVAL_TTL_SECONDS)
-    approval_id = secrets.token_urlsafe(24)
-    approvals_path = bcb_dir / "approvals.json"
-    if approvals_path.exists() or approvals_path.is_symlink():
-        try:
-            _assert_inside_dir(approvals_path, bcb_dir, label="approvals.json")
-        except ActionError as exc:
-            return {"error": str(exc)}
-
-    def _mint(state: Any) -> dict[str, Any]:
-        if not isinstance(state, dict):
-            state = {"version": 1, "tokens": {}}
-        tokens = state.get("tokens")
-        if not isinstance(tokens, dict):
-            tokens = {}
-        now_epoch = now_dt.timestamp()
-        active_tokens = {}
-        for k, v in tokens.items():
-            if not isinstance(v, dict):
-                continue
-            try:
-                exp = float(v.get("expires_epoch", 0.0))
-            except (TypeError, ValueError):
-                continue
-            if exp > now_epoch:
-                active_tokens[k] = v
-        token_record: dict[str, Any] = {
-            "approval_id": approval_id,
-            "proposal_id": bundle_dir.name,
-            "action": action,
-            "repo_path": str(repo_root),
-            "note": note_str,
-            "created_at": _iso_utc(now_dt),
-            "expires_at": _iso_utc(expires_dt),
-            "created_epoch": now_epoch,
-            "expires_epoch": expires_dt.timestamp(),
-        }
-        if bound_patch_sha is not None:
-            token_record["patch_sha256"] = bound_patch_sha
-        if bound_verdict_sha is not None:
-            token_record["verdict_sha256"] = bound_verdict_sha
-        active_tokens[approval_id] = token_record
-        return {"version": 1, "tokens": active_tokens}
+    token_record: dict[str, Any] = {
+        "proposal_id": bundle_dir.name,
+        "action": action,
+        "repo_path": str(repo_root),
+        "note": note_str,
+    }
+    if bound_patch_sha is not None:
+        token_record["patch_sha256"] = bound_patch_sha
+    if bound_verdict_sha is not None:
+        token_record["verdict_sha256"] = bound_verdict_sha
 
     try:
-        locking.update_json_locked(
-            approvals_path,
-            _mint,
-            default_factory=lambda: {"version": 1, "tokens": {}},
-        )
-    except (OSError, json.JSONDecodeError, locking.LockError) as exc:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
         return {"error": f"Failed to update approval store: {exc}"}
 
     return {
@@ -919,54 +985,19 @@ def confirm_action(
     except ActionError:
         return {"error": "invalid_or_expired_approval_id"}
 
-    approvals_path = bcb_dir / "approvals.json"
-    if not approvals_path.exists():
-        return {"error": "invalid_or_expired_approval_id"}
-    try:
-        _assert_inside_dir(approvals_path, bcb_dir, label="approvals.json")
-    except ActionError:
-        return {"error": "invalid_or_expired_approval_id"}
-
     now_dt = _utc_now(now)
-    now_epoch = now_dt.timestamp()
-    consumed_holder: dict[str, dict[str, Any] | None] = {"token": None}
-
-    def _consume(state: Any) -> dict[str, Any]:
-        if not isinstance(state, dict):
-            return {"version": 1, "tokens": {}}
-        tokens = state.get("tokens")
-        if not isinstance(tokens, dict):
-            return {"version": 1, "tokens": {}}
-
-        active_tokens: dict[str, Any] = {}
-        for tid, rec in tokens.items():
-            if not isinstance(rec, dict):
-                continue
-            try:
-                exp = float(rec.get("expires_epoch", 0.0))
-            except (TypeError, ValueError):
-                continue
-            if exp <= now_epoch:
-                continue
-            if tid == approval_id and rec.get("repo_path") == str(repo_root):
-                if proposal_id is not None and rec.get("proposal_id") != proposal_id:
-                    active_tokens[tid] = rec
-                    continue
-                consumed_holder["token"] = dict(rec)
-                continue
-            active_tokens[tid] = rec
-        return {"version": 1, "tokens": active_tokens}
-
     try:
-        locking.update_json_locked(
-            approvals_path,
-            _consume,
-            default_factory=lambda: {"version": 1, "tokens": {}},
+        token = _consume_approval_token(
+            bcb_dir,
+            approval_id,
+            repo_root,
+            proposal_id=proposal_id,
+            allowed_actions=VALID_ACTIONS,
+            now_dt=now_dt,
         )
-    except (OSError, json.JSONDecodeError, locking.LockError):
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError):
         return {"error": "invalid_or_expired_approval_id"}
 
-    token = consumed_holder["token"]
     if token is None:
         return {"error": "invalid_or_expired_approval_id"}
 
@@ -1163,3 +1194,244 @@ def get_audit_log(
                     entries.append(item)
 
     return {"entries": list(reversed(entries[-clamped:]))}
+
+
+def _select_workspace_target(
+    adapter: Any,
+    repo_root: Path,
+    target_slug: str | None = None,
+) -> Any | None:
+    targets = adapter.discover_workspaces()
+    if target_slug is not None:
+        for t in targets:
+            if t.slug == target_slug:
+                return t
+        return None
+    for t in targets:
+        if Path(os.path.realpath(t.repo_path)) == repo_root:
+            return t
+    return targets[0] if targets else None
+
+
+def preview_notebook_stage(
+    title: str,
+    markdown: str,
+    repo_path: str | Path | None = None,
+    *,
+    adapter_mode: Literal["auto", "standalone", "ecosystem"] = "auto",
+    registry_path: Path | None = None,
+    target_slug: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate notebook source markdown and mint a single-use 300s `approval_id`."""
+    from better_call_bot.adapters.base import resolve_adapter, validate_draft_title
+
+    try:
+        repo_root = resolve_safe_repo_path(repo_path)
+        bcb_dir = _bcb_dir(repo_root)
+    except ActionError as exc:
+        return {"error": str(exc)}
+
+    try:
+        safe_title = validate_draft_title(title)
+        validate_markdown_note(
+            safe_title,
+            max_bytes=1024,
+            check_banned_prose=True,
+            field_name="title",
+        )
+        validate_markdown_note(
+            markdown,
+            max_bytes=204_800,
+            check_banned_prose=True,
+            field_name="notebook_source",
+        )
+    except LintError as exc:
+        return {"error": str(exc)}
+
+    try:
+        adapter = resolve_adapter(repo_root, mode=adapter_mode, registry_path=registry_path)
+    except (ValueError, LintError) as exc:
+        return {"error": str(exc)}
+
+    target = _select_workspace_target(adapter, repo_root, target_slug=target_slug)
+    notebook_id = target.notebook_id if target is not None else None
+    resolved_slug = target.slug if target is not None else target_slug
+    dry_run_ok = adapter.name == "ecosystem" and bool(notebook_id)
+    if adapter.name != "ecosystem":
+        detail = "Standalone mode active: notebook staging is unavailable."
+    elif target is None:
+        detail = "No matching workspace target discovered in projects registry."
+    elif not notebook_id:
+        detail = f"Workspace '{resolved_slug}' has no notebook_id configured."
+    else:
+        detail = f"Ready to stage '{safe_title}' into notebook '{notebook_id}' via notebook-mcp-proxy."
+
+    now_dt = _utc_now(now)
+    markdown_sha = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    token_record: dict[str, Any] = {
+        "action": "stage_notebook_source",
+        "repo_path": str(repo_root),
+        "adapter_mode": adapter.name,
+        "target_slug": resolved_slug,
+        "notebook_id": notebook_id,
+        "title": safe_title,
+        "markdown": markdown,
+        "markdown_sha256": markdown_sha,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "action": "stage_notebook_source",
+        "title": safe_title,
+        "notebook_id": notebook_id,
+        "preview": {
+            "dry_run_ok": dry_run_ok,
+            "adapter": adapter.name,
+            "detail": detail,
+        },
+    }
+
+
+def confirm_notebook_stage(
+    approval_id: str,
+    repo_path: str | Path | None = None,
+    *,
+    markdown: str | None = None,
+    proxy_command: Sequence[str] | None = None,
+    registry_path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Consume single-use 300s `approval_id`, stage notebook source, and record audit entry."""
+    from better_call_bot.adapters.base import resolve_adapter, validate_draft_title
+
+    if not isinstance(approval_id, str) or not approval_id.strip() or any(c.isspace() for c in approval_id):
+        return {"error": "invalid_or_expired_approval_id"}
+
+    try:
+        repo_root = resolve_safe_repo_path(repo_path)
+        bcb_dir = _bcb_dir(repo_root)
+    except ActionError:
+        return {"error": "invalid_or_expired_approval_id"}
+
+    now_dt = _utc_now(now)
+    try:
+        token = _consume_approval_token(
+            bcb_dir,
+            approval_id,
+            repo_root,
+            allowed_actions={"stage_notebook_source"},
+            now_dt=now_dt,
+        )
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError):
+        return {"error": "invalid_or_expired_approval_id"}
+
+    if token is None:
+        return {"error": "invalid_or_expired_approval_id"}
+
+    title = str(token.get("title") or "")
+    staged_md = token.get("markdown") if markdown is None else markdown
+    expected_sha = str(token.get("markdown_sha256") or "")
+    expected_notebook_id = token.get("notebook_id")
+    expected_slug = token.get("target_slug")
+
+    outcome = "error"
+    detail = ""
+    stage_res: dict[str, Any] = {}
+
+    try:
+        safe_title = validate_draft_title(title)
+        validate_markdown_note(
+            safe_title,
+            max_bytes=1024,
+            check_banned_prose=True,
+            field_name="title",
+        )
+        if not isinstance(staged_md, str):
+            raise ActionError("Approved notebook markdown payload missing.")
+        actual_sha = hashlib.sha256(staged_md.encode("utf-8")).hexdigest()
+        if actual_sha != expected_sha:
+            raise ActionError("Notebook markdown changed since preview (TOCTOU rejected).")
+
+        validate_markdown_note(
+            staged_md,
+            max_bytes=204_800,
+            check_banned_prose=True,
+            field_name="notebook_source",
+        )
+        mode_raw = token.get("adapter_mode")
+        mode: Literal["auto", "standalone", "ecosystem"] = (
+            mode_raw if mode_raw in ("auto", "standalone", "ecosystem") else "auto"
+        )
+        adapter = resolve_adapter(repo_root, mode=mode, registry_path=registry_path)
+        target = _select_workspace_target(
+            adapter,
+            repo_root,
+            target_slug=str(expected_slug) if isinstance(expected_slug, str) else None,
+        )
+        if target is None:
+            raise ActionError("Target workspace no longer available during confirmation.")
+        if isinstance(expected_slug, str) and target.slug != expected_slug:
+            raise ActionError("Target workspace slug changed since preview (TOCTOU rejected).")
+        if (
+            not isinstance(expected_notebook_id, str)
+            or not expected_notebook_id.strip()
+            or target.notebook_id != expected_notebook_id
+        ):
+            raise ActionError("Notebook ID changed since preview (TOCTOU rejected).")
+
+        if adapter.name == "ecosystem":
+            stage_res = adapter.stage_notebook_source(
+                target,
+                safe_title,
+                staged_md,
+                confirmed=True,
+                proxy_command=proxy_command,
+            )
+        else:
+            stage_res = adapter.stage_notebook_source(
+                target,
+                safe_title,
+                staged_md,
+                confirmed=True,
+            )
+        if stage_res.get("staged") is True:
+            outcome = "ok"
+            dedup = " (deduplicated)" if stage_res.get("deduplicated") else ""
+            detail = f"Staged notebook source '{safe_title}'{dedup} into notebook '{target.notebook_id}'."
+        else:
+            outcome = "error"
+            detail = str(stage_res.get("error") or "Notebook staging failed.")
+    except (ActionError, LintError, ValueError, OSError) as exc:
+        outcome = "error"
+        detail = str(exc)
+        stage_res = {"staged": False, "error": detail}
+
+    _append_audit_event(
+        repo_root,
+        {
+            "timestamp": _iso_utc(now_dt),
+            "event": "confirm_notebook_stage",
+            "action": "stage_notebook_source",
+            "approval_id": approval_id,
+            "title": title,
+            "notebook_id": token.get("notebook_id"),
+            "repo_path": str(repo_root),
+            "outcome": outcome,
+            "detail": detail,
+        },
+    )
+
+    return {
+        "outcome": outcome,
+        "action": "stage_notebook_source",
+        "approval_id": approval_id,
+        "title": title,
+        "result": stage_res,
+        "detail": detail,
+    }

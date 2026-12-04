@@ -1,13 +1,44 @@
 # better-call-bot (`BCB`)
 
-Standalone, `$0`-friendly repository worker engine with an interactive Antigravity native UI and an optional plug-in adapter for `google-ecosystem`.
+Standalone, `$0.00/mo`-capable repository worker engine with 3-gate governance, locked `git worktree` sandboxes, a native Antigravity Morning Review UI (`ui://bcb/dashboard.html`), and an optional `google-ecosystem` adapter.
 
-## Core Idea (Research Phase)
-- **Works anywhere:** Runs on any Git repository (`git worktree` sandboxes, declarative `.bots/<name>.md` specs) without requiring Obsidian, NotebookLM, or cloud infrastructure.
-- **Two user-selectable modes (`mode: semi | auto`):**
-  - **`semi` (Semi-Autonomous):** Researches blockers, checks diffs, and writes verified `status: draft` proposals for your 1-click approval.
-  - **`auto` (Fully Autonomous Proposal Workers):** 24/7 workers (`Bug Hunter`, `Security Hunter`, `Project Researcher`, `Recursive Improver`) run in isolated `git worktree` / `bot/*` sandboxes, pass your test oracle, and compile a ranked **Morning Review Bundle / Draft PR** so you (and Antigravity) evaluate and merge at your desk.
-- **3-Gate Decision Model:** Deterministic-first filtering + small/fast scoring router so bots ignore unchanged code, match the right model tier, rank high-value patches, and stop on diminishing returns or thrashing.
-- **Optional `google-ecosystem` Adapter:** Automatically unlocks `projects.json`, `agy-handoff-hub` snapshots/inbox plans, `ecosystem-check`, and NotebookLM staging when present.
+## Highlights
 
-See [`docs/RESEARCH_BRIEF.md`](docs/RESEARCH_BRIEF.md) and [`docs/SEED_SPEC_FROM_GE_V3.md`](docs/SEED_SPEC_FROM_GE_V3.md) for the active research agenda.
+- **Standalone by default:** Runs on any Git repository using `.bots/<name>.md` manifests and atomic `.bcb/` JSON state—no Obsidian, NotebookLM, Node.js runtime, or cloud SDKs required.
+- **Two execution modes (`semi` | `auto`):**
+  - **`mode: semi` (default):** Strictly read-only co-pilot staging into `.bcb/approval-queue/` (or `inbox/`).
+  - **`mode: auto`:** Isolated, locked `.bcb/worktrees/<task-id>` sandboxes verified by Gate 2A (`S_test`, G4 test-immutability lock) and Gate 2B (`Q >= 0.75`) before writing `.bot-proposals/<id>/` bundles.
+- **3-Gate Decision Model:** `< 100 ms` Gate 1 `TriggerHash` skip and tier routing, `< 50 ms` deterministic Gate 2 `Q` scoring, and Gate 3 `Sig_failure` 2-strike `STUCK` lock.
+- **Optional `google-ecosystem` Adapter:** Auto-detected when `.ecosystem.json` or `projects.json` is present (`--adapter standalone` forces local-only mode), enabling multi-repo discovery, `inbox/` `status: draft` routing, and user-confirmed `notebook-mcp-proxy` staging.
+
+## `v1.0.0` Quickstart
+
+```bash
+# 1. Install dependencies (Python >=3.12,<3.14 via uv)
+uv sync --python 3.12
+
+# 2. Initialize .bcb/, .bots/, and .bot-proposals/ in a repository
+uv run --python 3.12 bcb init --repo .
+
+# 3. Validate Git, locks, .bots/*.md manifests, and ToS compliance
+uv run --python 3.12 bcb doctor --repo .
+```
+
+Reference worker manifests under [`.bots/`](.bots/) (`bug-hunter.md`, `security-hunter.md`, `researcher.md`, `improver.md`) ship with **`enabled: false`** and **`mode: semi`** by default so cloning or enabling BCB never starts unprompted background runs. Edit a manifest's `enabled: true` flag to opt in, then run or inspect via:
+
+```bash
+uv run --python 3.12 bcb status --repo .
+uv run --python 3.12 bcb review --repo . --list
+```
+
+To launch the Morning Review MCP App `stdio` server (used by [`plugin/better-call-bot`](plugin/better-call-bot/)):
+
+```bash
+uv run --python 3.12 bcb-mcp --data-dir ~/.local/share/better-call-bot
+```
+
+## Documentation
+
+- Architecture & security model (`G1`–`G9`, 3-gate pipeline, `WorkspaceAdapter`, `$0.00/mo` cost model): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- Master & phase specifications: [`SPEC.md`](SPEC.md) and [`docs/specs/README.md`](docs/specs/README.md)
+- Companion skill: [`skills/better-call-bot/SKILL.md`](skills/better-call-bot/SKILL.md)

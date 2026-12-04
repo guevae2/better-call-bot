@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import sys
 from typing import Any, Literal
 
 from fastmcp import FastMCP
@@ -159,6 +160,21 @@ def app_get_audit_log(
     return actions.get_audit_log(limit=limit, repo_path=repo_path)
 
 
+VALID_ADAPTER_MODES = frozenset({"auto", "standalone", "ecosystem"})
+
+
+def get_active_adapter_mode() -> Literal["auto", "standalone", "ecosystem"]:
+    """Return active workspace adapter mode from `BCB_ADAPTER` (default `auto`)."""
+    raw = os.environ.get("BCB_ADAPTER", "").strip().lower() or "auto"
+    if raw not in VALID_ADAPTER_MODES:
+        print(
+            f"Warning: invalid BCB_ADAPTER '{raw}'; falling back to 'auto'.",
+            file=sys.stderr,
+        )
+        return "auto"
+    return raw  # type: ignore[return-value]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for the `bcb-mcp` stdio server."""
     parser = argparse.ArgumentParser(prog="bcb-mcp", description="Better Call Bot MCP App stdio server.")
@@ -167,6 +183,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional persistent data directory for UI state fallback.",
     )
+    parser.add_argument(
+        "--adapter",
+        choices=["auto", "standalone", "ecosystem"],
+        default=None,
+        help="Workspace adapter selection mode (auto, standalone, or ecosystem).",
+    )
     return parser
 
 
@@ -174,6 +196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the `bcb-mcp` FastMCP App server over stdio."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.adapter:
+        os.environ["BCB_ADAPTER"] = args.adapter
     if args.data_dir:
         raw_dir = str(args.data_dir)
         if "\x00" in raw_dir or ".." in raw_dir.replace("\\", "/").split("/"):

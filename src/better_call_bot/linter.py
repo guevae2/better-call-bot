@@ -122,6 +122,12 @@ def validate_markdown_note(
             rule="empty_content",
             sha256=_digest(content or ""),
         )
+    if "\x00" in content:
+        raise LintError(
+            f"{field_name.capitalize()} must not contain null bytes.",
+            rule="null_byte",
+            sha256=_digest(content),
+        )
     size = len(content.encode("utf-8"))
     if size > max_bytes:
         raise LintError(

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 with uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --python 3.12 --locked
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies and verify bundle
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run typecheck
+          node ui/build.mjs --check
+
+      - name: Run full test suite
+        run: uv run --python 3.12 pytest -v
+
+      - name: Run bcb doctor
+        run: uv run --python 3.12 bcb doctor --repo .
+
+      - name: Verify dependency isolation and markdown lint
+        run: |
+          uv run --python 3.12 python - <<'PY'
+          import ast
+          import pathlib
+          import tomllib
+          from better_call_bot.linter import validate_markdown_note
+          from better_call_bot.spec import load_bot_spec
+
+          violations = []
+          for py_path in sorted(pathlib.Path("src/better_call_bot").rglob("*.py")):
+              tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          if alias.name.startswith(("google.auth", "google.cloud", "ecosystem_hub_mcp")):
+                              violations.append(f"{py_path}:{node.lineno}: import {alias.name}")
+                  elif isinstance(node, ast.ImportFrom):
+                      mod = node.module or ""
+                      if mod.startswith(("google.auth", "google.cloud", "ecosystem_hub_mcp")):
+                          violations.append(f"{py_path}:{node.lineno}: from {mod} import ...")
+                  elif isinstance(node, ast.Call):
+                      for kw in node.keywords:
+                          if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                              violations.append(f"{py_path}:{node.lineno}: shell=True")
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          for dep in pyproject.get("project", {}).get("dependencies", []):
+              low = dep.lower()
+              if any(bad in low for bad in ("google-auth", "google-cloud", "ecosystem-hub-mcp")):
+                  violations.append(f"pyproject.toml: forbidden dependency {dep}")
+
+          assert not violations, f"Isolation violations: {violations}"
+
+          bots_dir = pathlib.Path(".bots")
+          for bot_md in sorted(bots_dir.glob("*.md")):
+              spec = load_bot_spec(bot_md, bots_dir)
+              assert spec.enabled is False, f"{bot_md} must ship disabled by default"
+
+          for doc_path in (pathlib.Path("docs/ARCHITECTURE.md"), pathlib.Path("README.md")):
+              validate_markdown_note(doc_path.read_text(encoding="utf-8"), field_name=str(doc_path))
+
+          print("Isolation, .bots/*.md, and documentation checks passed.")
+          PY
