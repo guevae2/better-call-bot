@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import errno
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -343,12 +344,31 @@ class LeaseRecord:
     @classmethod
     def from_dict(cls, lease_id: str, payload: Mapping[str, Any]) -> LeaseRecord:
         raw_start = payload.get("process_start_time")
+        raw_pid = payload["pid"]
+        if isinstance(raw_pid, bool):
+            raise ValueError("pid must be an integer, not bool")
+        raw_acq = payload["acquired_at"]
+        if isinstance(raw_acq, bool):
+            raise ValueError("acquired_at must be a float, not bool")
+        acquired_at = float(raw_acq)
+        if not math.isfinite(acquired_at):
+            raise ValueError("acquired_at must be finite")
+        if raw_start is not None:
+            if isinstance(raw_start, bool):
+                raise ValueError("process_start_time must be a float, not bool")
+            start_time: float | None = float(raw_start)
+            if not math.isfinite(start_time):
+                raise ValueError("process_start_time must be finite")
+        else:
+            start_time = None
+        raw_meta = payload.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
         return cls(
-            lease_id=lease_id,
-            pid=int(payload["pid"]),
-            process_start_time=float(raw_start) if raw_start is not None else None,
-            acquired_at=float(payload["acquired_at"]),
-            metadata=dict(payload.get("metadata") or {}),
+            lease_id=str(lease_id),
+            pid=int(raw_pid),
+            process_start_time=start_time,
+            acquired_at=acquired_at,
+            metadata=meta,
         )
 
 
@@ -411,8 +431,11 @@ class ProcessLeaseRegistry:
             leases: dict[str, Any] = state["leases"]
             existing_raw = leases.get(lease_id)
             if isinstance(existing_raw, Mapping):
-                existing = LeaseRecord.from_dict(lease_id, existing_raw)
-                if not self._is_stale(existing, now_ts):
+                try:
+                    existing = LeaseRecord.from_dict(lease_id, existing_raw)
+                except (KeyError, TypeError, ValueError):
+                    existing = None
+                if existing is not None and not self._is_stale(existing, now_ts):
                     raise LeaseConflictError(
                         f"Lease '{lease_id}' is currently held by live PID {existing.pid}."
                     )
@@ -438,16 +461,24 @@ class ProcessLeaseRegistry:
             now_ts = time.time() if now is None else float(now)
             state = self._load_unlocked()
             leases: dict[str, Any] = state["leases"]
+            changed = False
             for lease_id in list(leases.keys()):
                 raw = leases[lease_id]
                 if not isinstance(raw, Mapping):
                     del leases[lease_id]
+                    changed = True
                     continue
-                rec = LeaseRecord.from_dict(lease_id, raw)
+                try:
+                    rec = LeaseRecord.from_dict(lease_id, raw)
+                except (KeyError, TypeError, ValueError):
+                    del leases[lease_id]
+                    changed = True
+                    continue
                 if self._is_stale(rec, now_ts):
                     reclaimed.append(rec)
                     del leases[lease_id]
-            if reclaimed or not self.leases_path.exists():
+                    changed = True
+            if changed or not self.leases_path.exists():
                 atomic_write_json(self.leases_path, state)
         return reclaimed
 
@@ -457,8 +488,12 @@ class ProcessLeaseRegistry:
         leases = state.get("leases") if isinstance(state, Mapping) else {}
         if not isinstance(leases, Mapping):
             return []
-        return [
-            LeaseRecord.from_dict(lid, payload)
-            for lid, payload in sorted(leases.items())
-            if isinstance(payload, Mapping)
-        ]
+        active: list[LeaseRecord] = []
+        for lid, payload in sorted(leases.items()):
+            if not isinstance(payload, Mapping):
+                continue
+            try:
+                active.append(LeaseRecord.from_dict(lid, payload))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return active

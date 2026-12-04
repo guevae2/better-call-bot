@@ -2,6 +2,23 @@ export type DashboardTab = "morning_review" | "fleet" | "history";
 
 export type ProposalAction = "apply" | "draft_pr" | "revise" | "dismiss";
 
+export type PreviewActionType = ProposalAction | "upsert_bot" | "update_repo_config";
+
+export type BotStage =
+  | "idle"
+  | "pulling_inbox"
+  | "worktree"
+  | "running_tests"
+  | "scoring"
+  | "ready"
+  | "stuck";
+
+export type BotMode = "semi" | "auto";
+
+export type LlmBackend = "ide" | "local_http" | "official_api";
+
+export type TriggerType = "manual" | "schedule" | "event";
+
 export interface ProposalItem {
   proposal_id: string;
   bot_name: string;
@@ -31,6 +48,27 @@ export interface BotFleetItem {
   status: string;
   runs_today: number;
   last_run_at: string | null;
+  stage?: BotStage;
+  stage_updated_at?: string | null;
+  active_task_id?: string | null;
+  name?: string;
+  role?: string;
+  mode?: BotMode | string;
+  llm_backend?: LlmBackend | string;
+  llm_endpoint?: string | null;
+  model_tier?: string;
+  goal?: string;
+  instructions?: string;
+  trigger_type?: TriggerType | string;
+  cron?: string | null;
+  cooldown_seconds?: number;
+}
+
+export interface RepoConfigSummary {
+  default_mode: BotMode | null;
+  min_oracle_score: number;
+  test_command: string[];
+  lint_command: string[];
 }
 
 export interface UiState {
@@ -45,6 +83,7 @@ export interface DashboardStateResponse {
   proposals: ProposalItem[];
   exceptions: ExceptionItem[];
   bots: BotFleetItem[];
+  repo_config?: RepoConfigSummary;
   ui_state: UiState;
   error?: string;
 }
@@ -115,11 +154,39 @@ export interface PendingConfirmation {
   expiresAt: string;
   expiresAtMs: number;
   proposalId: string;
-  action: ProposalAction;
+  action: PreviewActionType;
   note: string;
   preview: PreviewSummary;
   submitting: boolean;
 }
+
+export interface BotFormDraft {
+  createOnly: boolean;
+  name: string;
+  role: string;
+  mode: BotMode;
+  llm_backend: LlmBackend;
+  llm_endpoint: string;
+  model_tier: string;
+  goal: string;
+  instructions: string;
+  trigger_type: TriggerType;
+  cron: string;
+  cooldown_seconds: string;
+  enabled: boolean;
+  autoSwitchHint: boolean;
+}
+
+export interface RepoConfigDraft {
+  default_mode: "" | BotMode;
+  min_oracle_score: string;
+  test_command: string;
+  lint_command: string;
+}
+
+export type ActiveDrawer =
+  | { kind: "bot"; draft: BotFormDraft; submitting: boolean }
+  | { kind: "repo_config"; draft: RepoConfigDraft; submitting: boolean };
 
 export interface BannerNotice {
   kind: "info" | "success" | "warning" | "error";

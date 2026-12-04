@@ -12,7 +12,10 @@ import selectors
 import shutil
 import subprocess
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from better_call_bot.dispatcher import AddressedTask
 
 from better_call_bot.adapters.base import (
     NOTEBOOK_ID_RE,
@@ -871,3 +874,115 @@ class GoogleEcosystemAdapter:
                 "reason": "proxy_unavailable",
                 "error": f"Notebook proxy binary '{exe}' could not be executed.",
             }
+
+    def _resolve_hub_base(
+        self,
+        target: WorkspaceTarget,
+        *,
+        hub_root: Path | None = None,
+    ) -> Path | None:
+        if hub_root is not None:
+            resolved = _resolve_safe_dir_path(hub_root, label="hub_root")
+            return resolved if resolved.is_dir() else None
+        candidate = target.hub_dir or self.hub_dir
+        if candidate is not None:
+            resolved = _resolve_safe_dir_path(candidate, label="hub_dir")
+            if resolved.is_dir():
+                return resolved
+        return None
+
+    def resolve_inbox_dir(
+        self,
+        target: WorkspaceTarget,
+        *,
+        hub_root: Path | None = None,
+    ) -> Path:
+        """Resolve `projects/<slug>/inbox` in the hub, or fall back to `.bcb/inbox`."""
+        hub_base = self._resolve_hub_base(target, hub_root=hub_root)
+        if hub_base is not None:
+            safe_slug = validate_slug(target.slug)
+            inbox_dir = hub_base / "projects" / safe_slug / "inbox"
+            if inbox_dir.exists() or inbox_dir.is_symlink():
+                _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
+            return inbox_dir
+
+        repo_path = _resolve_safe_dir_path(target.repo_path, label="target.repo_path")
+        inbox_dir = repo_path / ".bcb" / "inbox"
+        if inbox_dir.exists() or inbox_dir.is_symlink():
+            _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
+        return inbox_dir
+
+    def discover_inbox_tasks(
+        self,
+        target: WorkspaceTarget,
+        *,
+        target_bot: str | None = None,
+        is_cloud: bool | None = None,
+        claim_mode: str = "auto",
+        ledger: Mapping[str, Any] | None = None,
+        hub_root: Path | None = None,
+    ) -> list[AddressedTask]:
+        """Discover eligible `status: approved` addressed tasks for `target`."""
+        from better_call_bot import dispatcher
+
+        inbox_dir = self.resolve_inbox_dir(target, hub_root=hub_root)
+        return dispatcher.discover_inbox_tasks(
+            inbox_dir,
+            target_bot=target_bot,
+            is_cloud=is_cloud,
+            claim_mode=claim_mode,
+            ledger=ledger,
+        )
+
+    def refresh_snapshot(
+        self,
+        target: WorkspaceTarget,
+        *,
+        git_sha: str,
+        task_id: str,
+        bot_name: str,
+        worker_status: str,
+        proposal_id: str | None = None,
+        q_score: float | None = None,
+        rebase_status: str | None = None,
+        execution_id: str,
+        hub_root: Path | None = None,
+        remote_name: str = "origin",
+        branch_name: str = "main",
+        archived_receipt_path: Path | None = None,
+        commit_and_push: bool = True,
+        now: datetime | None = None,
+    ) -> Path | None:
+        """Update `projects/<slug>/snapshot.md` in the active ecosystem hub (if present)."""
+        from better_call_bot import dispatcher
+
+        hub_base = self._resolve_hub_base(target, hub_root=hub_root)
+        if hub_base is None:
+            return None
+
+        safe_slug = validate_slug(target.slug)
+        safe_tag = validate_tag(target.tag or "BCB")
+        snapshot_path = hub_base / "projects" / safe_slug / "snapshot.md"
+        if snapshot_path.exists() or snapshot_path.is_symlink():
+            _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
+
+        git_root = hub_base if (commit_and_push and (hub_base / ".git").exists()) else None
+        return dispatcher.refresh_project_snapshot(
+            snapshot_path,
+            project=target.display_name or safe_slug,
+            project_slug=safe_slug,
+            tag=safe_tag,
+            git_sha=git_sha,
+            task_id=task_id,
+            bot_name=bot_name,
+            worker_status=worker_status,
+            proposal_id=proposal_id,
+            q_score=q_score,
+            rebase_status=rebase_status,
+            execution_id=execution_id,
+            hub_git_root=git_root,
+            remote_name=remote_name,
+            branch_name=branch_name,
+            archived_receipt_path=archived_receipt_path,
+            now=now,
+        )

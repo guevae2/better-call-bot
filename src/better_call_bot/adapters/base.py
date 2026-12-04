@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
 import re
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 import yaml
+
+if TYPE_CHECKING:
+    from better_call_bot.dispatcher import AddressedTask
 
 from better_call_bot.linter import (
     MAX_NOTE_BYTES,
@@ -69,11 +73,25 @@ def _resolve_safe_dir_path(raw_path: str | Path, *, label: str) -> Path:
 def _assert_contained_no_symlinks(target: Path, root: Path, *, label: str) -> Path:
     root_real = Path(os.path.realpath(root))
     if target.is_symlink():
-        raise LintError(f"Invalid {label}: symlink '{target}' is forbidden.", rule="path_escape", sha256=_sha256(str(target)))
-    try:
-        rel_raw = target.relative_to(root)
-        cur = root
-        for part in rel_raw.parts:
+        raise LintError(
+            f"Invalid {label}: symlink '{target}' is forbidden.",
+            rule="path_escape",
+            sha256=_sha256(str(target)),
+        )
+
+    rel_parts: tuple[str, ...] | None = None
+    base_dir: Path | None = None
+    for candidate_root in (root, root_real):
+        try:
+            rel_parts = target.relative_to(candidate_root).parts
+            base_dir = candidate_root
+            break
+        except ValueError:
+            continue
+
+    if rel_parts is not None and base_dir is not None:
+        cur = base_dir
+        for part in rel_parts:
             cur = cur / part
             if cur.is_symlink():
                 raise LintError(
@@ -81,10 +99,18 @@ def _assert_contained_no_symlinks(target: Path, root: Path, *, label: str) -> Pa
                     rule="path_escape",
                     sha256=_sha256(str(target)),
                 )
-    except ValueError:
-        # Target may be expressed via different symlinked prefix (e.g. /tmp vs /private/tmp);
-        # validate realpath containment and check final segment.
-        pass
+    else:
+        # Handle targets expressed via a symlinked root prefix by inspecting ancestors below root_real.
+        for ancestor in (target, *target.parents):
+            if Path(os.path.realpath(ancestor)) == root_real:
+                break
+            if ancestor.is_symlink():
+                raise LintError(
+                    f"Invalid {label}: symlink component '{ancestor}' is forbidden.",
+                    rule="path_escape",
+                    sha256=_sha256(str(target)),
+                )
+
     resolved = Path(os.path.realpath(target))
     try:
         resolved.relative_to(root_real)
@@ -435,6 +461,194 @@ class StandaloneAdapter:
             "adapter": self.name,
             "error": "Notebook source staging is unavailable in standalone mode.",
         }
+
+    def resolve_inbox_dir(
+        self,
+        target: WorkspaceTarget,
+        *,
+        hub_root: Path | None = None,
+    ) -> Path:
+        """Return standalone `.bcb/inbox` path contained within `target.repo_path`."""
+        del hub_root  # Standalone mode strictly ignores external hub roots.
+        repo_path = _resolve_safe_dir_path(target.repo_path, label="target.repo_path")
+        bcb_dir = repo_path / ".bcb"
+        if bcb_dir.exists() or bcb_dir.is_symlink():
+            _assert_contained_no_symlinks(bcb_dir, repo_path, label=".bcb")
+        inbox_dir = bcb_dir / "inbox"
+        if inbox_dir.exists() or inbox_dir.is_symlink():
+            _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
+        return inbox_dir
+
+    def discover_inbox_tasks(
+        self,
+        target: WorkspaceTarget,
+        *,
+        target_bot: str | None = None,
+        is_cloud: bool | None = None,
+        claim_mode: str = "auto",
+        ledger: Mapping[str, Any] | None = None,
+        hub_root: Path | None = None,
+    ) -> list[AddressedTask]:
+        """Discover eligible `status: approved` addressed tasks in standalone `.bcb/inbox/`."""
+        from better_call_bot import dispatcher
+
+        inbox_dir = self.resolve_inbox_dir(target, hub_root=hub_root)
+        return dispatcher.discover_inbox_tasks(
+            inbox_dir,
+            target_bot=target_bot,
+            is_cloud=is_cloud,
+            claim_mode=claim_mode,
+            ledger=ledger,
+        )
+
+    def refresh_snapshot(
+        self,
+        target: WorkspaceTarget,
+        *,
+        git_sha: str,
+        task_id: str,
+        bot_name: str,
+        worker_status: str,
+        proposal_id: str | None = None,
+        q_score: float | None = None,
+        rebase_status: str | None = None,
+        execution_id: str,
+        hub_root: Path | None = None,
+        remote_name: str = "origin",
+        branch_name: str = "main",
+        archived_receipt_path: Path | None = None,
+        commit_and_push: bool = True,
+        now: datetime | None = None,
+    ) -> Path | None:
+        """No-op in standalone mode (returns `None` because no ecosystem hub is active)."""
+        del (
+            target,
+            git_sha,
+            task_id,
+            bot_name,
+            worker_status,
+            proposal_id,
+            q_score,
+            rebase_status,
+            execution_id,
+            hub_root,
+            remote_name,
+            branch_name,
+            archived_receipt_path,
+            commit_and_push,
+            now,
+        )
+        return None
+
+
+def resolve_inbox_dir(
+    target: WorkspaceTarget,
+    *,
+    hub_root: Path | None = None,
+) -> Path:
+    """Resolve `projects/<slug>/inbox` when a hub root is active, else `<repo>/.bcb/inbox`."""
+    hub_base: Path | None = None
+    if hub_root is not None:
+        hub_base = _resolve_safe_dir_path(hub_root, label="hub_root")
+    elif target.hub_dir is not None:
+        candidate = _resolve_safe_dir_path(target.hub_dir, label="hub_dir")
+        if candidate.is_dir():
+            hub_base = candidate
+
+    if hub_base is not None:
+        safe_slug = validate_slug(target.slug)
+        inbox_dir = hub_base / "projects" / safe_slug / "inbox"
+        if inbox_dir.exists() or inbox_dir.is_symlink():
+            _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
+        return inbox_dir
+
+    repo_path = _resolve_safe_dir_path(target.repo_path, label="target.repo_path")
+    inbox_dir = repo_path / ".bcb" / "inbox"
+    if inbox_dir.exists() or inbox_dir.is_symlink():
+        _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
+    return inbox_dir
+
+
+def discover_inbox_tasks(
+    target: WorkspaceTarget,
+    *,
+    hub_root: Path | None = None,
+    target_bot: str | None = None,
+    is_cloud: bool | None = None,
+    claim_mode: str = "auto",
+    ledger: Mapping[str, Any] | None = None,
+) -> list[AddressedTask]:
+    """Discover eligible `status: approved` addressed tasks for `target`."""
+    from better_call_bot import dispatcher
+
+    inbox_dir = resolve_inbox_dir(target, hub_root=hub_root)
+    return dispatcher.discover_inbox_tasks(
+        inbox_dir,
+        target_bot=target_bot,
+        is_cloud=is_cloud,
+        claim_mode=claim_mode,
+        ledger=ledger,
+    )
+
+
+def refresh_snapshot(
+    target: WorkspaceTarget,
+    *,
+    git_sha: str,
+    task_id: str,
+    bot_name: str,
+    worker_status: str,
+    proposal_id: str | None = None,
+    q_score: float | None = None,
+    rebase_status: str | None = None,
+    execution_id: str,
+    hub_root: Path | None = None,
+    remote_name: str = "origin",
+    branch_name: str = "main",
+    archived_receipt_path: Path | None = None,
+    commit_and_push: bool = True,
+    now: datetime | None = None,
+) -> Path | None:
+    """Refresh `projects/<slug>/snapshot.md` when an active hub directory is available."""
+    from better_call_bot import dispatcher
+
+    hub_base: Path | None = None
+    if hub_root is not None:
+        hub_base = _resolve_safe_dir_path(hub_root, label="hub_root")
+    elif target.hub_dir is not None:
+        candidate = _resolve_safe_dir_path(target.hub_dir, label="hub_dir")
+        if candidate.is_dir():
+            hub_base = candidate
+
+    if hub_base is None or not hub_base.is_dir():
+        return None
+
+    safe_slug = validate_slug(target.slug)
+    safe_tag = validate_tag(target.tag or "BCB")
+    snapshot_path = hub_base / "projects" / safe_slug / "snapshot.md"
+    if snapshot_path.exists() or snapshot_path.is_symlink():
+        _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
+
+    git_root = hub_base if (commit_and_push and (hub_base / ".git").exists()) else None
+    return dispatcher.refresh_project_snapshot(
+        snapshot_path,
+        project=target.display_name or safe_slug,
+        project_slug=safe_slug,
+        tag=safe_tag,
+        git_sha=git_sha,
+        task_id=task_id,
+        bot_name=bot_name,
+        worker_status=worker_status,
+        proposal_id=proposal_id,
+        q_score=q_score,
+        rebase_status=rebase_status,
+        execution_id=execution_id,
+        hub_git_root=git_root,
+        remote_name=remote_name,
+        branch_name=branch_name,
+        archived_receipt_path=archived_receipt_path,
+        now=now,
+    )
 
 
 def resolve_adapter(

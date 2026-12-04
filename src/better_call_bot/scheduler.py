@@ -1,16 +1,29 @@
-"""Non-destructive `$0` schedule template renderer (`systemd`, `launchd`, `/schedule`, GitHub Actions)."""
+"""Non-destructive `$0` schedule template renderer (`systemd`, `launchd`, `/schedule`, GitHub Actions, sidecar, Windows Task)."""
 
 from __future__ import annotations
 
 from itertools import product
+import json
 import plistlib
 import re
 import shlex
+import shutil
 from typing import Any, Literal
+from xml.sax.saxutils import escape as xml_escape
 import yaml
 
-ScheduleTarget = Literal["systemd", "launchd", "agy-schedule", "github-actions"]
+ScheduleTarget = Literal[
+    "systemd",
+    "launchd",
+    "agy-schedule",
+    "github-actions",
+    "github-inbox",
+    "github-pr",
+    "antigravity-sidecar",
+    "windows-task",
+]
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHELL_META_RE = re.compile(r"[;|&$`<>()'\"\\!\n\r\t\x00\u2028\u2029]")
 _CRON_TOKEN_RE = re.compile(r"^(?:\*(?:/(\d+))?|(\d+)(?:-(\d+))?(?:/(\d+))?)$")
 
@@ -187,13 +200,61 @@ def _validate_single_line_path(value: str, label: str, *, allow_spaces: bool = T
     return cleaned
 
 
+def _cron_to_interval_minutes(cron: str) -> int:
+    minute, hour, _dom, _month, _dow = validate_cron_expression(cron)
+    if minute == "*" and hour == "*":
+        return 1
+    if minute.startswith("*/") and hour == "*":
+        return max(1, int(minute[2:]))
+    if minute.isdigit() and hour == "*":
+        return 60
+    if minute.isdigit() and hour.startswith("*/"):
+        return max(60, int(hour[2:]) * 60)
+    if minute.isdigit() and hour.isdigit():
+        return 1440
+    if "," in minute and hour == "*":
+        vals = sorted({int(x) for x in minute.split(",") if x.isdigit()})
+        if len(vals) >= 2:
+            diffs = [b - a for a, b in zip(vals, vals[1:]) if b > a]
+            if diffs:
+                return max(1, min(diffs))
+    return 5
+
+
+def _resolve_uv_bin() -> str:
+    uv_bin = shutil.which("uv") or "uv"
+    if _has_control_chars(uv_bin):
+        raise ValueError("Resolved uv binary path contains forbidden control characters.")
+    return uv_bin
+
+
+def _validate_hub_repo(hub_repo: str | None) -> str | None:
+    if hub_repo is None:
+        return None
+    if not isinstance(hub_repo, str) or not hub_repo.strip():
+        raise ValueError("hub_repo must be a non-empty 'owner/repo' string.")
+    cleaned = hub_repo.strip()
+    if _has_control_chars(cleaned) or _SHELL_META_RE.search(cleaned) or ".." in cleaned or not _HUB_REPO_RE.match(cleaned):
+        raise ValueError(f"Invalid hub_repo '{hub_repo}': expected 'owner/repo'.")
+    return cleaned
+
+
+def _windows_quote_arg(arg: str) -> str:
+    if any(ch.isspace() or ch == '"' for ch in arg):
+        escaped = arg.replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
+
+
 def render_schedule(
     target: ScheduleTarget,
     *,
-    repo_path: str,
-    bot_name: str,
-    cron: str = "30 1 * * *",
+    repo_path: str = ".",
+    bot_name: str = "default",
+    cron: str = "*/5 * * * *",
     bcb_bin: str = "bcb",
+    wake: Literal["none", "review"] = "none",
+    hub_repo: str | None = None,
 ) -> str:
     """Render a non-destructive schedule template without enabling any live background service."""
     clean_bot = bot_name.strip()
@@ -202,6 +263,9 @@ def render_schedule(
     clean_repo = _validate_single_line_path(repo_path, "repo_path", allow_spaces=True)
     clean_bin = _validate_single_line_path(bcb_bin, "bcb_bin", allow_spaces=False)
     clean_cron = " ".join(validate_cron_expression(cron))
+    if wake not in ("none", "review"):
+        raise ValueError(f"Invalid wake mode '{wake}'; expected 'none' or 'review'.")
+    clean_hub_repo = _validate_hub_repo(hub_repo)
 
     if target == "systemd":
         on_cal = _cron_to_systemd_calendar(clean_cron)
@@ -269,5 +333,202 @@ def render_schedule(
             },
         }
         return yaml.safe_dump(workflow, sort_keys=False)
+
+    if target == "github-inbox":
+        run_cmd = f"uv run --python 3.12 {shlex.quote(clean_bin)} run --all --from-inbox --repo ."
+        workflow = {
+            "name": "BCB Async Inbox Dispatcher",
+            "on": {
+                "push": {
+                    "branches": ["main"],
+                    "paths": [
+                        "projects/*/inbox/*.md",
+                        ".bcb/inbox/*.md",
+                        "!projects/*/inbox/old/**",
+                        "!projects/*/snapshot.md",
+                    ],
+                },
+                "workflow_dispatch": {},
+            },
+            "permissions": {"contents": "read"},
+            "jobs": {
+                "bcb-inbox": {
+                    "runs-on": "ubuntu-latest",
+                    "if": (
+                        "github.actor != 'github-actions[bot]' && "
+                        "!contains(github.event.head_commit.message, 'X-Bot-Execution-ID:')"
+                    ),
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "astral-sh/setup-uv@v4"},
+                        {"name": "Dispatch approved inbox tasks", "run": run_cmd},
+                    ],
+                }
+            },
+        }
+        return yaml.safe_dump(workflow, sort_keys=False)
+
+    if target == "github-pr":
+        pr_if = (
+            "!endsWith(github.actor, '[bot]') && ("
+            "(github.event_name == 'issue_comment' && "
+            "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.comment.author_association) && "
+            "startsWith(github.event.comment.body, '/bcb ')) || "
+            "(github.event_name == 'issues' && "
+            "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.issue.author_association) && "
+            "(github.event.label.name == 'bcb:run' || startsWith(github.event.label.name, 'bcb:'))) || "
+            "(github.event_name == 'pull_request' && "
+            "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.pull_request.author_association) && "
+            "github.event.pull_request.head.repo.fork == false && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
+            "(github.event.label.name == 'bcb:run' || startsWith(github.event.label.name, 'bcb:')))"
+            ")"
+        )
+        run_cmd = (
+            f"uv run --python 3.12 {shlex.quote(clean_bin)} run "
+            f'--from-github-event "$GITHUB_EVENT_PATH" --repo . {shlex.quote(clean_bot)}'
+        )
+        workflow = {
+            "name": f"BCB GitHub Trigger ({clean_bot})",
+            "on": {
+                "issues": {"types": ["labeled"]},
+                "issue_comment": {"types": ["created"]},
+                "pull_request": {"types": ["labeled"]},
+            },
+            "permissions": {"contents": "read"},
+            "jobs": {
+                "bcb-trigger": {
+                    "runs-on": "ubuntu-latest",
+                    "if": pr_if,
+                    "steps": [
+                        {
+                            "name": "Verify same-repo PR for issue_comment",
+                            "if": "github.event_name == 'issue_comment' && github.event.issue.pull_request != null",
+                            "env": {
+                                "GH_TOKEN": "${{ github.token }}",
+                                "BCB_REPO": "${{ github.repository }}",
+                                "BCB_PR_NUMBER": "${{ github.event.issue.number }}",
+                            },
+                            "run": (
+                                'head_repo="$(gh api "repos/${BCB_REPO}/pulls/${BCB_PR_NUMBER}" --jq \'.head.repo.full_name // ""\')"\n'
+                                'is_fork="$(gh api "repos/${BCB_REPO}/pulls/${BCB_PR_NUMBER}" --jq \'.head.repo.fork\')"\n'
+                                'if [ "$is_fork" != "false" ] || [ "$head_repo" != "$BCB_REPO" ]; then\n'
+                                '  echo "Refusing fork or mismatched PR head repo" >&2\n'
+                                "  exit 1\n"
+                                "fi"
+                            ),
+                        },
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "astral-sh/setup-uv@v4"},
+                        {"name": "Run authorized GitHub trigger", "run": run_cmd},
+                    ],
+                }
+            },
+        }
+        return yaml.safe_dump(workflow, sort_keys=False)
+
+    if target == "antigravity-sidecar":
+        uv_bin = _resolve_uv_bin()
+        argv: list[str] = [
+            f"CRON_TZ=UTC {clean_cron}",
+            uv_bin,
+            "--project",
+            clean_repo,
+            "run",
+            "--python",
+            "3.12",
+            clean_bin,
+            "watch",
+            "--repo",
+            clean_repo,
+            "--wake",
+            wake,
+        ]
+        if clean_hub_repo is not None:
+            argv.extend(["--hub-repo", clean_hub_repo])
+        display_name = (
+            "Better Call Bot Auto-Handoff"
+            if wake == "review"
+            else "Better Call Bot Auto-Sync"
+        )
+        description = (
+            f"Zero-token watch poll with Mode 2 review wake for Better Call Bot ({clean_bot})."
+            if wake == "review"
+            else f"Zero-token background watch poll for Better Call Bot ({clean_bot})."
+        )
+        sidecar: dict[str, Any] = {
+            "display_name": display_name,
+            "description": description,
+            "builtin": "schedule",
+            "restart_policy": "always",
+            "args": argv,
+        }
+        if wake != "none":
+            sidecar["agent_permissions"] = {
+                "mode": wake,
+                "allow_new_conversation": True,
+                "pointer_prompt_only": True,
+            }
+        return json.dumps(sidecar, indent=2) + "\n"
+
+    if target == "windows-task":
+        uv_bin = _resolve_uv_bin()
+        interval_minutes = _cron_to_interval_minutes(clean_cron)
+        win_args: list[str] = [
+            "--project",
+            clean_repo,
+            "run",
+            "--python",
+            "3.12",
+            clean_bin,
+            "watch",
+            "--repo",
+            clean_repo,
+            "--wake",
+            wake,
+        ]
+        if clean_hub_repo is not None:
+            win_args.extend(["--hub-repo", clean_hub_repo])
+        args_str = " ".join(_windows_quote_arg(a) for a in win_args)
+        desc = f"Better Call Bot ({clean_bot}) watch tick ({clean_cron})"
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+            "  <RegistrationInfo>\n"
+            f"    <Description>{xml_escape(desc)}</Description>\n"
+            f"    <URI>\\BetterCallBot\\bcb-watch-{xml_escape(clean_bot)}</URI>\n"
+            "  </RegistrationInfo>\n"
+            "  <Triggers>\n"
+            "    <TimeTrigger>\n"
+            "      <Repetition>\n"
+            f"        <Interval>PT{interval_minutes}M</Interval>\n"
+            "        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
+            "      </Repetition>\n"
+            "      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\n"
+            "      <Enabled>false</Enabled>\n"
+            "    </TimeTrigger>\n"
+            "  </Triggers>\n"
+            "  <Principals>\n"
+            '    <Principal id="Author">\n'
+            "      <LogonType>InteractiveToken</LogonType>\n"
+            "      <RunLevel>LeastPrivilege</RunLevel>\n"
+            "    </Principal>\n"
+            "  </Principals>\n"
+            "  <Settings>\n"
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+            "    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\n"
+            "    <Enabled>false</Enabled>\n"
+            "  </Settings>\n"
+            "  <Actions Context=\"Author\">\n"
+            "    <Exec>\n"
+            f"      <Command>{xml_escape(uv_bin)}</Command>\n"
+            f"      <Arguments>{xml_escape(args_str)}</Arguments>\n"
+            f"      <WorkingDirectory>{xml_escape(clean_repo)}</WorkingDirectory>\n"
+            "    </Exec>\n"
+            "  </Actions>\n"
+            "</Task>\n"
+        )
 
     raise ValueError(f"Unsupported schedule target '{target}'.")

@@ -130,7 +130,11 @@ def _resolve_pinned_ips(
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
 ) -> tuple[str, str, int, str, str]:
     """Validate URL, reject userinfo, resolve DNS once, check all IPs, and return `(cleaned_url, pinned_ip, port, host_header, server_hostname)`."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise SecurityError("Endpoint URL must not contain control characters or newlines.")
     cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise SecurityError(f"Endpoint URL must be non-empty without whitespace (got '{url}').")
     parsed = urlparse(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise SecurityError(f"URL userinfo credentials are forbidden (got '{url}').")
@@ -138,6 +142,8 @@ def _resolve_pinned_ips(
         port = parsed.port
     except ValueError as exc:
         raise SecurityError(f"Invalid URL port in '{url}': {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise SecurityError(f"Endpoint port must be between 1 and 65535 (got '{url}').")
 
     if parsed.scheme != require_scheme or not parsed.hostname:
         raise SecurityError(f"Endpoint requires {require_scheme}:// with a valid hostname (got '{url}').")

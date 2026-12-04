@@ -95,24 +95,39 @@ def open_bcb_dashboard(
 
 
 @mcp.tool(meta=APP_ONLY_META)
-def app_get_dashboard_state(repo_path: str | None = None) -> dict[str, Any]:
-    """APP_ONLY: Fetch ranked proposals, exceptions, bot fleet status, and UI preferences."""
-    return actions.get_dashboard_state(repo_path=repo_path)
+def app_get_dashboard_state(
+    repo_path: str | None = None,
+    run_conflict_tagger: bool = True,
+) -> dict[str, Any]:
+    """APP_ONLY: Fetch ranked proposals, exceptions, bot fleet status, repo config, and UI preferences."""
+    return actions.get_dashboard_state(
+        repo_path=repo_path,
+        run_conflict_tagger=run_conflict_tagger,
+    )
 
 
 @mcp.tool(meta=APP_ONLY_META)
 def app_preview_action(
-    proposal_id: str,
-    action: Literal["apply", "draft_pr", "revise", "dismiss"],
+    proposal_id: str = "",
+    action: Literal[
+        "apply",
+        "draft_pr",
+        "revise",
+        "dismiss",
+        "upsert_bot",
+        "update_repo_config",
+    ] = "apply",
     repo_path: str | None = None,
     note: str = "",
+    payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """APP_ONLY: Dry-run a proposal action and mint a single-use 300s `approval_id`."""
+    """APP_ONLY: Dry-run a proposal or workspace configuration action and mint a single-use 300s `approval_id`."""
     return actions.preview_action(
         proposal_id=proposal_id,
         action=action,
         repo_path=repo_path,
         note=note,
+        payload=payload,
     )
 
 

@@ -2,33 +2,86 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence, Set as AbstractSet
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from datetime import datetime, timedelta, timezone
+import difflib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Literal
+import yaml
 
+from better_call_bot import scheduler
+from better_call_bot.gates import stop_policy
 from better_call_bot.gates.judge import ROLE_CRITICALITY
 from better_call_bot.linter import (
     LintError,
+    archive_to_old,
     check_no_banned_prose,
     check_no_secrets,
+    normalize_line_breaks,
     redact_secrets,
     validate_markdown_note,
 )
-from better_call_bot.spec import BotSpecError, load_bot_spec
+from better_call_bot.spec import (
+    BOT_NAME_RE,
+    VALID_BACKENDS,
+    VALID_MODES,
+    VALID_ROLES,
+    VALID_TIERS,
+    VALID_TRIGGER_TYPES,
+    BotSpec,
+    BotSpecError,
+    GateThresholds,
+    RepoConfig,
+    ResourceLimits,
+    load_bot_spec,
+    load_repo_config,
+    validate_backend_config,
+)
 from better_call_bot.storage import bundler, locking, worktree
 
 APPROVAL_TTL_SECONDS = 300
 MAX_NOTE_BYTES = 8192
-VALID_ACTIONS = frozenset({"apply", "draft_pr", "revise", "dismiss"})
+VALID_ACTIONS = frozenset(
+    {"apply", "draft_pr", "revise", "dismiss", "upsert_bot", "update_repo_config"}
+)
 VALID_TABS = frozenset({"morning_review", "fleet", "history"})
+ALLOWED_UPSERT_BOT_KEYS = frozenset(
+    {
+        "name",
+        "role",
+        "mode",
+        "llm_backend",
+        "llm_endpoint",
+        "model_tier",
+        "goal",
+        "instructions",
+        "trigger_type",
+        "cron",
+        "cooldown_seconds",
+        "enabled",
+        "create_only",
+    }
+)
+ALLOWED_REPO_CONFIG_KEYS = frozenset(
+    {"default_mode", "min_oracle_score", "test_command", "lint_command"}
+)
+_CMD_SHELL_META_RE = re.compile(r"[;|&$`<>()!\n\r\t\x00\u0085\u2028\u2029]")
+_DEFAULT_READONLY_TOOLS = (
+    "read_file",
+    "search_ast",
+    "git_diff_readonly",
+    "run_oracle_suite",
+)
+_DEFAULT_FORBIDDEN_PATHS = (".git/", ".bcb/", ".env*", "secrets/")
 
 _SAFE_BOT_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
 _SAFE_BOT_BRANCH_RE = re.compile(r"^bot/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -479,9 +532,34 @@ def _scan_bots_and_exceptions(
     repo_root: Path,
     bcb_dir: Path,
     exceptions: list[dict[str, str]],
+    *,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     bots_by_key: dict[str, dict[str, Any]] = {}
     ledger_path = bcb_dir / "bot-ledger.json"
+    now_dt = _utc_now(now)
+    live_lease_cached: bool | None = None
+
+    def _has_active_live_lease() -> bool:
+        nonlocal live_lease_cached
+        if live_lease_cached is not None:
+            return live_lease_cached
+        leases_path = bcb_dir / "leases.json"
+        if not leases_path.exists() and not leases_path.is_symlink():
+            live_lease_cached = False
+            return False
+        try:
+            _assert_inside_dir(leases_path, bcb_dir, label="leases.json")
+            reg = locking.ProcessLeaseRegistry(leases_path)
+            now_epoch = now_dt.timestamp()
+            live_lease_cached = any(
+                (now_epoch - rec.acquired_at) <= reg.ttl_seconds
+                and locking.is_pid_alive(rec.pid, rec.process_start_time)
+                for rec in reg.list_active()
+            )
+        except (ActionError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError):
+            live_lease_cached = False
+        return live_lease_cached
 
     if ledger_path.exists() or ledger_path.is_symlink():
         try:
@@ -507,12 +585,46 @@ def _scan_bots_and_exceptions(
                             }
                         )
                     last_run = entry.get("last_run_at")
+                    raw_stage = entry.get("stage")
+                    stage = (
+                        str(raw_stage)
+                        if isinstance(raw_stage, str) and raw_stage in stop_policy.VALID_BOT_STAGES
+                        else ("stuck" if status == "STUCK" else "idle")
+                    )
+                    raw_stage_ts = entry.get("stage_updated_at")
+                    stage_updated_at = (
+                        str(raw_stage_ts)
+                        if isinstance(raw_stage_ts, str) and raw_stage_ts.strip()
+                        else None
+                    )
+                    raw_task_id = entry.get("active_task_id")
+                    active_task_id = (
+                        str(raw_task_id)
+                        if isinstance(raw_task_id, str) and raw_task_id.strip()
+                        else None
+                    )
+
+                    if stage in stop_policy.ACTIVE_BOT_STAGES:
+                        stale_by_age = True
+                        if stage_updated_at is not None:
+                            try:
+                                updated_dt = stop_policy._parse_iso(stage_updated_at)
+                                stale_by_age = (now_dt - updated_dt).total_seconds() > 120.0
+                            except ValueError:
+                                stale_by_age = True
+                        if not _has_active_live_lease() and stale_by_age:
+                            stage = "stuck" if status == "STUCK" else "idle"
+                            active_task_id = None
+
                     bots_by_key[str(key)] = {
                         "bot_key": str(key),
                         "enabled": enabled,
                         "status": status,
                         "runs_today": runs_today,
                         "last_run_at": str(last_run) if isinstance(last_run, str) else None,
+                        "stage": stage,
+                        "stage_updated_at": stage_updated_at,
+                        "active_task_id": active_task_id,
                     }
                     if status == "STUCK":
                         sig = entry.get("last_failure_sig")
@@ -533,7 +645,15 @@ def _scan_bots_and_exceptions(
             )
 
     bots_dir = repo_root / ".bots"
-    if bots_dir.is_dir() and not bots_dir.is_symlink():
+    if bots_dir.is_symlink():
+        exceptions.append(
+            {
+                "kind": "source_unavailable",
+                "source": ".bots",
+                "detail": "Invalid .bots directory: symlink is forbidden.",
+            }
+        )
+    elif bots_dir.is_dir():
         for md in sorted(bots_dir.glob("*.md")):
             try:
                 spec = load_bot_spec(md, bots_dir)
@@ -547,16 +667,48 @@ def _scan_bots_and_exceptions(
                 )
                 continue
             scoped_key = f"{repo_root.name}::{spec.name}"
-            if scoped_key not in bots_by_key and spec.name not in bots_by_key:
-                bots_by_key[scoped_key] = {
-                    "bot_key": scoped_key,
+            target_key = (
+                scoped_key
+                if scoped_key in bots_by_key
+                else (spec.name if spec.name in bots_by_key else scoped_key)
+            )
+            if target_key not in bots_by_key:
+                bots_by_key[target_key] = {
+                    "bot_key": target_key,
                     "enabled": bool(spec.enabled),
                     "status": "idle",
                     "runs_today": 0,
                     "last_run_at": None,
+                    "stage": "idle",
+                    "stage_updated_at": None,
+                    "active_task_id": None,
                 }
+            bots_by_key[target_key].update(
+                {
+                    "name": spec.name,
+                    "role": spec.role,
+                    "mode": spec.mode,
+                    "llm_backend": spec.llm_backend,
+                    "llm_endpoint": spec.llm_endpoint,
+                    "model_tier": spec.model_tier,
+                    "goal": spec.goal,
+                    "instructions": spec.instructions,
+                    "trigger_type": spec.trigger.type,
+                    "cron": spec.trigger.cron,
+                    "cooldown_seconds": spec.trigger.cooldown_seconds,
+                }
+            )
 
     return [bots_by_key[k] for k in sorted(bots_by_key)]
+
+
+def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
+    return {
+        "default_mode": cfg.default_mode,
+        "min_oracle_score": cfg.min_oracle_score,
+        "test_command": list(cfg.test_command),
+        "lint_command": list(cfg.lint_command),
+    }
 
 
 def get_dashboard_state(
@@ -564,6 +716,7 @@ def get_dashboard_state(
     *,
     run_conflict_tagger: bool = True,
     ui_state_path: str | Path | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Return full Morning Review dashboard state matching the locked backend/UI JSON contract."""
     repo_root = resolve_safe_repo_path(repo_path)
@@ -584,10 +737,34 @@ def get_dashboard_state(
             "exceptions": exceptions,
             "bots": [],
             "ui_state": ui_state,
+            "repo_config": _repo_config_summary(RepoConfig()),
         }
 
     bcb_dir = _bcb_dir(repo_root)
     p_dir = _proposals_dir(repo_root)
+
+    cfg_path = bcb_dir / "config.yaml"
+    if cfg_path.is_symlink():
+        exceptions.append(
+            {
+                "kind": "source_unavailable",
+                "source": "config.yaml",
+                "detail": "Invalid config.yaml: symlink is forbidden.",
+            }
+        )
+        repo_cfg = RepoConfig()
+    else:
+        try:
+            repo_cfg = load_repo_config(cfg_path, repo_root=repo_root)
+        except (BotSpecError, OSError) as exc:
+            exceptions.append(
+                {
+                    "kind": "source_unavailable",
+                    "source": "config.yaml",
+                    "detail": str(exc),
+                }
+            )
+            repo_cfg = RepoConfig()
 
     is_git = _is_git_repo(repo_root)
     if not is_git:
@@ -613,7 +790,7 @@ def get_dashboard_state(
                 )
 
     proposals = _scan_proposals(repo_root, p_dir, exceptions)
-    bots = _scan_bots_and_exceptions(repo_root, bcb_dir, exceptions)
+    bots = _scan_bots_and_exceptions(repo_root, bcb_dir, exceptions, now=now)
 
     return {
         "repo_path": str(repo_root),
@@ -621,6 +798,7 @@ def get_dashboard_state(
         "exceptions": exceptions,
         "bots": bots,
         "ui_state": ui_state,
+        "repo_config": _repo_config_summary(repo_cfg),
     }
 
 
@@ -757,15 +935,505 @@ def _consume_approval_token(
     return consumed_holder["token"]
 
 
+def _check_spec_history_paths(repo_root: Path, bcb_dir: Path) -> Path:
+    history_dir = bcb_dir / "spec-history"
+    if history_dir.exists() or history_dir.is_symlink():
+        _assert_inside_dir(history_dir, bcb_dir, label=".bcb/spec-history")
+    old_dir = history_dir / "old"
+    if old_dir.exists() or old_dir.is_symlink():
+        _assert_inside_dir(old_dir, bcb_dir, label=".bcb/spec-history/old")
+    return old_dir
+
+
+def _unified_diff(prior_text: str, new_text: str, rel_path: str) -> str:
+    diff_lines = list(
+        difflib.unified_diff(
+            prior_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{rel_path}" if prior_text else "/dev/null",
+            tofile=f"b/{rel_path}",
+            lineterm="",
+        )
+    )
+    return "\n".join(diff_lines) or "(no changes)"
+
+
+def _validate_single_line_text(value: Any, *, field_name: str, max_bytes: int = 1024) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ActionError(f"Field '{field_name}' must be a non-empty string.")
+    if any(ch in value for ch in ("\x00", "\r", "\n", "\u0085", "\u2028", "\u2029")):
+        raise ActionError(f"Field '{field_name}' must be single-line text without control chars.")
+    cleaned = value.strip()
+    if len(cleaned.encode("utf-8")) > max_bytes:
+        raise ActionError(f"Field '{field_name}' exceeds {max_bytes} bytes.")
+    return cleaned
+
+
+def _validate_cmd_argv(raw_cmd: Any, *, field_name: str, allow_empty: bool) -> list[str]:
+    if not isinstance(raw_cmd, list):
+        raise ActionError(f"Field '{field_name}' must be a list of command argument strings.")
+    if not allow_empty and not raw_cmd:
+        raise ActionError(f"Field '{field_name}' must be a non-empty list of strings.")
+    cleaned: list[str] = []
+    for item in raw_cmd:
+        if not isinstance(item, str) or not item.strip():
+            raise ActionError(f"Each element in '{field_name}' must be a non-empty string.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item) or _CMD_SHELL_META_RE.search(item):
+            raise ActionError(
+                f"Element {item!r} in '{field_name}' contains forbidden control or shell metacharacters."
+            )
+        cleaned.append(item)
+    return cleaned
+
+
+def _render_canonical_bot_manifest(
+    *,
+    name: str,
+    role: str,
+    mode: str,
+    enabled: bool,
+    version: str,
+    model_tier: str,
+    llm_backend: str,
+    llm_endpoint: str | None,
+    goal: str,
+    trigger_type: str,
+    cron: str | None,
+    watch_globs: tuple[str, ...],
+    cooldown_seconds: int,
+    allowed_tools: tuple[str, ...],
+    forbidden_paths: tuple[str, ...],
+    gate_thresholds: GateThresholds,
+    resource_limits: ResourceLimits,
+    instructions: str,
+) -> str:
+    trigger_cfg: dict[str, Any] = {
+        "type": trigger_type,
+        "cooldown_seconds": cooldown_seconds,
+    }
+    if cron is not None:
+        trigger_cfg["cron"] = cron
+    if watch_globs:
+        trigger_cfg["watch_globs"] = list(watch_globs)
+
+    fm: dict[str, Any] = {
+        "name": name,
+        "role": role,
+        "mode": mode,
+        "enabled": enabled,
+        "version": version,
+        "model_tier": model_tier,
+        "llm_backend": llm_backend,
+    }
+    if llm_endpoint is not None:
+        fm["llm_endpoint"] = llm_endpoint
+    fm["goal"] = goal
+    fm["trigger"] = trigger_cfg
+    fm["allowed_tools"] = list(allowed_tools)
+    fm["forbidden_paths"] = list(forbidden_paths)
+    fm["gate_thresholds"] = {
+        "min_oracle_score": gate_thresholds.min_oracle_score,
+        "max_blast_radius": gate_thresholds.max_blast_radius,
+        "delivery": gate_thresholds.delivery,
+    }
+    fm["resource_limits"] = {
+        "max_retries": resource_limits.max_retries,
+        "max_turns": resource_limits.max_turns,
+        "max_runs_per_day": resource_limits.max_runs_per_day,
+        "max_tokens_per_execution": resource_limits.max_tokens_per_execution,
+        "hourly_token_cap": resource_limits.hourly_token_cap,
+        "max_daily_proposals": resource_limits.max_daily_proposals,
+        "cost_cap_usd": resource_limits.cost_cap_usd,
+        "watchdog_timeout_seconds": resource_limits.watchdog_timeout_seconds,
+    }
+    fm_yaml = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip()
+    body = instructions.strip() or f"Follow repository safety rules for {name}."
+    return f"---\n{fm_yaml}\n---\n\n{body}\n"
+
+
+def preview_upsert_bot(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate `.bots/<name>.md` upsert payload, check ToS/secrets/symlinks, and mint 300s `approval_id`."""
+    if not isinstance(payload, Mapping):
+        return {"error": "upsert_bot requires a payload mapping."}
+    extra_keys = sorted(set(payload.keys()) - ALLOWED_UPSERT_BOT_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in upsert_bot: {', '.join(extra_keys)}"}
+
+    raw_name = payload.get("name")
+    if not isinstance(raw_name, str) or not BOT_NAME_RE.match(raw_name.strip()):
+        return {"error": "Field 'name' must match ^[a-z0-9][a-z0-9-]{0,63}$."}
+    name = raw_name.strip()
+
+    raw_create_only = payload.get("create_only", False)
+    if type(raw_create_only) is not bool:
+        return {"error": "Field 'create_only' must be a boolean."}
+    create_only = raw_create_only
+
+    bots_dir = repo_root / ".bots"
+    try:
+        if bots_dir.exists() or bots_dir.is_symlink():
+            _assert_inside_dir(bots_dir, repo_root, label=".bots")
+        target_path = bots_dir / f"{name}.md"
+        if target_path.exists() or target_path.is_symlink():
+            _assert_inside_dir(target_path, bots_dir, label=f".bots/{name}.md")
+        _check_spec_history_paths(repo_root, bcb_dir)
+    except ActionError as exc:
+        return {"error": str(exc)}
+
+    if create_only and target_path.exists():
+        return {"error": f"Bot '{name}' already exists at .bots/{name}.md (create_only=True)."}
+
+    existing_spec: BotSpec | None = None
+    prior_manifest_sha256: str | None = None
+    prior_text = ""
+    if target_path.exists():
+        try:
+            prior_bytes = target_path.read_bytes()
+            prior_manifest_sha256 = hashlib.sha256(prior_bytes).hexdigest()
+            prior_text = normalize_line_breaks(prior_bytes.decode("utf-8"))
+            existing_spec = load_bot_spec(target_path, bots_dir)
+        except (OSError, UnicodeDecodeError, BotSpecError) as exc:
+            return {"error": f"Unable to read existing manifest '.bots/{name}.md': {exc}"}
+
+    try:
+        role = payload["role"] if "role" in payload else (existing_spec.role if existing_spec else None)
+        if not isinstance(role, str) or role not in VALID_ROLES:
+            raise ActionError(f"Field 'role' must be one of {sorted(VALID_ROLES)}.")
+
+        mode = payload["mode"] if "mode" in payload else (existing_spec.mode if existing_spec else None)
+        if not isinstance(mode, str) or mode not in VALID_MODES:
+            raise ActionError(f"Field 'mode' must be one of {sorted(VALID_MODES)}.")
+
+        llm_backend = (
+            payload["llm_backend"]
+            if "llm_backend" in payload
+            else (existing_spec.llm_backend if existing_spec else None)
+        )
+        if not isinstance(llm_backend, str) or llm_backend not in VALID_BACKENDS:
+            raise ActionError(f"Field 'llm_backend' must be one of {sorted(VALID_BACKENDS)}.")
+
+        model_tier = (
+            payload.get("model_tier")
+            if payload.get("model_tier") is not None
+            else (existing_spec.model_tier if existing_spec else "tier_2_balanced")
+        )
+        if not isinstance(model_tier, str) or model_tier not in VALID_TIERS:
+            raise ActionError(f"Field 'model_tier' must be one of {sorted(VALID_TIERS)}.")
+
+        raw_goal = payload["goal"] if "goal" in payload else (existing_spec.goal if existing_spec else None)
+        goal = _validate_single_line_text(raw_goal, field_name="goal", max_bytes=1024)
+
+        if "instructions" in payload and payload["instructions"] is not None:
+            raw_inst = payload["instructions"]
+            if not isinstance(raw_inst, str) or "\x00" in raw_inst:
+                raise ActionError("Field 'instructions' must be a string without null bytes.")
+            instructions = normalize_line_breaks(raw_inst)
+        elif existing_spec is not None:
+            instructions = existing_spec.instructions
+        else:
+            instructions = ""
+
+        if "llm_endpoint" in payload:
+            raw_ep = payload["llm_endpoint"]
+            if isinstance(raw_ep, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_ep):
+                raise ActionError("Field 'llm_endpoint' must not contain control characters or newlines.")
+            if raw_ep is None or (isinstance(raw_ep, str) and not raw_ep.strip()):
+                llm_endpoint: str | None = None
+            elif isinstance(raw_ep, str):
+                llm_endpoint = raw_ep.strip()
+            else:
+                raise ActionError("Field 'llm_endpoint' must be a string or null.")
+        elif existing_spec is not None:
+            llm_endpoint = existing_spec.llm_endpoint
+        else:
+            llm_endpoint = None
+
+        if llm_backend in ("local_http", "official_api") and not llm_endpoint:
+            raise ActionError(f"Field 'llm_endpoint' is required for llm_backend '{llm_backend}'.")
+
+        validate_backend_config(
+            llm_backend,
+            mode,
+            llm_endpoint=llm_endpoint,
+            instructions=f"{goal}\n{instructions}",
+        )
+
+        trigger_type = (
+            payload.get("trigger_type")
+            if payload.get("trigger_type") is not None
+            else (existing_spec.trigger.type if existing_spec else "manual")
+        )
+        if not isinstance(trigger_type, str) or trigger_type not in VALID_TRIGGER_TYPES:
+            raise ActionError(f"Field 'trigger_type' must be one of {sorted(VALID_TRIGGER_TYPES)}.")
+
+        if "cron" in payload:
+            raw_cron = payload["cron"]
+            if raw_cron is None or (isinstance(raw_cron, str) and not raw_cron.strip()):
+                cron: str | None = None
+            elif isinstance(raw_cron, str):
+                cron = " ".join(scheduler.validate_cron_expression(raw_cron))
+            else:
+                raise ActionError("Field 'cron' must be a 5-field cron string or null.")
+        elif existing_spec is not None:
+            cron = existing_spec.trigger.cron
+            if cron is not None:
+                cron = " ".join(scheduler.validate_cron_expression(cron))
+        else:
+            cron = None
+
+        if trigger_type == "schedule" and not cron:
+            raise ActionError("Field 'cron' is required when trigger_type is 'schedule'.")
+
+        if "cooldown_seconds" in payload and payload["cooldown_seconds"] is not None:
+            raw_cd = payload["cooldown_seconds"]
+            if type(raw_cd) is not int:
+                raise ActionError("Field 'cooldown_seconds' must be an integer.")
+            if raw_cd < 60:
+                raise ActionError(f"Field 'cooldown_seconds' must be >= 60 (got {raw_cd}).")
+            cooldown_seconds = raw_cd
+        elif existing_spec is not None:
+            cooldown_seconds = existing_spec.trigger.cooldown_seconds
+        else:
+            cooldown_seconds = 300
+
+        if "enabled" in payload and payload["enabled"] is not None:
+            raw_enabled = payload["enabled"]
+            if type(raw_enabled) is not bool:
+                raise ActionError("Field 'enabled' must be a boolean.")
+            enabled = raw_enabled
+        elif existing_spec is not None:
+            enabled = existing_spec.enabled
+        else:
+            enabled = False
+
+        base_tools = (
+            list(existing_spec.allowed_tools)
+            if existing_spec is not None
+            else list(_DEFAULT_READONLY_TOOLS)
+        )
+        if mode == "semi" or role == "project_researcher":
+            base_tools = [t for t in base_tools if t != "write_worktree_file"]
+            if not base_tools:
+                base_tools = list(_DEFAULT_READONLY_TOOLS)
+        elif mode == "auto" and "write_worktree_file" not in base_tools:
+            base_tools.append("write_worktree_file")
+
+        rendered_manifest = _render_canonical_bot_manifest(
+            name=name,
+            role=role,
+            mode=mode,
+            enabled=enabled,
+            version=existing_spec.version if existing_spec else "1.1.0",
+            model_tier=model_tier,
+            llm_backend=llm_backend,
+            llm_endpoint=llm_endpoint,
+            goal=goal,
+            trigger_type=trigger_type,
+            cron=cron,
+            watch_globs=existing_spec.trigger.watch_globs if existing_spec else (),
+            cooldown_seconds=cooldown_seconds,
+            allowed_tools=tuple(base_tools),
+            forbidden_paths=existing_spec.forbidden_paths if existing_spec else _DEFAULT_FORBIDDEN_PATHS,
+            gate_thresholds=existing_spec.gate_thresholds if existing_spec else GateThresholds(),
+            resource_limits=existing_spec.resource_limits if existing_spec else ResourceLimits(),
+            instructions=instructions,
+        )
+        validate_markdown_note(rendered_manifest, check_banned_prose=True, field_name="bot manifest")
+        with tempfile.TemporaryDirectory(prefix="bcb-spec-check-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_md = tmp_root / f"{name}.md"
+            tmp_md.write_text(rendered_manifest, encoding="utf-8")
+            load_bot_spec(tmp_md, tmp_root)
+    except (ActionError, BotSpecError, LintError, ValueError) as exc:
+        return {"error": str(exc)}
+
+    manifest_sha256 = hashlib.sha256(rendered_manifest.encode("utf-8")).hexdigest()
+    diff_detail = _unified_diff(prior_text, rendered_manifest, f".bots/{name}.md")
+
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "upsert_bot",
+        "repo_path": str(repo_root),
+        "note": note,
+        "bot_name": name,
+        "enabled": enabled,
+        "payload": dict(payload),
+        "rendered_manifest": rendered_manifest,
+        "manifest_sha256": manifest_sha256,
+        "prior_manifest_sha256": prior_manifest_sha256,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "upsert_bot",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": diff_detail,
+        },
+    }
+
+
+def preview_update_repo_config(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate `.bcb/config.yaml` update payload, bind `prior_config_sha256`, and mint 300s `approval_id`."""
+    if not isinstance(payload, Mapping):
+        return {"error": "update_repo_config requires a payload mapping."}
+    extra_keys = sorted(set(payload.keys()) - ALLOWED_REPO_CONFIG_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in update_repo_config: {', '.join(extra_keys)}"}
+
+    cfg_path = bcb_dir / "config.yaml"
+    try:
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        _check_spec_history_paths(repo_root, bcb_dir)
+    except ActionError as exc:
+        return {"error": str(exc)}
+
+    prior_config_sha256: str | None = None
+    prior_text = ""
+    existing_raw: dict[str, Any] = {}
+    if cfg_path.exists():
+        try:
+            prior_bytes = cfg_path.read_bytes()
+            prior_config_sha256 = hashlib.sha256(prior_bytes).hexdigest()
+            prior_text = normalize_line_breaks(prior_bytes.decode("utf-8"))
+            loaded = yaml.safe_load(prior_text)
+            if loaded is not None and not isinstance(loaded, dict):
+                return {"error": "Existing .bcb/config.yaml must be a YAML mapping."}
+            existing_raw = dict(loaded or {})
+            existing_cfg = load_repo_config(cfg_path, repo_root=repo_root)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, BotSpecError) as exc:
+            return {"error": f"Unable to load existing .bcb/config.yaml: {exc}"}
+    else:
+        existing_cfg = RepoConfig()
+
+    try:
+        if "default_mode" in payload:
+            dm = payload["default_mode"]
+            if dm is not None and (not isinstance(dm, str) or dm not in VALID_MODES):
+                raise ActionError("Field 'default_mode' must be 'semi', 'auto', or null.")
+        else:
+            dm = existing_cfg.default_mode
+
+        if "min_oracle_score" in payload:
+            raw_score = payload["min_oracle_score"]
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                raise ActionError("Field 'min_oracle_score' must be a finite number in [0.50, 1.00].")
+            score_val = float(raw_score)
+            if not math.isfinite(score_val) or not (0.50 <= score_val <= 1.00):
+                raise ActionError("Field 'min_oracle_score' must be finite and in [0.50, 1.00].")
+        else:
+            score_val = existing_cfg.min_oracle_score
+
+        if "test_command" in payload:
+            test_cmd = _validate_cmd_argv(
+                payload["test_command"], field_name="test_command", allow_empty=False
+            )
+        else:
+            test_cmd = list(existing_cfg.test_command)
+
+        if "lint_command" in payload:
+            lint_cmd = _validate_cmd_argv(
+                payload["lint_command"], field_name="lint_command", allow_empty=True
+            )
+        else:
+            lint_cmd = list(existing_cfg.lint_command)
+
+        updated_cfg = dict(existing_raw)
+        updated_cfg["version"] = existing_cfg.version
+        updated_cfg["default_mode"] = dm
+        if "worker_overrides" not in updated_cfg or updated_cfg["worker_overrides"] is None:
+            updated_cfg["worker_overrides"] = dict(existing_cfg.worker_overrides)
+
+        oracle_sec = (
+            dict(updated_cfg["oracle"]) if isinstance(updated_cfg.get("oracle"), dict) else {}
+        )
+        oracle_sec["test_command"] = test_cmd
+        oracle_sec["lint_command"] = lint_cmd
+        updated_cfg["oracle"] = oracle_sec
+
+        judge_sec = (
+            dict(updated_cfg["judge"]) if isinstance(updated_cfg.get("judge"), dict) else {}
+        )
+        judge_sec["min_oracle_score"] = round(score_val, 4)
+        judge_sec.setdefault("borderline_critique_enabled", existing_cfg.borderline_critique_enabled)
+        updated_cfg["judge"] = judge_sec
+
+        rendered_config = yaml.safe_dump(updated_cfg, sort_keys=False, allow_unicode=True)
+        check_no_secrets(rendered_config, field_name="config.yaml")
+        with tempfile.TemporaryDirectory(prefix="bcb-cfg-check-") as tmp_dir:
+            tmp_cfg = Path(tmp_dir) / "config.yaml"
+            tmp_cfg.write_text(rendered_config, encoding="utf-8")
+            load_repo_config(tmp_cfg, repo_root=tmp_dir)
+    except (ActionError, BotSpecError, LintError, yaml.YAMLError) as exc:
+        return {"error": str(exc)}
+
+    config_sha256 = hashlib.sha256(rendered_config.encode("utf-8")).hexdigest()
+    diff_detail = _unified_diff(prior_text, rendered_config, ".bcb/config.yaml")
+
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "update_repo_config",
+        "repo_path": str(repo_root),
+        "note": note,
+        "payload": dict(payload),
+        "rendered_config": rendered_config,
+        "config_sha256": config_sha256,
+        "prior_config_sha256": prior_config_sha256,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "update_repo_config",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": diff_detail,
+        },
+    }
+
+
 def preview_action(
-    proposal_id: str,
-    action: str,
+    proposal_id: str = "",
+    action: str = "apply",
     repo_path: str | Path | None = None,
     note: str = "",
+    payload: dict[str, Any] | None = None,
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Validate proposal/action, run dry-run checks, and mint a single-use 300s `approval_id`."""
+    """Validate proposal/config action, run dry-run checks, and mint a single-use 300s `approval_id`."""
     try:
         repo_root = resolve_safe_repo_path(repo_path)
     except ActionError as exc:
@@ -781,6 +1449,17 @@ def preview_action(
 
     try:
         bcb_dir = _bcb_dir(repo_root)
+    except ActionError as exc:
+        return {"error": str(exc)}
+
+    if action in ("upsert_bot", "update_repo_config"):
+        if not isinstance(proposal_id, str) or proposal_id.strip():
+            return {"error": f"Action '{action}' requires an empty proposal_id."}
+        if action == "upsert_bot":
+            return preview_upsert_bot(repo_root, bcb_dir, payload, note=note_str, now=now)
+        return preview_update_repo_config(repo_root, bcb_dir, payload, note=note_str, now=now)
+
+    try:
         p_dir = _proposals_dir(repo_root)
         _root, bundle_dir = bundler._resolve_contained_bundle_dir(
             p_dir, proposal_id, label="proposal_id", must_exist=True
@@ -988,6 +1667,157 @@ def _mark_needs_rebase(bundle_dir: Path) -> None:
             locking.atomic_write_json(packet_path, packet)
 
 
+def _sync_bot_enabled_ledger(
+    bcb_dir: Path,
+    repo_root: Path,
+    bot_name: str,
+    enabled: bool,
+) -> None:
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if ledger_path.exists() or ledger_path.is_symlink():
+        _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+    scoped_key = f"{repo_root.name}::{bot_name}"
+
+    def _sync(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            state = {"version": 1, "bots": {}}
+        bots = state.setdefault("bots", {})
+        if not isinstance(bots, dict):
+            bots = {}
+            state["bots"] = bots
+        entry = dict(bots.get(scoped_key) or {})
+        entry.setdefault("status", "idle")
+        entry.setdefault("runs_today", 0)
+        entry.setdefault("last_run_at", None)
+        entry.setdefault("stage", "idle")
+        entry.setdefault("stage_updated_at", None)
+        entry.setdefault("active_task_id", None)
+        entry["enabled"] = bool(enabled)
+        bots[scoped_key] = entry
+        if bot_name in bots and isinstance(bots[bot_name], dict):
+            alt_entry = dict(bots[bot_name])
+            alt_entry["enabled"] = bool(enabled)
+            bots[bot_name] = alt_entry
+        state["version"] = 1
+        return state
+
+    locking.update_json_locked(
+        ledger_path,
+        _sync,
+        default_factory=lambda: {"version": 1, "bots": {}},
+    )
+
+
+def _confirm_upsert_bot(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+    *,
+    now_dt: datetime,
+) -> tuple[str, str | None, str]:
+    bot_name = str(token.get("bot_name") or "").strip()
+    if not BOT_NAME_RE.match(bot_name):
+        raise ActionError(f"Invalid bot_name '{bot_name}' in approval token.")
+    rendered_manifest = token.get("rendered_manifest")
+    expected_manifest_sha = token.get("manifest_sha256")
+    expected_prior_sha = token.get("prior_manifest_sha256")
+    if not isinstance(rendered_manifest, str) or not isinstance(expected_manifest_sha, str):
+        raise ActionError("Approval token is missing rendered manifest payload.")
+    if hashlib.sha256(rendered_manifest.encode("utf-8")).hexdigest() != expected_manifest_sha:
+        raise ActionError("Approval token manifest digest mismatch.")
+
+    bots_dir = repo_root / ".bots"
+    if bots_dir.exists() or bots_dir.is_symlink():
+        _assert_inside_dir(bots_dir, repo_root, label=".bots")
+    target_path = bots_dir / f"{bot_name}.md"
+    if target_path.exists() or target_path.is_symlink():
+        _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
+    spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
+
+    if target_path.exists():
+        actual_prior_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
+        if expected_prior_sha != actual_prior_sha:
+            raise ActionError(
+                f"Manifest '.bots/{bot_name}.md' changed since preview (TOCTOU rejected)."
+            )
+    elif expected_prior_sha is not None:
+        raise ActionError(
+            f"Manifest '.bots/{bot_name}.md' disappeared since preview (TOCTOU rejected)."
+        )
+
+    validate_markdown_note(rendered_manifest, check_banned_prose=True, field_name="bot manifest")
+    with tempfile.TemporaryDirectory(prefix="bcb-spec-confirm-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_md = tmp_root / f"{bot_name}.md"
+        tmp_md.write_text(rendered_manifest, encoding="utf-8")
+        validated_spec = load_bot_spec(tmp_md, tmp_root)
+
+    if target_path.exists():
+        spec_history_old.mkdir(parents=True, exist_ok=True)
+        archive_to_old(
+            target_path,
+            old_dir=spec_history_old,
+            root_dir=repo_root,
+            now=now_dt,
+        )
+
+    bots_dir.mkdir(parents=True, exist_ok=True)
+    bundler._atomic_write_text(target_path, rendered_manifest)
+    _sync_bot_enabled_ledger(bcb_dir, repo_root, bot_name, validated_spec.enabled)
+    return (
+        "ok",
+        str(target_path),
+        f"Saved bot manifest '.bots/{bot_name}.md' (enabled={validated_spec.enabled}).",
+    )
+
+
+def _confirm_update_repo_config(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+    *,
+    now_dt: datetime,
+) -> tuple[str, str | None, str]:
+    rendered_config = token.get("rendered_config")
+    expected_cfg_sha = token.get("config_sha256")
+    expected_prior_sha = token.get("prior_config_sha256")
+    if not isinstance(rendered_config, str) or not isinstance(expected_cfg_sha, str):
+        raise ActionError("Approval token is missing rendered config payload.")
+    if hashlib.sha256(rendered_config.encode("utf-8")).hexdigest() != expected_cfg_sha:
+        raise ActionError("Approval token config digest mismatch.")
+
+    cfg_path = bcb_dir / "config.yaml"
+    if cfg_path.exists() or cfg_path.is_symlink():
+        _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+    spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
+
+    if cfg_path.exists():
+        actual_prior_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        if expected_prior_sha != actual_prior_sha:
+            raise ActionError("Repo config '.bcb/config.yaml' changed since preview (TOCTOU rejected).")
+    elif expected_prior_sha is not None:
+        raise ActionError("Repo config '.bcb/config.yaml' disappeared since preview (TOCTOU rejected).")
+
+    check_no_secrets(rendered_config, field_name="config.yaml")
+    with tempfile.TemporaryDirectory(prefix="bcb-cfg-confirm-") as tmp_dir:
+        tmp_cfg = Path(tmp_dir) / "config.yaml"
+        tmp_cfg.write_text(rendered_config, encoding="utf-8")
+        load_repo_config(tmp_cfg, repo_root=tmp_dir)
+
+    if cfg_path.exists():
+        spec_history_old.mkdir(parents=True, exist_ok=True)
+        archive_to_old(
+            cfg_path,
+            old_dir=spec_history_old,
+            root_dir=repo_root,
+            now=now_dt,
+        )
+
+    bcb_dir.mkdir(parents=True, exist_ok=True)
+    bundler._atomic_write_text(cfg_path, rendered_config)
+    return "ok", str(cfg_path), "Updated workspace configuration at .bcb/config.yaml."
+
+
 def confirm_action(
     approval_id: str,
     repo_path: str | Path | None = None,
@@ -1032,85 +1862,101 @@ def confirm_action(
 
     try:
         note = _validate_note(note)
-        _root, bundle_dir = bundler._resolve_contained_bundle_dir(
-            p_dir, proposal_id, label="proposal_id", must_exist=True
-        )
-        if action in ("apply", "draft_pr"):
-            verified = _verify_proposal_for_ui(bundle_dir)
-            verified_packet = verified["state_packet"]
-            expected_patch_sha = token.get("patch_sha256")
-            expected_verdict_sha = token.get("verdict_sha256")
-            if (
-                not isinstance(expected_patch_sha, str)
-                or verified_packet.get("patch_sha256") != expected_patch_sha
-            ):
-                raise bundler.BundleIntegrityError(
-                    f"Bundle '{proposal_id}' patch_sha256 changed since preview (TOCTOU rejected)."
+        if action == "upsert_bot":
+            outcome, result_path, detail = _confirm_upsert_bot(repo_root, bcb_dir, token, now_dt=now_dt)
+        elif action == "update_repo_config":
+            outcome, result_path, detail = _confirm_update_repo_config(
+                repo_root, bcb_dir, token, now_dt=now_dt
+            )
+        else:
+            _root, bundle_dir = bundler._resolve_contained_bundle_dir(
+                p_dir, proposal_id, label="proposal_id", must_exist=True
+            )
+            if action in ("apply", "draft_pr"):
+                verified = _verify_proposal_for_ui(bundle_dir)
+                verified_packet = verified["state_packet"]
+                expected_patch_sha = token.get("patch_sha256")
+                expected_verdict_sha = token.get("verdict_sha256")
+                if (
+                    not isinstance(expected_patch_sha, str)
+                    or verified_packet.get("patch_sha256") != expected_patch_sha
+                ):
+                    raise bundler.BundleIntegrityError(
+                        f"Bundle '{proposal_id}' patch_sha256 changed since preview (TOCTOU rejected)."
+                    )
+                if (
+                    not isinstance(expected_verdict_sha, str)
+                    or verified_packet.get("verdict_sha256") != expected_verdict_sha
+                ):
+                    raise bundler.BundleIntegrityError(
+                        f"Bundle '{proposal_id}' verdict_sha256 changed since preview (TOCTOU rejected)."
+                    )
+            if action == "apply":
+                try:
+                    dest = bundler.apply_proposal_bundle(repo_root, p_dir, proposal_id)
+                    outcome = "ok"
+                    result_path = str(dest)
+                    detail = f"Applied '{proposal_id}' via git am --3way and archived to {dest}."
+                except bundler.BundleApplyError as exc:
+                    _mark_needs_rebase(bundle_dir)
+                    outcome = "error"
+                    result_path = None
+                    detail = str(exc)
+            elif action == "draft_pr":
+                outcome, result_path, detail = create_draft_pr_or_fallback(
+                    repo_root, p_dir, proposal_id, note=note
                 )
-            if (
-                not isinstance(expected_verdict_sha, str)
-                or verified_packet.get("verdict_sha256") != expected_verdict_sha
-            ):
-                raise bundler.BundleIntegrityError(
-                    f"Bundle '{proposal_id}' verdict_sha256 changed since preview (TOCTOU rejected)."
+            elif action == "revise":
+                dest = bundler.dismiss_proposal_bundle(
+                    p_dir,
+                    proposal_id,
+                    reason="revision_requested",
+                    revision_note=note or "Please revise per desk feedback.",
                 )
-        if action == "apply":
-            try:
-                dest = bundler.apply_proposal_bundle(repo_root, p_dir, proposal_id)
                 outcome = "ok"
                 result_path = str(dest)
-                detail = f"Applied '{proposal_id}' via git am --3way and archived to {dest}."
-            except bundler.BundleApplyError as exc:
-                _mark_needs_rebase(bundle_dir)
+                detail = f"Revision requested for '{proposal_id}'; archived to {dest}."
+            elif action == "dismiss":
+                dest = bundler.dismiss_proposal_bundle(
+                    p_dir,
+                    proposal_id,
+                    reason=note or "dismissed",
+                )
+                outcome = "ok"
+                result_path = str(dest)
+                detail = f"Dismissed '{proposal_id}'; archived to {dest}."
+            else:
                 outcome = "error"
-                result_path = None
-                detail = str(exc)
-        elif action == "draft_pr":
-            outcome, result_path, detail = create_draft_pr_or_fallback(
-                repo_root, p_dir, proposal_id, note=note
-            )
-        elif action == "revise":
-            dest = bundler.dismiss_proposal_bundle(
-                p_dir,
-                proposal_id,
-                reason="revision_requested",
-                revision_note=note or "Please revise per desk feedback.",
-            )
-            outcome = "ok"
-            result_path = str(dest)
-            detail = f"Revision requested for '{proposal_id}'; archived to {dest}."
-        elif action == "dismiss":
-            dest = bundler.dismiss_proposal_bundle(
-                p_dir,
-                proposal_id,
-                reason=note or "dismissed",
-            )
-            outcome = "ok"
-            result_path = str(dest)
-            detail = f"Dismissed '{proposal_id}'; archived to {dest}."
-        else:
-            outcome = "error"
-            detail = f"Unsupported action '{action}'."
-    except (bundler.BundleError, LintError, ActionError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                detail = f"Unsupported action '{action}'."
+    except (
+        bundler.BundleError,
+        BotSpecError,
+        LintError,
+        ActionError,
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        locking.LockError,
+    ) as exc:
         outcome = "error"
         result_path = None
         detail = str(exc)
 
-    _append_audit_event(
-        repo_root,
-        {
-            "timestamp": _iso_utc(now_dt),
-            "event": "confirm_action",
-            "action": action,
-            "proposal_id": proposal_id,
-            "approval_id": approval_id,
-            "repo_path": str(repo_root),
-            "outcome": outcome,
-            "path": result_path,
-            "detail": detail,
-            "note": note,
-        },
-    )
+    audit_record: dict[str, Any] = {
+        "timestamp": _iso_utc(now_dt),
+        "event": "confirm_action",
+        "action": action,
+        "proposal_id": proposal_id,
+        "approval_id": approval_id,
+        "repo_path": str(repo_root),
+        "outcome": outcome,
+        "path": result_path,
+        "detail": detail,
+        "note": note,
+    }
+    if action == "upsert_bot" and token.get("bot_name"):
+        audit_record["bot_name"] = str(token["bot_name"])
+    _append_audit_event(repo_root, audit_record)
 
     return {
         "outcome": outcome,

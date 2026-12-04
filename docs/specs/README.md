@@ -1,12 +1,12 @@
 # Better Call Bot (`BCB`) — Compiled Parent Specification Index
 
 - **Master Spec:** [SPEC.md](file:///home/ed/Dev/better-call-bot/SPEC.md)
-- **Approved Architecture Plan:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
-- **Target Baseline:** `guevae2/better-call-bot` (`main` at `a09e49a`, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
+- **Approved Architecture Plans:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md) (`v1.0.0`) & [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-async-bus-fleet-ui-20261204-1646.md) (`v1.1.0`)
+- **Current Verified Baseline:** `guevae2/better-call-bot` (`main` at `3e97e50`, `v1.0.1`, `134/134` `pytest` passing, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons)
 
 ---
 
-## Compiled Specification Matrix (Phases 1–4)
+## Compiled Specification Matrix (Phases 1–5C)
 
 | Phase | Release | Spec File | Core Modules Delivered | Requirements (P0 / P1 / P2) | Cumulative Test Gate |
 | :---: | :---: | :--- | :--- | :---: | :---: |
@@ -14,7 +14,10 @@
 | **Phase 1** | `v0.1.0` | [`docs/specs/PHASE_1_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_1_SPEC.md) | `pyproject.toml`, `storage/locking.py`, `action_gate.py`, `spec.py`, `linter.py`, `gates/{dispatch,oracle,judge,stop_policy}.py` | `10` P0, `0` P1, `0` P2 | `34 / 34` |
 | **Phase 2** | `v0.2.0` | [`docs/specs/PHASE_2_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_2_SPEC.md) | `storage/{worktree,bundler}.py`, `workers/{llm_bridge,bug_hunter,security_hunter,project_researcher,recursive_improver}.py`, `scheduler.py`, `cli.py` | `8` P0, `2` P1, `0` P2 | `68 / 68` (`+34`) |
 | **Phase 3** | `v0.3.0` | [`docs/specs/PHASE_3_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_3_SPEC.md) | `mcp_server.py`, `actions.py`, `ui/src/*` -> `static/dashboard.html`, `plugin/better-call-bot/*`, `skills/better-call-bot/SKILL.md` | `6` P0, `2` P1, `0` P2 | `96 / 96` (`+28`) |
-| **Phase 4** | `v1.0.0` | [`docs/specs/PHASE_4_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md) | `adapters/{base,ecosystem}.py`, reference `.bots/*.md` (`enabled: false`), `docs/ARCHITECTURE.md`, `.github/workflows/ci.yml` | `5` P0, `1` P1, `1` P2 | `116 / 116` (`+20`) |
+| **Phase 4** | `v1.0.0` | [`docs/specs/PHASE_4_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md) | `adapters/{base,ecosystem}.py`, reference `.bots/*.md` (`enabled: false`), `docs/ARCHITECTURE.md`, `.github/workflows/ci.yml` | `5` P0, `1` P1, `1` P2 | `116 / 116` (`+20`; `134/134` at `v1.0.1` `3e97e50`) |
+| **Phase 5A** | `v1.1.0-alpha` | [`docs/specs/PHASE_5A_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5A_SPEC.md) | `dispatcher.py`, `adapters/{base,ecosystem}.py` inbox/snapshot extensions, `cli.py` (`--task`, `--from-inbox`), `G10`–`G11` | `6` P0, `1` P1, `0` P2 | `>= 152 / 152` (`+18`) |
+| **Phase 5B** | `v1.1.0-beta` | [`docs/specs/PHASE_5B_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5B_SPEC.md) | `gates/github_trigger.py`, `scheduler.py` (`github-pr`, `github-inbox`, `antigravity-sidecar`, `windows-task`), `watcher.py`, `dispatcher.py` (`handler`/`runner`), `cli.py` (`--from-github-event`, `bcb watch`), `G12` | `4` P0, `1` P1, `0` P2 | `>= 184 / 184` (`+26`) |
+| **Phase 5C** | `v1.1.0` | [`docs/specs/PHASE_5C_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5C_SPEC.md) | `stop_policy.py` (`VALID_BOT_STAGES`), `actions.py` + `mcp_server.py` (`upsert_bot`, `update_repo_config`), animated `ui/src/*` -> `static/dashboard.html`, `G13`, `1.1.0` bump | `5` P0, `1` P1, `0` P2 | `>= 178 / 178` (`+14`) |
 
 ---
 
@@ -38,7 +41,22 @@
 ### Phase 4 (`v1.0.0`) — Optional `GoogleEcosystemAdapter` & `v1.0.0` Release Gate
 - **Spec:** [`docs/specs/PHASE_4_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md)
 - **Key Contracts:** `WorkspaceAdapter` `Protocol` with default `StandaloneAdapter` (`0` ecosystem files needed) and auto-detected `GoogleEcosystemAdapter` (`projects.json` multi-repo merge, linted `status: draft` `inbox/` publishing, user-confirmed `notebook-mcp-proxy` `stdio` staging); frozen 9-tool `ecosystem-hub-mcp` invariant; disabled-by-default reference `.bots/*.md` manifests; `.github/workflows/ci.yml`.
-- **Entry / Exit Gate:** Phase 3 green -> `0` `google.auth` imports, `ecosystem-hub-mcp` untouched -> **`116/116`** total tests passing (`test_ecosystem_adapter.py`).
+- **Entry / Exit Gate:** Phase 3 green -> `0` `google.auth` imports, `ecosystem-hub-mcp` untouched -> **`116/116`** initial tests passing (`test_ecosystem_adapter.py`; **`134/134`** cumulative at `v1.0.1` `3e97e50` baseline).
+
+### Phase 5A (`v1.1.0-alpha`) — Async Inbox Dispatcher, Single-Claim CAS Lock & `snapshot.md` Loop-Back
+- **Spec:** [`docs/specs/PHASE_5A_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5A_SPEC.md)
+- **Key Contracts:** Addressed task schema requiring both `status: approved` and `target_bot` (human/IDE plans without `target_bot` untouched); `ActionVerdict` envelope immutability (`G10` "Override Goal, Never Envelope") over `--task` & `--from-inbox`; 2-layer local `AtomicFileLock` + non-force Git fast-forward CAS single-claim lock (`G11`); `inbox/old/` receipt transitions (`claimed` -> `completed | quarantined | stuck`); loop-safe `snapshot.md` (`<= 1,500 B` section / `<= 16,384 B` total, `bot_execution_id` + `X-Bot-Execution-ID` Gate 1 drop).
+- **Entry / Exit Gate:** `v1.0.1` (`3e97e50`, `134/134`) green -> **`>= 18`** new tests in `test_inbox_dispatcher.py` -> **`>= 152/152`** cumulative tests passing.
+
+### Phase 5B (`v1.1.0-beta`) — GitHub Issue / PR Trigger Gate, `watcher.py` & Workflow Renderer
+- **Spec:** [`docs/specs/PHASE_5B_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5B_SPEC.md)
+- **Key Contracts:** Hardened `github-pr` & `github-inbox` templates (`0` `pull_request_target`, `0` `${{ ... }}` shell interpolation) plus `antigravity-sidecar` & `windows-task` renderers; dual-layer YAML + Python `gates/github_trigger.py` enforcement (`OWNER`/`COLLABORATOR`, `fork == False`, non-bot actor — `G12`); `/bcb <bot>` & `bcb:run` / `bcb:<bot>` routing; `<untrusted_github_event>` framing + secret redaction + `.github/`/`.bcb/`/`.git/`/`.env*`/`secrets/` `forbidden_paths` lock; `watcher.py` ETag `304` private-hub polling & Mode 2 opt-in `agentapi` pointer wake; shared `inbox/` `handler`/`runner` contract; Draft PR delivery (`0` auto-merge).
+- **Entry / Exit Gate:** Phase 5A (`158/158`) green -> **`>= 14`** new tests in `test_github_pr_trigger.py` + **`>= 12`** in `test_watcher_and_agentapi.py` -> **`>= 184/184`** cumulative tests passing.
+
+### Phase 5C (`v1.1.0` Release) — Stage Telemetry, Animated Fleet UI & Zero-Secret Configuration
+- **Spec:** [`docs/specs/PHASE_5C_SPEC.md`](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5C_SPEC.md)
+- **Key Contracts:** `VALID_BOT_STAGES` + `120 s` dead-lease auto-heal; pure CSS/SVG 6-node Fleet progress track (`prefers-reduced-motion`) + conditional active-only `4 s` polling within `dashboard.html <= 245,760 B` (`240 KiB` soft / `< 250 KiB` hard); exact `7`-tool MCP lock via `app_preview_action` optional `payload` (`upsert_bot` & `update_repo_config`); TOCTOU `prior_manifest_sha256` + `.bcb/spec-history/old/` archiving + `300 s` `approval_id` + zero-secret UI (`G13`); `1.1.0` release parity.
+- **Entry / Exit Gate:** Phase 5B (`>= 164`) green -> **`>= 14`** new tests in `test_fleet_ui_and_settings.py`, `node ui/build.mjs --check`, `npm --prefix ui run typecheck`, `uv sync --python 3.12 --locked --check`, `bcb doctor --repo .` -> **`>= 178/178`** cumulative tests passing.
 
 ---
 
@@ -54,6 +72,15 @@ uv run --python 3.12 pytest tests/test_locking_and_leases.py tests/test_spec_and
 # Phase 3 (v0.3.0, cumulative)
 node ui/build.mjs --check && uv run --python 3.12 pytest tests/test_locking_and_leases.py tests/test_spec_and_action_gate.py tests/test_gates_pipeline.py tests/test_worktree_and_rebase.py tests/test_workers_and_cli.py tests/test_mcp_app_and_plugin.py -v
 
-# Phase 4 / Full CI Gate (v1.0.0)
+# Phase 4 / v1.0.1 Baseline (3e97e50, 134/134)
 node ui/build.mjs --check && uv run --python 3.12 pytest -v
+
+# Phase 5A (v1.1.0-alpha, >= 152 cumulative)
+uv run --python 3.12 pytest tests/test_inbox_dispatcher.py -v && uv run --python 3.12 pytest -v
+
+# Phase 5B (v1.1.0-beta, >= 164 cumulative)
+uv run --python 3.12 pytest tests/test_github_pr_trigger.py -v && uv run --python 3.12 pytest -v
+
+# Phase 5C / v1.1.0 Release Gate (>= 178 cumulative)
+npm --prefix ui run typecheck && node ui/build.mjs --check && uv sync --python 3.12 --locked --check && uv run --python 3.12 pytest -v && uv run --python 3.12 bcb doctor --repo .
 ```

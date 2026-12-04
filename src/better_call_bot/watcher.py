@@ -1,0 +1,777 @@
+"""Zero-token ETag hub watcher and opt-in Mode 2 `agentapi new-conversation` wake bridge."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any, Literal
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+import urllib.request
+
+from better_call_bot import dispatcher
+from better_call_bot.adapters import (
+    WorkspaceTarget,
+    resolve_adapter,
+    resolve_inbox_dir,
+)
+from better_call_bot.adapters.base import (
+    _assert_contained_no_symlinks,
+    _resolve_safe_dir_path,
+    derive_repo_slug,
+    validate_slug,
+)
+from better_call_bot.storage import bundler, locking
+
+HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+MAX_POINTER_PROMPT_CHARS = 1024
+MAX_WATCH_RESPONSE_BYTES = 512 * 1024
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_POINTER_SHELL_META_RE = re.compile(r"[;|&$`<>()'\"\\!\n\r\t\x00]")
+_IGNORED_PROPOSAL_DIRS = frozenset({"applied", "old", "quarantine", "pr-drafts"})
+
+RequestFn = Callable[[str, str, dict[str, str], float], tuple[int, Mapping[str, str], bytes | str]]
+
+
+@dataclass(frozen=True)
+class ETagCheckResult:
+    """Result of a zero-token GitHub hub ETag conditional request."""
+
+    hub_repo: str
+    changed: bool
+    status_code: int
+    etag: str | None
+    private_verified: bool
+    detail: str
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so hub tokens and requests never leave `api.github.com`."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise HTTPError(req.full_url, code, f"Redirects disabled ({code})", headers, fp)
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_hub_repo(hub_repo: str) -> str:
+    if not isinstance(hub_repo, str):
+        raise ValueError("hub_repo must be a string.")
+    cleaned = hub_repo.strip()
+    if not cleaned or ".." in cleaned or not HUB_REPO_RE.match(cleaned):
+        raise ValueError(f"Invalid hub_repo '{hub_repo}'; expected 'owner/repo'.")
+    owner, name = cleaned.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"Invalid hub_repo '{hub_repo}'; expected 'owner/repo'.")
+    return cleaned
+
+
+def _validate_safe_state_file(path: Path, *, label: str) -> Path:
+    raw = str(path)
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"Invalid {label} '{path}': empty or contains null byte.")
+    if ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Invalid {label} '{path}': '..' traversal is forbidden.")
+    p = Path(raw)
+    if p.is_symlink():
+        raise ValueError(f"Invalid {label} '{path}': symlinks are forbidden.")
+    for anc in p.parents:
+        if not anc.parts or anc == Path("."):
+            continue
+        if p.is_absolute() and len(anc.parts) <= 2:
+            break
+        if anc.is_symlink():
+            raise ValueError(f"Invalid {label} '{path}': symlink ancestor '{anc}' is forbidden.")
+    return p
+
+
+def _clamp_timeout(timeout_seconds: float, *, max_seconds: float = 15.0) -> float:
+    val = float(timeout_seconds)
+    if not math.isfinite(val):
+        return float(max_seconds)
+    return max(1.0, min(float(max_seconds), val))
+
+
+def _sanitize_ascii_title(raw_title: str) -> str:
+    ascii_only = "".join(ch if (0x20 <= ord(ch) <= 0x7E) else " " for ch in raw_title)
+    collapsed = re.sub(r"\s+", " ", ascii_only).strip().lstrip("-").strip()
+    if not collapsed:
+        return "BCB Wake"
+    return collapsed[:80].rstrip() or "BCB Wake"
+
+
+def _validate_github_api_url(url: str) -> None:
+    parsed = urlparse(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in GitHub API URL '{url}': {exc}") from exc
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "api.github.com"
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"Blocked non-api.github.com HTTPS URL '{url}'.")
+
+
+def _default_github_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, dict[str, str], bytes]:
+    _validate_github_api_url(url)
+    req = urllib.request.Request(url, headers=headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_WATCH_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_WATCH_RESPONSE_BYTES:
+                raise ValueError(f"GitHub API response exceeded {MAX_WATCH_RESPONSE_BYTES} bytes.")
+            return int(resp.status), dict(resp.headers.items()), raw
+    except HTTPError as exc:
+        try:
+            raw = exc.read(MAX_WATCH_RESPONSE_BYTES + 1)
+        except OSError:
+            raw = b""
+        finally:
+            exc.close()
+        if len(raw) > MAX_WATCH_RESPONSE_BYTES:
+            raise ValueError(f"GitHub API error response exceeded {MAX_WATCH_RESPONSE_BYTES} bytes.") from exc
+        return int(exc.code), dict(exc.headers.items()) if exc.headers else {}, raw
+
+
+def _call_github_api(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    request_fn: RequestFn | None,
+) -> tuple[int, dict[str, str], bytes]:
+    _validate_github_api_url(url)
+    fn = request_fn or _default_github_request
+    status, resp_headers, raw_body = fn(method, url, dict(headers), timeout)
+    body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else bytes(raw_body)
+    if len(body_bytes) > MAX_WATCH_RESPONSE_BYTES:
+        raise ValueError(f"GitHub API response exceeded {MAX_WATCH_RESPONSE_BYTES} bytes.")
+    norm_headers = {str(k).lower(): str(v) for k, v in dict(resp_headers or {}).items()}
+    return int(status), norm_headers, body_bytes
+
+
+def _load_etag_cache_unlocked(cache_path: Path) -> dict[str, Any]:
+    if not cache_path.exists():
+        return {"version": 1, "repos": {}}
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        data = json.loads(raw) if raw.strip() else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"version": 1, "repos": {}}
+    if not isinstance(data, dict):
+        return {"version": 1, "repos": {}}
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        repos = {}
+    return {"version": 1, "repos": dict(repos)}
+
+
+def _sanitize_etag(raw_etag: Any) -> str | None:
+    if not isinstance(raw_etag, str):
+        return None
+    cleaned = raw_etag.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned):
+        return None
+    return cleaned
+
+
+def check_github_hub_etag(
+    hub_repo: str,
+    cache_path: Path,
+    *,
+    token: str | None = None,
+    allow_public_hub: bool = False,
+    request_fn: RequestFn | None = None,
+    timeout_seconds: float = 15.0,
+) -> ETagCheckResult:
+    """Check GitHub hub tree ETag (`If-None-Match`) after enforcing private-hub verification."""
+    cleaned_repo = _validate_hub_repo(hub_repo)
+    cache_p = _validate_safe_state_file(Path(cache_path), label="cache_path")
+    bounded_timeout = _clamp_timeout(timeout_seconds)
+
+    with locking.AtomicFileLock(cache_p):
+        cache_state = _load_etag_cache_unlocked(cache_p)
+        repos_map = cache_state["repos"]
+        raw_entry = repos_map.get(cleaned_repo)
+        entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+        cached_etag = _sanitize_etag(entry.get("etag"))
+        cached_private = entry.get("private_verified") is True
+
+    resolved_token = token if token is not None else ((os.environ.get("GITHUB_TOKEN") or "").strip() or None)
+    base_headers: dict[str, str] = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "better-call-bot",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if resolved_token:
+        base_headers["Authorization"] = f"Bearer {resolved_token}"
+
+    private_verified = cached_private
+    if not allow_public_hub and not private_verified:
+        repo_url = f"https://api.github.com/repos/{cleaned_repo}"
+        repo_status, _repo_headers, repo_body = _call_github_api(
+            "GET", repo_url, base_headers, bounded_timeout, request_fn
+        )
+        if repo_status != 200:
+            raise PermissionError(
+                f"Unable to verify private status for hub '{cleaned_repo}' (HTTP {repo_status}); failing closed."
+            )
+        try:
+            repo_meta = json.loads(repo_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PermissionError(
+                f"Malformed metadata verifying private status for hub '{cleaned_repo}'; failing closed."
+            ) from exc
+        if not isinstance(repo_meta, dict) or repo_meta.get("private") is not True:
+            is_priv = repo_meta.get("private") if isinstance(repo_meta, dict) else None
+            raise PermissionError(
+                f"Hub repository '{cleaned_repo}' is not private (private={is_priv!r}); "
+                "pass allow_public_hub=True only if intentionally watching a public hub."
+            )
+        private_verified = True
+
+    tree_url = f"https://api.github.com/repos/{cleaned_repo}/git/trees/main"
+    tree_headers = dict(base_headers)
+    if cached_etag is not None:
+        tree_headers["If-None-Match"] = cached_etag
+
+    tree_status, tree_headers_resp, _tree_body = _call_github_api(
+        "GET", tree_url, tree_headers, bounded_timeout, request_fn
+    )
+    resp_etag = _sanitize_etag(tree_headers_resp.get("etag"))
+
+    if tree_status == 304:
+        final_etag = resp_etag or cached_etag
+        if private_verified != cached_private or final_etag != cached_etag:
+            with locking.AtomicFileLock(cache_p):
+                state = _load_etag_cache_unlocked(cache_p)
+                state["repos"][cleaned_repo] = {
+                    "etag": final_etag,
+                    "private_verified": private_verified,
+                    "checked_at": _utc_iso(),
+                }
+                locking.atomic_write_json(cache_p, state)
+        return ETagCheckResult(
+            hub_repo=cleaned_repo,
+            changed=False,
+            status_code=304,
+            etag=final_etag,
+            private_verified=private_verified,
+            detail="304 Not Modified",
+        )
+
+    if tree_status == 200:
+        with locking.AtomicFileLock(cache_p):
+            state = _load_etag_cache_unlocked(cache_p)
+            state["repos"][cleaned_repo] = {
+                "etag": resp_etag,
+                "private_verified": private_verified,
+                "checked_at": _utc_iso(),
+            }
+            locking.atomic_write_json(cache_p, state)
+        return ETagCheckResult(
+            hub_repo=cleaned_repo,
+            changed=True,
+            status_code=200,
+            etag=resp_etag,
+            private_verified=private_verified,
+            detail="200 OK",
+        )
+
+    raise RuntimeError(f"GitHub hub ETag check for '{cleaned_repo}' failed with HTTP {tree_status}.")
+
+
+def _validate_pointer_path(raw_path: str) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("Pointer path must be a string.")
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in raw_path):
+        raise ValueError(f"Invalid pointer path '{raw_path}': only printable ASCII (0x20..0x7E) is allowed.")
+    if _POINTER_SHELL_META_RE.search(raw_path):
+        raise ValueError(f"Invalid pointer path '{raw_path}': shell metacharacters are forbidden.")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Pointer path must be non-empty.")
+    if (
+        cleaned.startswith(("-", "/", "\\"))
+        or re.match(r"^[A-Za-z]:", cleaned)
+        or ".." in cleaned.replace("\\", "/").split("/")
+        or ".." in cleaned
+    ):
+        raise ValueError(f"Invalid pointer path '{raw_path}': absolute, flag-like, or '..' paths are forbidden.")
+    return cleaned
+
+
+def build_agentapi_pointer_prompt(
+    project_slug: str,
+    pointer_paths: Sequence[str],
+    *,
+    kind: Literal["review", "inbox"] = "review",
+) -> str:
+    """Build a strictly 1-line printable ASCII pointer prompt (never embedding untrusted text)."""
+    if kind not in ("review", "inbox"):
+        raise ValueError(f"Invalid pointer prompt kind '{kind}'; expected 'review' or 'inbox'.")
+    safe_slug = validate_slug(project_slug, field_name="project_slug")
+    if isinstance(pointer_paths, (str, bytes)) or not pointer_paths:
+        raise ValueError("pointer_paths must be a non-empty sequence of relative paths.")
+
+    clean_paths = [_validate_pointer_path(p) for p in pointer_paths]
+    prefix = (
+        f"BCB Morning Review for project {safe_slug}: inspect staged paths "
+        if kind == "review"
+        else f"BCB inbox wake for project {safe_slug}: inspect queued paths "
+    )
+    suffix = "."
+
+    chosen: list[str] = []
+    overflow = False
+    for p in clean_paths:
+        candidate_list = ", ".join([*chosen, p])
+        if len(prefix) + len(candidate_list) + len(suffix) <= MAX_POINTER_PROMPT_CHARS:
+            chosen.append(p)
+        else:
+            overflow = True
+            break
+
+    if overflow:
+        while chosen and (
+            len(prefix)
+            + len(", ".join(chosen))
+            + len(f" (+{len(clean_paths) - len(chosen)} more)")
+            + len(suffix)
+            > MAX_POINTER_PROMPT_CHARS
+        ):
+            chosen.pop()
+        if chosen:
+            rem = len(clean_paths) - len(chosen)
+            prompt = f"{prefix}{', '.join(chosen)} (+{rem} more){suffix}"
+        else:
+            prompt = f"{prefix}{len(clean_paths)} paths{suffix}"
+    else:
+        prompt = f"{prefix}{', '.join(chosen)}{suffix}"
+
+    if len(prompt) > MAX_POINTER_PROMPT_CHARS or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in prompt):
+        raise ValueError("Constructed pointer prompt violated ASCII or length invariant.")
+    return prompt
+
+
+def _is_wake_deduplicated_unlocked(
+    ledger_path: Path,
+    *,
+    project_slug: str,
+    content_sha256: str,
+) -> bool:
+    if not ledger_path.exists():
+        return False
+    try:
+        lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(item, dict)
+            and item.get("project_slug") == project_slug
+            and item.get("content_sha256") == content_sha256
+            and item.get("status") == "woken"
+        ):
+            return True
+    return False
+
+
+def _resolve_agentapi_bin(agentapi_bin: str | None) -> str | None:
+    if agentapi_bin is None:
+        return shutil.which("agentapi")
+    if not isinstance(agentapi_bin, str) or not agentapi_bin.strip() or "\x00" in agentapi_bin:
+        return None
+    cleaned = agentapi_bin.strip()
+    if "/" in cleaned or "\\" in cleaned:
+        cand = Path(cleaned)
+        if cand.is_symlink() or not cand.is_file():
+            return None
+        return str(cand)
+    return shutil.which(cleaned)
+
+
+def invoke_agentapi_wake(
+    repo_root: Path,
+    pointer_paths: Sequence[str],
+    *,
+    project_slug: str,
+    content_sha256: str,
+    ledger_path: Path,
+    kind: Literal["review", "inbox"] = "review",
+    agentapi_bin: str | None = None,
+    dry_run: bool = False,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Invoke `agentapi new-conversation` once per `(project_slug, content_sha256)` with a 1-line ASCII prompt."""
+    safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
+    if not safe_repo.is_dir():
+        raise FileNotFoundError(f"Repository directory does not exist: {safe_repo}")
+    if not isinstance(content_sha256, str) or not _SHA256_HEX_RE.match(content_sha256.strip()):
+        raise ValueError(f"Invalid content_sha256 '{content_sha256}'; expected 64 hex chars.")
+    clean_sha = content_sha256.strip().lower()
+    ledger_p = _validate_safe_state_file(Path(ledger_path), label="ledger_path")
+    bounded_timeout = _clamp_timeout(timeout_seconds, max_seconds=30.0)
+
+    safe_slug = validate_slug(project_slug, field_name="project_slug")
+    prompt = build_agentapi_pointer_prompt(safe_slug, pointer_paths, kind=kind)
+    clean_paths = [_validate_pointer_path(p) for p in pointer_paths]
+    raw_title = f"BCB Morning Review: {safe_slug}" if kind == "review" else f"BCB Inbox Wake: {safe_slug}"
+    safe_ascii_title = _sanitize_ascii_title(raw_title)
+
+    with locking.AtomicFileLock(ledger_p):
+        already_woken = _is_wake_deduplicated_unlocked(
+            ledger_p, project_slug=safe_slug, content_sha256=clean_sha
+        )
+    if already_woken:
+        return {
+            "status": "deduplicated",
+            "woken": False,
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "prompt": prompt,
+        }
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "woken": False,
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "prompt": prompt,
+        }
+
+    resolved_bin = _resolve_agentapi_bin(agentapi_bin)
+    if resolved_bin is None:
+        return {
+            "status": "unavailable",
+            "woken": False,
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "detail": "agentapi binary not found.",
+        }
+
+    env = dict(os.environ)
+    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if project_id:
+        env["ANTIGRAVITY_PROJECT_ID"] = project_id
+
+    cmd = [resolved_bin, "new-conversation", "--title", safe_ascii_title, "--", prompt]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=safe_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=bounded_timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "status": "error",
+            "woken": False,
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "detail": str(exc),
+        }
+
+    if proc.returncode != 0:
+        return {
+            "status": "error",
+            "woken": False,
+            "returncode": proc.returncode,
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "detail": (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}",
+        }
+
+    locking.append_jsonl_locked(
+        ledger_p,
+        {
+            "timestamp": _utc_iso(),
+            "project_slug": safe_slug,
+            "content_sha256": clean_sha,
+            "kind": kind,
+            "pointer_paths": clean_paths,
+            "status": "woken",
+        },
+    )
+
+    return {
+        "status": "woken",
+        "woken": True,
+        "project_slug": safe_slug,
+        "content_sha256": clean_sha,
+        "prompt": prompt,
+    }
+
+
+def _discover_pending_proposals(p_dir: Path, repo_root: Path) -> list[dict[str, str]]:
+    if not p_dir.exists() and not p_dir.is_symlink():
+        return []
+    _assert_contained_no_symlinks(p_dir, repo_root, label=".bot-proposals")
+    if not p_dir.is_dir():
+        return []
+    found: list[dict[str, str]] = []
+    for entry in sorted(p_dir.iterdir(), key=lambda p: p.name):
+        if entry.name in _IGNORED_PROPOSAL_DIRS or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            pid = bundler._validate_bundle_id(entry.name, label="proposal_id")
+        except bundler.BundleError:
+            continue
+        packet_path = entry / "state-packet.v1.json"
+        if packet_path.is_symlink() or not packet_path.is_file():
+            continue
+        try:
+            packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(packet, dict):
+            continue
+        judge_path = entry / "judge.json"
+        if judge_path.is_symlink():
+            continue
+        if judge_path.is_file():
+            try:
+                judge_data = json.loads(judge_path.read_text(encoding="utf-8"))
+                if isinstance(judge_data, dict) and judge_data.get("quarantined") is True:
+                    continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        found.append(
+            {
+                "proposal_id": pid,
+                "patch_sha256": str(packet.get("patch_sha256") or ""),
+                "pointer_path": f".bot-proposals/{pid}",
+            }
+        )
+    return found
+
+
+def _select_watch_target(adapter: Any, repo_root: Path, *, hub_dir: Path | None) -> WorkspaceTarget:
+    for target in adapter.discover_workspaces():
+        if Path(os.path.realpath(target.repo_path)) == repo_root:
+            return target
+    local_eco_fn = getattr(adapter, "_discover_from_local_ecosystem_json", None)
+    if callable(local_eco_fn):
+        for target in local_eco_fn():
+            if Path(os.path.realpath(target.repo_path)) == repo_root:
+                return target
+    return WorkspaceTarget(
+        slug=derive_repo_slug(repo_root.name),
+        display_name=repo_root.name or "workspace",
+        tag="BCB",
+        repo_path=repo_root,
+        hub_dir=hub_dir,
+    )
+
+
+def _compute_watch_digest(
+    proposals: Sequence[Mapping[str, str]],
+    tasks: Sequence[dispatcher.AddressedTask],
+) -> str:
+    payload = {
+        "proposals": [
+            {"proposal_id": p["proposal_id"], "patch_sha256": p["patch_sha256"]}
+            for p in sorted(proposals, key=lambda item: item["proposal_id"])
+        ],
+        "inbox_tasks": [
+            {"task_id": t.task_id, "task_sha256": t.task_sha256}
+            for t in sorted(tasks, key=lambda item: item.task_id)
+        ],
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def run_watch_tick(
+    repo_root: Path,
+    *,
+    wake: Literal["none", "review", "ide"] = "none",
+    hub_repo: str | None = None,
+    hub_dir: Path | None = None,
+    allow_public_hub: bool = False,
+    dry_run: bool = False,
+    adapter_mode: str = "auto",
+    ledger_path: Path | None = None,
+    etag_request_fn: RequestFn | None = None,
+    agentapi_bin: str | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded watch tick with non-blocking lock, ETag 304 short-circuit, and Mode 1/2 wake."""
+    if wake not in ("none", "review", "ide"):
+        raise ValueError(f"Invalid wake mode '{wake}'; expected 'none', 'review', or 'ide'.")
+    if adapter_mode not in ("auto", "standalone", "ecosystem"):
+        raise ValueError(f"Invalid adapter_mode '{adapter_mode}'; expected 'auto', 'standalone', or 'ecosystem'.")
+
+    safe_repo = _resolve_safe_dir_path(repo_root, label="repo_root")
+    if not safe_repo.is_dir():
+        raise FileNotFoundError(f"Repository directory does not exist: {safe_repo}")
+
+    bcb_dir = safe_repo / ".bcb"
+    if bcb_dir.exists() or bcb_dir.is_symlink():
+        _assert_contained_no_symlinks(bcb_dir, safe_repo, label=".bcb")
+
+    safe_hub_dir: Path | None = None
+    if hub_dir is not None:
+        safe_hub_dir = _resolve_safe_dir_path(hub_dir, label="hub_dir")
+        if not safe_hub_dir.is_dir():
+            raise FileNotFoundError(f"Hub directory not found: {safe_hub_dir}")
+
+    watch_lock = locking.AtomicFileLock(bcb_dir / ".watch.lock", timeout_seconds=0.1)
+    try:
+        watch_lock.acquire()
+    except locking.LockTimeoutError:
+        return {
+            "status": "skipped_locked",
+            "repo_path": str(safe_repo),
+            "wake": wake,
+            "woken": False,
+            "detail": "Overlapping watch tick skipped because .watch.lock is held.",
+        }
+
+    try:
+        etag_info: dict[str, Any] | None = None
+        if hub_repo is not None and hub_repo.strip():
+            etag_res = check_github_hub_etag(
+                hub_repo,
+                bcb_dir / "etag-cache.json",
+                allow_public_hub=allow_public_hub,
+                request_fn=etag_request_fn,
+            )
+            etag_info = {
+                "hub_repo": etag_res.hub_repo,
+                "changed": etag_res.changed,
+                "status_code": etag_res.status_code,
+                "etag": etag_res.etag,
+                "private_verified": etag_res.private_verified,
+            }
+            if not etag_res.changed:
+                return {
+                    "status": "idle_not_modified",
+                    "repo_path": str(safe_repo),
+                    "wake": wake,
+                    "woken": False,
+                    "etag_check": etag_info,
+                    "proposals_pending": 0,
+                    "inbox_tasks_pending": 0,
+                }
+
+        proposals = _discover_pending_proposals(safe_repo / ".bot-proposals", safe_repo)
+        adapter = resolve_adapter(safe_repo, mode=adapter_mode)  # type: ignore[arg-type]
+        target = _select_watch_target(adapter, safe_repo, hub_dir=safe_hub_dir)
+        if adapter.name == "standalone":
+            inbox_dir = adapter.resolve_inbox_dir(target)  # type: ignore[attr-defined]
+        else:
+            inbox_dir = resolve_inbox_dir(target, hub_root=safe_hub_dir)
+        invalid_inbox_tasks: list[dict[str, str]] = []
+        tasks = dispatcher.discover_inbox_tasks(inbox_dir, invalid_tasks=invalid_inbox_tasks)
+
+        pointer_paths: list[str] = [p["pointer_path"] for p in proposals]
+        for task in tasks:
+            if task.path is not None:
+                try:
+                    rel = task.path.relative_to(safe_repo).as_posix()
+                except ValueError:
+                    rel = f"projects/{target.slug}/inbox/{task.filename}"
+                pointer_paths.append(rel)
+
+        if not pointer_paths:
+            res: dict[str, Any] = {
+                "status": "idle",
+                "repo_path": str(safe_repo),
+                "wake": wake,
+                "woken": False,
+                "proposals_pending": 0,
+                "inbox_tasks_pending": 0,
+                "invalid_inbox_tasks": invalid_inbox_tasks,
+            }
+            if etag_info is not None:
+                res["etag_check"] = etag_info
+            return res
+
+        content_sha256 = _compute_watch_digest(proposals, tasks)
+        if wake == "none":
+            res = {
+                "status": "quiet",
+                "repo_path": str(safe_repo),
+                "wake": "none",
+                "woken": False,
+                "proposals_pending": len(proposals),
+                "inbox_tasks_pending": len(tasks),
+                "invalid_inbox_tasks": invalid_inbox_tasks,
+                "pointer_paths": pointer_paths,
+                "content_sha256": content_sha256,
+            }
+            if etag_info is not None:
+                res["etag_check"] = etag_info
+            return res
+
+        wake_kind: Literal["review", "inbox"] = "review" if proposals else "inbox"
+        effective_ledger = ledger_path if ledger_path is not None else (bcb_dir / "wake-ledger.jsonl")
+        wake_result = invoke_agentapi_wake(
+            safe_repo,
+            pointer_paths,
+            project_slug=target.slug,
+            content_sha256=content_sha256,
+            ledger_path=effective_ledger,
+            kind=wake_kind,
+            agentapi_bin=agentapi_bin,
+            dry_run=dry_run,
+        )
+        res = {
+            "status": wake_result["status"],
+            "repo_path": str(safe_repo),
+            "wake": wake,
+            "woken": bool(wake_result.get("woken", False)),
+            "proposals_pending": len(proposals),
+            "inbox_tasks_pending": len(tasks),
+            "invalid_inbox_tasks": invalid_inbox_tasks,
+            "pointer_paths": pointer_paths,
+            "content_sha256": content_sha256,
+            "wake_result": wake_result,
+        }
+        if etag_info is not None:
+            res["etag_check"] = etag_info
+        return res
+    finally:
+        watch_lock.release()

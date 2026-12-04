@@ -16,6 +16,19 @@ from better_call_bot.gates.dispatch import is_bot_originated_event
 from better_call_bot.spec import BotSpec, ResourceLimits
 from better_call_bot.storage.locking import update_json_locked
 
+VALID_BOT_STAGES: tuple[str, ...] = (
+    "idle",
+    "pulling_inbox",
+    "worktree",
+    "running_tests",
+    "scoring",
+    "ready",
+    "stuck",
+)
+ACTIVE_BOT_STAGES: frozenset[str] = frozenset(
+    {"pulling_inbox", "worktree", "running_tests", "scoring"}
+)
+
 _WORKTREE_PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:/[^\n'\";:]*?)?\.bcb/worktrees/[^/\s'\";:]+/?")
 _TMP_PATH_RE = re.compile(r"(?:/private)?(?:/tmp|/var/folders/[^\s/'\";:]+/[^\s/'\";:]+/T)/[^/\s'\";:]+/?")
 _TMP_BARE_RE = re.compile(r"(?:/private)?/tmp/")
@@ -292,7 +305,7 @@ def record_ledger_run(
         else:
             next_trigger_hash = prev.get("last_trigger_hash")
 
-        bots[bot_key] = {
+        next_entry: dict[str, Any] = {
             "enabled": bool(prev.get("enabled", True)),
             "status": final_status,
             "last_run_at": iso_now,
@@ -305,7 +318,62 @@ def record_ledger_run(
             "last_failure_sig": final_failure_sig,
             "tokens_window": pruned_window,
         }
+        for stage_key in ("stage", "stage_updated_at", "active_task_id"):
+            if stage_key in prev:
+                next_entry[stage_key] = prev[stage_key]
+        bots[bot_key] = next_entry
         state["version"] = 1
         return state
 
     return update_json_locked(ledger_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+
+
+def record_bot_stage(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    stage: str,
+    active_task_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically record bot lifecycle `stage`, `stage_updated_at`, and `active_task_id` in `.bcb/bot-ledger.json`."""
+    if not isinstance(stage, str) or stage not in VALID_BOT_STAGES:
+        raise ValueError(f"Invalid bot stage '{stage}'; expected one of {VALID_BOT_STAGES}.")
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+
+    target_path = Path(ledger_path)
+    if target_path.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' must not be a symlink.")
+
+    clean_task_id: str | None = None
+    if active_task_id is not None:
+        if not isinstance(active_task_id, str) or any(
+            ch in active_task_id for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
+        ):
+            raise ValueError("active_task_id must be a single-line string or None.")
+        clean_task_id = active_task_id.strip() or None
+
+    iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _updater(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            state = {"version": 1, "bots": {}}
+        bots = state.setdefault("bots", {})
+        if not isinstance(bots, dict):
+            bots = {}
+            state["bots"] = bots
+        entry = dict(bots.get(cleaned_key) or {})
+        entry.setdefault("enabled", True)
+        entry.setdefault("status", "idle")
+        entry.setdefault("runs_today", 0)
+        entry.setdefault("last_run_at", None)
+        entry["stage"] = stage
+        entry["stage_updated_at"] = iso_now
+        entry["active_task_id"] = clean_task_id
+        bots[cleaned_key] = entry
+        state["version"] = 1
+        return state
+
+    return update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})

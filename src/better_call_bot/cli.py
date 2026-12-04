@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,16 @@ import sys
 import time
 from typing import Any, Literal
 
-from better_call_bot import __version__
-from better_call_bot.action_gate import ActionVerdict, ActionVerdictError, evaluate_action_verdict
-from better_call_bot.adapters import resolve_adapter
-from better_call_bot.gates import dispatch, stop_policy
+from better_call_bot import __version__, actions, dispatcher, watcher
+from better_call_bot.action_gate import (
+    ActionVerdict,
+    ActionVerdictError,
+    evaluate_action_verdict,
+    verify_verdict_alignment,
+)
+from better_call_bot.adapters import GoogleEcosystemAdapter, WorkspaceTarget, resolve_adapter
+from better_call_bot.adapters.base import _resolve_safe_dir_path, derive_repo_slug
+from better_call_bot.gates import dispatch, github_trigger, stop_policy
 from better_call_bot.linter import LintError
 from better_call_bot.scheduler import render_schedule
 from better_call_bot.spec import BOT_NAME_RE, BotSpec, BotSpecError, RepoConfig, load_bot_spec, load_repo_config
@@ -82,6 +89,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminal_stage(worker_status: str, escalated_status: str | None) -> str:
+    if escalated_status == "STUCK" or worker_status == "STUCK":
+        return "stuck"
+    if worker_status == "bundled":
+        return "ready"
+    return "idle"
+
+
 def _dispatch_worker(
     repo: Path,
     bcb_dir: Path,
@@ -89,29 +104,68 @@ def _dispatch_worker(
     bot_spec: BotSpec,
     verdict: ActionVerdict,
     repo_cfg: RepoConfig,
+    *,
+    task: dispatcher.AddressedTask | None = None,
+    task_messages: Sequence[Mapping[str, str]] | None = None,
+    target_files: Sequence[str] = (),
+    notes_override: str | None = None,
+    stage_fn: Callable[[str], None] | None = None,
 ) -> tuple[str, str | None, str, int]:
     """Execute the resolved worker role and return `(status, proposal_id, detail, tokens_used)`."""
-    if bot_spec.role == "project_researcher":
-        res = run_project_researcher(repo, bcb_dir, p_dir, bot_spec, verdict)
+    effective_spec = replace(bot_spec, goal=task.goal) if task is not None else bot_spec
+    task_id = task.task_id if task is not None else None
+    if notes_override is not None:
+        research_notes = notes_override
+    elif task is not None:
+        research_notes = f"Task ID: {task.task_id}\n\n{task.body}"
+    else:
+        research_notes = ""
+
+    if effective_spec.role == "project_researcher":
+        res = run_project_researcher(
+            repo,
+            bcb_dir,
+            p_dir,
+            effective_spec,
+            verdict,
+            notes=research_notes,
+            task_id=task_id,
+        )
         return res.status, res.proposal_id, res.detail, 0
 
     if verdict.resolved_mode == "semi":
-        if bot_spec.role == "bug_hunter":
-            res = run_bug_hunter(repo, bcb_dir, p_dir, bot_spec, verdict)
-        elif bot_spec.role == "security_hunter":
-            res = run_security_hunter(repo, bcb_dir, p_dir, bot_spec, verdict)
-        elif bot_spec.role == "recursive_improver":
-            res = run_recursive_improver(repo, bcb_dir, p_dir, bot_spec, verdict)
+        if effective_spec.role == "bug_hunter":
+            res = run_bug_hunter(repo, bcb_dir, p_dir, effective_spec, verdict, task_id=task_id)
+        elif effective_spec.role == "security_hunter":
+            res = run_security_hunter(repo, bcb_dir, p_dir, effective_spec, verdict, task_id=task_id)
+        elif effective_spec.role == "recursive_improver":
+            res = run_recursive_improver(repo, bcb_dir, p_dir, effective_spec, verdict, task_id=task_id)
         else:
-            res = run_project_researcher(repo, bcb_dir, p_dir, bot_spec, verdict)
+            res = run_project_researcher(
+                repo,
+                bcb_dir,
+                p_dir,
+                effective_spec,
+                verdict,
+                notes=research_notes,
+                task_id=task_id,
+            )
         return res.status, res.proposal_id, res.detail, 0
 
+    if target_files:
+        verify_verdict_alignment(verdict, target_paths=target_files, repo_root=repo)
+
     # mode: auto code-editing worker invokes bounded LLM bridge to propose worktree changes
-    messages = [
-        {"role": "system", "content": bot_spec.instructions or bot_spec.goal},
-        {"role": "user", "content": f"Goal: {bot_spec.goal}"},
-    ]
-    llm_resp = invoke_llm(verdict, bot_spec, messages)
+    if task_messages is not None:
+        messages = [{"role": str(m["role"]), "content": str(m["content"])} for m in task_messages]
+    elif task is not None:
+        messages = dispatcher.build_task_messages(bot_spec, task)
+    else:
+        messages = [
+            {"role": "system", "content": bot_spec.instructions or bot_spec.goal},
+            {"role": "user", "content": f"Goal: {bot_spec.goal}"},
+        ]
+    llm_resp = invoke_llm(verdict, effective_spec, messages)
     tokens_used = llm_resp.total_tokens
 
     def _apply_llm_patch(handle: worktree.WorktreeHandle, _attempt: int = 0) -> str:
@@ -121,7 +175,7 @@ def _dispatch_worker(
             proc = subprocess.run(
                 ["git", "apply", "--whitespace=nowarn", "-"],
                 cwd=handle.path,
-                input=content,
+                input=content + "\n",
                 capture_output=True,
                 text=True,
                 shell=False,
@@ -129,77 +183,60 @@ def _dispatch_worker(
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"git apply failed: {(proc.stderr or proc.stdout).strip()}")
-        return content[:500] or f"Executed {bot_spec.role}."
+        if stage_fn is not None:
+            stage_fn("running_tests")
+        return content[:500] or f"Executed {effective_spec.role}."
 
-    if bot_spec.role == "bug_hunter":
+    if effective_spec.role == "bug_hunter":
         res = run_bug_hunter(
             repo,
             bcb_dir,
             p_dir,
-            bot_spec,
+            effective_spec,
             verdict,
+            task_id=task_id,
             candidate_fn=_apply_llm_patch,
             test_command=repo_cfg.test_command,
             lint_command=repo_cfg.lint_command or None,
         )
-    elif bot_spec.role == "security_hunter":
+    elif effective_spec.role == "security_hunter":
         res = run_security_hunter(
             repo,
             bcb_dir,
             p_dir,
-            bot_spec,
+            effective_spec,
             verdict,
+            task_id=task_id,
             candidate_fn=_apply_llm_patch,
             test_command=repo_cfg.test_command,
             lint_command=repo_cfg.lint_command or None,
         )
-    elif bot_spec.role == "recursive_improver":
+    elif effective_spec.role == "recursive_improver":
         res = run_recursive_improver(
             repo,
             bcb_dir,
             p_dir,
-            bot_spec,
+            effective_spec,
             verdict,
+            task_id=task_id,
             candidate_fn=lambda h: _apply_llm_patch(h, 0),
             test_command=repo_cfg.test_command,
             lint_command=repo_cfg.lint_command or None,
         )
     else:
-        res = run_project_researcher(repo, bcb_dir, p_dir, bot_spec, verdict)
+        res = run_project_researcher(
+            repo,
+            bcb_dir,
+            p_dir,
+            effective_spec,
+            verdict,
+            notes=research_notes,
+            task_id=task_id,
+        )
     return res.status, res.proposal_id, res.detail, tokens_used
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    repo = Path(args.repo).resolve()
-    if not BOT_NAME_RE.match(args.bot.strip()):
-        print(f"Error: invalid bot name '{args.bot}'.", file=sys.stderr)
-        return 1
-    bcb_dir = _state_dir(repo)
-    p_dir = _proposals_dir(repo)
-    bots_dir = repo / ".bots"
-    spec_path = bots_dir / f"{args.bot.strip()}.md"
-    if not spec_path.exists():
-        print(f"Error: bot manifest not found at {spec_path}", file=sys.stderr)
-        return 1
-
-    repo_cfg = load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
-    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
-    bot_spec = load_bot_spec(spec_path, bots_dir)
-    verdict = evaluate_action_verdict(
-        bot_spec,
-        cli_mode=args.mode,
-        repo_config=repo_cfg,
-        allow_test_edit=args.allow_test_edit,
-    )
-
-    ledger_path = bcb_dir / "bot-ledger.json"
-    if ledger_path.exists():
-        ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
-    else:
-        ledger = {"version": 1, "bots": {}}
-    bot_key = f"{repo.name}::{bot_spec.name}"
-    pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, ledger)
-
+def _read_git_head_and_branch(repo: Path) -> tuple[str, str]:
     head_proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=repo,
@@ -218,23 +255,580 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     commit_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else "NO_HEAD"
     branch_name = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "main"
+    return commit_sha, branch_name
 
-    trigger_hash = dispatch.compute_trigger_hash(
-        branch_name,
-        commit_sha,
-        args.signal,
-        bot_spec.manifest_sha256,
+
+def _read_bundle_metrics(p_dir: Path, proposal_id: str | None) -> tuple[float | None, str | None, bool]:
+    """Return `(q_score, rebase_status, eligible_for_ci_draft_pr)` for a proposal bundle."""
+    if not proposal_id:
+        return None, None, False
+    bundle_dir = p_dir / proposal_id
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        return None, None, False
+    q_score: float | None = None
+    rebase_status: str | None = None
+    s_test = 0
+    promoted = False
+    packet_path = bundle_dir / "state-packet.v1.json"
+    judge_path = bundle_dir / "judge.json"
+    oracle_path = bundle_dir / "oracle.json"
+    if packet_path.is_file():
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        if isinstance(packet, dict):
+            raw_rb = packet.get("rebase_status")
+            rebase_status = str(raw_rb) if raw_rb is not None else None
+    if judge_path.is_file():
+        judge_data = json.loads(judge_path.read_text(encoding="utf-8"))
+        if isinstance(judge_data, dict):
+            if isinstance(judge_data.get("q_score"), (int, float)) and not isinstance(judge_data["q_score"], bool):
+                q_score = float(judge_data["q_score"])
+            promoted = judge_data.get("promoted") is True and judge_data.get("quarantined") is not True
+    if oracle_path.is_file():
+        oracle_data = json.loads(oracle_path.read_text(encoding="utf-8"))
+        if isinstance(oracle_data, dict) and type(oracle_data.get("s_test")) is int:
+            s_test = oracle_data["s_test"]
+    eligible = bool(promoted and s_test == 1 and q_score is not None and q_score >= 0.75)
+    return q_score, rebase_status, eligible
+
+
+def _maybe_open_ci_draft_pr(
+    repo: Path,
+    p_dir: Path,
+    proposal_id: str | None,
+    verdict: ActionVerdict,
+    worker_status: str,
+    *,
+    force_draft_pr: bool = False,
+) -> dict[str, Any] | None:
+    if not force_draft_pr and os.environ.get("GITHUB_ACTIONS") != "true":
+        return None
+    if verdict.resolved_mode != "auto" or worker_status != "bundled" or not proposal_id:
+        return None
+    _q_score, _rebase_status, eligible = _read_bundle_metrics(p_dir, proposal_id)
+    if not eligible:
+        return None
+    outcome, target_ref, detail = actions.create_draft_pr_or_fallback(repo, p_dir, proposal_id)
+    return {"outcome": outcome, "target": target_ref, "detail": detail}
+
+
+def _select_repo_target(
+    adapter: Any,
+    repo: Path,
+    *,
+    hub_dir: Path | None = None,
+) -> WorkspaceTarget:
+    targets = adapter.discover_workspaces()
+    repo_real = Path(os.path.realpath(repo))
+    for t in targets:
+        if Path(os.path.realpath(t.repo_path)) == repo_real:
+            return t
+    local_eco_fn = getattr(adapter, "_discover_from_local_ecosystem_json", None)
+    if callable(local_eco_fn):
+        local_targets = local_eco_fn()
+        for t in local_targets:
+            if Path(os.path.realpath(t.repo_path)) == repo_real:
+                return t
+    return WorkspaceTarget(
+        slug=derive_repo_slug(repo_real.name),
+        display_name=repo_real.name or "workspace",
+        tag="BCB",
+        repo_path=repo_real,
+        hub_dir=hub_dir,
+    )
+
+
+def _cmd_run_from_inbox(args: argparse.Namespace, repo: Path) -> int:
+    bcb_dir = _state_dir(repo)
+    p_dir = _proposals_dir(repo)
+    bots_dir = repo / ".bots"
+    ledger_path = bcb_dir / "bot-ledger.json"
+    repo_cfg = load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
+    adapter_mode = _resolve_cli_adapter_mode(args)
+
+    hub_dir_path: Path | None = None
+    if getattr(args, "hub_dir", None) is not None:
+        hub_dir_path = _resolve_safe_dir_path(args.hub_dir, label="hub_dir")
+        if not hub_dir_path.is_dir():
+            print(f"Error: hub directory not found at {hub_dir_path}", file=sys.stderr)
+            return 1
+
+    if hub_dir_path is not None and adapter_mode != "standalone":
+        adapter: Any = resolve_adapter(repo, mode=adapter_mode)
+        if adapter.name == "standalone":
+            adapter = GoogleEcosystemAdapter(repo, hub_dir=hub_dir_path)
+    else:
+        adapter = resolve_adapter(repo, mode=adapter_mode)
+
+    target = _select_repo_target(adapter, repo, hub_dir=hub_dir_path)
+    if adapter.name == "standalone":
+        inbox_dir = adapter.resolve_inbox_dir(target)
+        active_hub_base: Path | None = None
+    else:
+        inbox_dir = adapter.resolve_inbox_dir(target, hub_root=hub_dir_path)
+        active_hub_base = hub_dir_path or target.hub_dir or getattr(adapter, "hub_dir", None)
+        if active_hub_base is not None and not active_hub_base.is_dir():
+            active_hub_base = None
+
+    hub_git_root = (
+        active_hub_base
+        if (active_hub_base is not None and (active_hub_base / ".git").exists())
+        else None
+    )
+
+    ledger = (
+        locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        if ledger_path.exists()
+        else {"version": 1, "bots": {}}
+    )
+    ledger_bots = ledger.get("bots") if isinstance(ledger, dict) else {}
+    if not isinstance(ledger_bots, dict):
+        ledger_bots = {}
+
+    # Evaluate ActionVerdict strictly from .bots/*.md + config BEFORE scanning/validating inbox tasks.
+    bot_verdicts: dict[str, tuple[BotSpec, ActionVerdict]] = {}
+    if args.all:
+        if bots_dir.is_dir() and not bots_dir.is_symlink():
+            for md in sorted(bots_dir.glob("*.md")):
+                spec = load_bot_spec(md, bots_dir)
+                if not spec.enabled:
+                    continue
+                bot_key = f"{repo.name}::{spec.name}"
+                led_entry = ledger_bots.get(bot_key)
+                if isinstance(led_entry, dict) and led_entry.get("enabled") is False:
+                    continue
+                verdict = evaluate_action_verdict(
+                    spec,
+                    cli_mode=args.mode,
+                    repo_config=repo_cfg,
+                    allow_test_edit=args.allow_test_edit,
+                )
+                bot_verdicts[spec.name] = (spec, verdict)
+    else:
+        assert args.bot is not None
+        bot_name = args.bot.strip()
+        if not BOT_NAME_RE.match(bot_name):
+            print(f"Error: invalid bot name '{args.bot}'.", file=sys.stderr)
+            return 1
+        spec_path = bots_dir / f"{bot_name}.md"
+        if not spec_path.exists():
+            print(f"Error: bot manifest not found at {spec_path}", file=sys.stderr)
+            return 1
+        spec = load_bot_spec(spec_path, bots_dir)
+        verdict = evaluate_action_verdict(
+            spec,
+            cli_mode=args.mode,
+            repo_config=repo_cfg,
+            allow_test_edit=args.allow_test_edit,
+        )
+        bot_verdicts[spec.name] = (spec, verdict)
+
+    invalid_tasks: list[dict[str, str]] = []
+    tasks = dispatcher.discover_inbox_tasks(
+        inbox_dir,
+        target_bot=None if args.all else args.bot.strip(),
+        claim_mode=args.claim_mode,
+        ledger=ledger,
+        invalid_tasks=invalid_tasks,
+    )
+    if args.all:
+        tasks = [t for t in tasks if t.target_bot in bot_verdicts]
+
+    commit_sha, branch_name = _read_git_head_and_branch(repo)
+    max_tasks = int(args.max_tasks)
+    results: list[dict[str, Any]] = [
+        {
+            "filename": inv["filename"],
+            "dispatched": False,
+            "blocked_by": "invalid_task",
+            "error": inv["error"],
+        }
+        for inv in invalid_tasks
+    ]
+    processed = 0
+    had_fatal_error = bool(invalid_tasks)
+
+    for task in tasks:
+        if processed >= max_tasks:
+            break
+        bot_spec, verdict = bot_verdicts[task.target_bot]
+        try:
+            dispatcher.validate_task_against_verdict(task, verdict, repo)
+        except (dispatcher.TaskValidationError, ActionVerdictError, LintError) as exc:
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "dispatched": False,
+                    "blocked_by": "task_validation",
+                    "error": str(exc),
+                }
+            )
+            had_fatal_error = True
+            continue
+
+        curr_ledger = (
+            locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+            if ledger_path.exists()
+            else {"version": 1, "bots": {}}
+        )
+        bot_key = f"{repo.name}::{bot_spec.name}"
+        pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, curr_ledger)
+        trigger_hash = dispatcher.compute_task_trigger_hash(
+            branch_name, commit_sha, task, bot_spec.manifest_sha256
+        )
+        sig_for_gate1 = args.signal or task.signal
+        gate1 = dispatch.evaluate_gate1(
+            bot_key=bot_key,
+            role=bot_spec.role,
+            ledger=curr_ledger,
+            trigger_hash=trigger_hash,
+            signal_type=sig_for_gate1,
+            changed_files=task.target_files,
+            default_tier=bot_spec.model_tier,
+        )
+
+        if not pre_dec.allowed:
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "dispatched": False,
+                    "blocked_by": "pre_run_guard",
+                    "reason": pre_dec.reason,
+                }
+            )
+            if not args.all or pre_dec.status == "STUCK":
+                had_fatal_error = True
+            continue
+
+        if not gate1.should_wake:
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "dispatched": False,
+                    "blocked_by": "gate1",
+                    "reason": gate1.reason,
+                }
+            )
+            continue
+
+        if args.dry_run:
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "resolved_mode": verdict.resolved_mode,
+                    "verdict_sha256": verdict.verdict_sha256,
+                    "dry_run": True,
+                    "dispatched": False,
+                    "target_files": list(task.target_files),
+                }
+            )
+            processed += 1
+            continue
+
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="pulling_inbox",
+            active_task_id=task.task_id,
+        )
+        try:
+            claim_res = dispatcher.claim_inbox_task_atomic(
+                task,
+                inbox_dir,
+                ledger_path=ledger_path,
+                hub_git_root=hub_git_root,
+            )
+        except (dispatcher.TaskValidationError, ActionVerdictError, LintError) as exc:
+            stop_policy.record_bot_stage(ledger_path, bot_key, stage="idle", active_task_id=None)
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "claimed": False,
+                    "dispatched": False,
+                    "blocked_by": "claim_validation",
+                    "error": str(exc),
+                }
+            )
+            had_fatal_error = True
+            continue
+        if not claim_res.won:
+            stop_policy.record_bot_stage(ledger_path, bot_key, stage="idle", active_task_id=None)
+            is_benign_race = claim_res.reason.startswith("already_claimed")
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "claimed": False,
+                    "reason": claim_res.reason,
+                    "dispatched": False,
+                    "cas_retries": claim_res.cas_retries,
+                }
+            )
+            if not is_benign_race:
+                had_fatal_error = True
+                break
+            continue
+
+        processed += 1
+        assert claim_res.archived_path is not None
+        task_messages = dispatcher.build_task_messages(bot_spec, task)
+
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="worktree",
+            active_task_id=task.task_id,
+        )
+        try:
+            worker_status, prop_id, detail, tokens_used = _dispatch_worker(
+                repo,
+                bcb_dir,
+                p_dir,
+                bot_spec,
+                verdict,
+                repo_cfg,
+                task=task,
+                task_messages=task_messages,
+                target_files=task.target_files,
+                stage_fn=lambda st: stop_policy.record_bot_stage(
+                    ledger_path, bot_key, stage=st, active_task_id=task.task_id
+                ),
+            )
+        except (LLMBridgeError, RuntimeError, OSError, ValueError) as exc:
+            sig = stop_policy.compute_failure_signature(str(exc))
+            updated_ledger = stop_policy.record_ledger_run(
+                ledger_path,
+                bot_key,
+                trigger_hash=gate1.trigger_hash,
+                tokens_used=0,
+                status="error",
+                failure_sig=sig,
+            )
+            escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+            stop_policy.record_bot_stage(
+                ledger_path,
+                bot_key,
+                stage="stuck" if escalated_status == "STUCK" else "idle",
+                active_task_id=None,
+            )
+            err_receipt_status: Literal["completed", "quarantined", "stuck"] = (
+                "stuck" if escalated_status == "STUCK" else "quarantined"
+            )
+            err_worker_status = "STUCK" if escalated_status == "STUCK" else "error"
+            dispatcher.complete_claimed_task(
+                claim_res.archived_path,
+                status=err_receipt_status,
+                worker_status=err_worker_status,
+                proposal_id=None,
+                execution_id=claim_res.execution_id,
+            )
+            if adapter.name == "ecosystem" and active_hub_base is not None:
+                adapter.refresh_snapshot(
+                    target,
+                    git_sha=commit_sha,
+                    task_id=task.task_id,
+                    bot_name=bot_spec.name,
+                    worker_status=err_worker_status,
+                    proposal_id=None,
+                    execution_id=claim_res.execution_id,
+                    hub_root=active_hub_base,
+                    archived_receipt_path=claim_res.archived_path,
+                )
+            results.append(
+                {
+                    "task_id": task.task_id,
+                    "bot": bot_spec.name,
+                    "claimed": True,
+                    "execution_id": claim_res.execution_id,
+                    "dispatched": True,
+                    "worker_status": err_worker_status,
+                    "detail": str(exc),
+                }
+            )
+            had_fatal_error = True
+            continue
+
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="scoring",
+            active_task_id=task.task_id,
+        )
+        ledger_status = "ok" if worker_status in ("bundled", "draft_staged", "dropped_cosmetic") else worker_status
+        fail_sig = None if ledger_status == "ok" else stop_policy.compute_failure_signature(detail)
+        updated_ledger = stop_policy.record_ledger_run(
+            ledger_path,
+            bot_key,
+            trigger_hash=gate1.trigger_hash,
+            tokens_used=tokens_used,
+            status=ledger_status,
+            proposal_created=(worker_status == "bundled"),
+            last_proposal_id=prop_id,
+            failure_sig=fail_sig,
+        )
+        escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+        final_stage = _terminal_stage(worker_status, escalated_status)
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage=final_stage,
+            active_task_id=(prop_id or task.task_id) if final_stage == "ready" else None,
+        )
+
+        receipt_status: Literal["completed", "quarantined", "stuck"] = (
+            "stuck"
+            if (worker_status == "STUCK" or escalated_status == "STUCK")
+            else ("quarantined" if worker_status in ("quarantined", "error") else "completed")
+        )
+        dispatcher.complete_claimed_task(
+            claim_res.archived_path,
+            status=receipt_status,
+            worker_status=worker_status,
+            proposal_id=prop_id,
+            execution_id=claim_res.execution_id,
+        )
+
+        q_score, rebase_status, _eligible = _read_bundle_metrics(p_dir, prop_id)
+        snapshot_path: Path | None = None
+        if adapter.name == "ecosystem" and active_hub_base is not None:
+            snapshot_path = adapter.refresh_snapshot(
+                target,
+                git_sha=commit_sha,
+                task_id=task.task_id,
+                bot_name=bot_spec.name,
+                worker_status=worker_status,
+                proposal_id=prop_id,
+                q_score=q_score,
+                rebase_status=rebase_status,
+                execution_id=claim_res.execution_id,
+                hub_root=active_hub_base,
+                archived_receipt_path=claim_res.archived_path,
+            )
+
+        draft_pr = _maybe_open_ci_draft_pr(repo, p_dir, prop_id, verdict, worker_status)
+
+        item: dict[str, Any] = {
+            "task_id": task.task_id,
+            "bot": bot_spec.name,
+            "role": bot_spec.role,
+            "resolved_mode": verdict.resolved_mode,
+            "verdict_sha256": verdict.verdict_sha256,
+            "claimed": True,
+            "execution_id": claim_res.execution_id,
+            "archived_path": str(claim_res.archived_path),
+            "dispatched": True,
+            "worker_status": worker_status,
+            "proposal_id": prop_id,
+            "detail": detail,
+        }
+        if snapshot_path is not None:
+            item["snapshot_path"] = str(snapshot_path)
+        if draft_pr is not None:
+            item["draft_pr"] = draft_pr
+        results.append(item)
+        if ledger_status != "ok":
+            had_fatal_error = True
+
+    output = {
+        "mode": "from_inbox",
+        "adapter": adapter.name,
+        "inbox_dir": str(inbox_dir),
+        "tasks_discovered": len(tasks),
+        "tasks_processed": processed,
+        "invalid_tasks": invalid_tasks,
+        "results": results,
+    }
+    print(json.dumps(output, indent=2))
+    return 1 if had_fatal_error else 0
+
+
+def _cmd_run_from_github_event(args: argparse.Namespace, repo: Path) -> int:
+    bcb_dir = _state_dir(repo)
+    p_dir = _proposals_dir(repo)
+    bots_dir = repo / ".bots"
+    ledger_path = bcb_dir / "bot-ledger.json"
+    repo_cfg = load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
+
+    default_bot: str | None = None
+    if args.bot is not None:
+        default_bot = args.bot.strip()
+        if not BOT_NAME_RE.match(default_bot):
+            print(f"Error: invalid bot name '{args.bot}'.", file=sys.stderr)
+            return 1
+
+    raw_ev_name = getattr(args, "event_name", None)
+    if raw_ev_name is not None:
+        event_name: str | None = raw_ev_name
+    else:
+        event_name = (os.environ.get("GITHUB_EVENT_NAME") or "").strip() or None
+    trigger_event = github_trigger.parse_and_authorize_github_event(
+        Path(args.from_github_event),
+        event_name=event_name,
+        default_bot=default_bot,
+        allow_member=repo_cfg.github_allow_member,
+    )
+    if trigger_event is None:
+        print(
+            json.dumps(
+                {
+                    "mode": "from_github_event",
+                    "adapter": adapter.name,
+                    "dispatched": False,
+                    "reason": "ignored_non_command",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    spec_path = bots_dir / f"{trigger_event.target_bot}.md"
+    if not spec_path.exists():
+        print(f"Error: bot manifest not found at {spec_path}", file=sys.stderr)
+        return 1
+
+    bot_spec = load_bot_spec(spec_path, bots_dir)
+    verdict = evaluate_action_verdict(
+        bot_spec,
+        cli_mode=args.mode,
+        repo_config=repo_cfg,
+        allow_test_edit=args.allow_test_edit,
+    )
+    verdict = github_trigger.enforce_trigger_verdict_paths(verdict)
+
+    ledger = (
+        locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        if ledger_path.exists()
+        else {"version": 1, "bots": {}}
+    )
+    bot_key = f"{repo.name}::{bot_spec.name}"
+    pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, ledger)
+
+    commit_sha, branch_name = _read_git_head_and_branch(repo)
+    sig_val = args.signal or trigger_event.signal
+    trigger_hash = github_trigger.compute_github_trigger_hash(
+        branch_name, commit_sha, trigger_event, bot_spec.manifest_sha256
     )
     gate1 = dispatch.evaluate_gate1(
         bot_key=bot_key,
         role=bot_spec.role,
         ledger=ledger,
         trigger_hash=trigger_hash,
-        signal_type=args.signal,
+        signal_type=sig_val,
+        changed_files=(),
         default_tier=bot_spec.model_tier,
     )
 
     summary: dict[str, Any] = {
+        "mode": "from_github_event",
+        "event_name": trigger_event.event_name,
+        "number": trigger_event.number,
+        "actor": trigger_event.actor,
+        "author_association": trigger_event.author_association,
         "bot": bot_spec.name,
         "role": bot_spec.role,
         "adapter": adapter.name,
@@ -270,13 +864,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    trigger_messages = github_trigger.build_github_trigger_messages(bot_spec, trigger_event)
+    gh_task_id = f"gh-{trigger_event.event_name}-{trigger_event.number}"
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="worktree",
+        active_task_id=gh_task_id,
+    )
     try:
         worker_status, prop_id, detail, tokens_used = _dispatch_worker(
-            repo, bcb_dir, p_dir, bot_spec, verdict, repo_cfg
+            repo,
+            bcb_dir,
+            p_dir,
+            bot_spec,
+            verdict,
+            repo_cfg,
+            task_messages=trigger_messages,
+            notes_override=trigger_event.framed_context,
+            stage_fn=lambda st: stop_policy.record_bot_stage(
+                ledger_path, bot_key, stage=st, active_task_id=gh_task_id
+            ),
         )
     except (LLMBridgeError, RuntimeError, OSError, ValueError) as exc:
         sig = stop_policy.compute_failure_signature(str(exc))
-        stop_policy.record_ledger_run(
+        updated_ledger = stop_policy.record_ledger_run(
             ledger_path,
             bot_key,
             trigger_hash=gate1.trigger_hash,
@@ -284,15 +896,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
             status="error",
             failure_sig=sig,
         )
+        escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="stuck" if escalated_status == "STUCK" else "idle",
+            active_task_id=None,
+        )
         summary["dispatched"] = True
         summary["worker_status"] = "error"
         summary["detail"] = str(exc)
         print(json.dumps(summary, indent=2))
         return 1
 
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="scoring",
+        active_task_id=gh_task_id,
+    )
     ledger_status = "ok" if worker_status in ("bundled", "draft_staged", "dropped_cosmetic") else worker_status
     fail_sig = None if ledger_status == "ok" else stop_policy.compute_failure_signature(detail)
-    stop_policy.record_ledger_run(
+    updated_ledger = stop_policy.record_ledger_run(
         ledger_path,
         bot_key,
         trigger_hash=gate1.trigger_hash,
@@ -302,10 +927,252 @@ def _cmd_run(args: argparse.Namespace) -> int:
         last_proposal_id=prop_id,
         failure_sig=fail_sig,
     )
+    escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+    final_stage = _terminal_stage(worker_status, escalated_status)
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage=final_stage,
+        active_task_id=(prop_id or gh_task_id) if final_stage == "ready" else None,
+    )
+    draft_pr = _maybe_open_ci_draft_pr(
+        repo,
+        p_dir,
+        prop_id,
+        verdict,
+        worker_status,
+        force_draft_pr=True,
+    )
     summary["dispatched"] = True
     summary["worker_status"] = worker_status
     summary["proposal_id"] = prop_id
     summary["detail"] = detail
+    if draft_pr is not None:
+        summary["draft_pr"] = draft_pr
+    print(json.dumps(summary, indent=2))
+    return 0 if ledger_status == "ok" else 1
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "from_github_event", None) is not None:
+        if args.task is not None or args.from_inbox or args.all:
+            print("Error: --from-github-event cannot be combined with --task, --from-inbox, or --all.", file=sys.stderr)
+            return 1
+        repo = Path(args.repo).resolve()
+        return _cmd_run_from_github_event(args, repo)
+    if args.task is not None and args.from_inbox:
+        print("Error: cannot combine --task and --from-inbox.", file=sys.stderr)
+        return 1
+    if args.all and not args.from_inbox:
+        print("Error: --all requires --from-inbox.", file=sys.stderr)
+        return 1
+    if args.all and args.bot is not None:
+        print("Error: cannot specify both <bot> and --all.", file=sys.stderr)
+        return 1
+    if not args.from_inbox and args.bot is None:
+        print("Error: <bot> is required unless --from-inbox or --from-github-event is specified.", file=sys.stderr)
+        return 1
+    if not (1 <= int(args.max_tasks) <= 20):
+        print("Error: --max-tasks must be between 1 and 20.", file=sys.stderr)
+        return 1
+
+    repo = Path(args.repo).resolve()
+    if args.from_inbox:
+        return _cmd_run_from_inbox(args, repo)
+
+    assert args.bot is not None
+    if not BOT_NAME_RE.match(args.bot.strip()):
+        print(f"Error: invalid bot name '{args.bot}'.", file=sys.stderr)
+        return 1
+    bcb_dir = _state_dir(repo)
+    p_dir = _proposals_dir(repo)
+    bots_dir = repo / ".bots"
+    spec_path = bots_dir / f"{args.bot.strip()}.md"
+    if not spec_path.exists():
+        print(f"Error: bot manifest not found at {spec_path}", file=sys.stderr)
+        return 1
+
+    repo_cfg = load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
+    adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
+    bot_spec = load_bot_spec(spec_path, bots_dir)
+    # Evaluate ActionVerdict strictly from .bots/<name>.md + config BEFORE reading any task payload.
+    verdict = evaluate_action_verdict(
+        bot_spec,
+        cli_mode=args.mode,
+        repo_config=repo_cfg,
+        allow_test_edit=args.allow_test_edit,
+    )
+
+    task: dispatcher.AddressedTask | None = None
+    if args.task is not None:
+        task = dispatcher.parse_inline_or_file_task(
+            args.task,
+            repo_root=repo,
+            target_bot=bot_spec.name,
+            signal=args.signal or "manual_task",
+        )
+        dispatcher.validate_task_against_verdict(task, verdict, repo)
+
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if ledger_path.exists():
+        ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+    else:
+        ledger = {"version": 1, "bots": {}}
+    bot_key = f"{repo.name}::{bot_spec.name}"
+    pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, ledger)
+
+    commit_sha, branch_name = _read_git_head_and_branch(repo)
+    sig_val = (args.signal or task.signal) if task is not None else (args.signal or "failing_test")
+    trigger_hash = (
+        dispatcher.compute_task_trigger_hash(branch_name, commit_sha, task, bot_spec.manifest_sha256)
+        if task is not None
+        else dispatch.compute_trigger_hash(
+            branch_name,
+            commit_sha,
+            sig_val,
+            bot_spec.manifest_sha256,
+        )
+    )
+    gate1 = dispatch.evaluate_gate1(
+        bot_key=bot_key,
+        role=bot_spec.role,
+        ledger=ledger,
+        trigger_hash=trigger_hash,
+        signal_type=sig_val,
+        changed_files=task.target_files if task is not None else (),
+        default_tier=bot_spec.model_tier,
+    )
+
+    summary: dict[str, Any] = {
+        "bot": bot_spec.name,
+        "role": bot_spec.role,
+        "adapter": adapter.name,
+        "resolved_mode": verdict.resolved_mode,
+        "mode_source": verdict.mode_source,
+        "verdict_sha256": verdict.verdict_sha256,
+        "dry_run": bool(args.dry_run),
+        "pre_run_guard": {"allowed": pre_dec.allowed, "status": pre_dec.status, "reason": pre_dec.reason},
+        "gate1": {
+            "should_wake": gate1.should_wake,
+            "classification": gate1.classification,
+            "reason": gate1.reason,
+            "model_tier": gate1.model_tier,
+            "trigger_hash": gate1.trigger_hash,
+        },
+        "token_budget": bot_spec.resource_limits.max_tokens_per_execution,
+    }
+    if task is not None:
+        summary["task_id"] = task.task_id
+        summary["target_files"] = list(task.target_files)
+
+    if not pre_dec.allowed:
+        summary["dispatched"] = False
+        summary["blocked_by"] = "pre_run_guard"
+        print(json.dumps(summary, indent=2))
+        return 1
+
+    if not gate1.should_wake:
+        summary["dispatched"] = False
+        summary["blocked_by"] = "gate1"
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.dry_run:
+        summary["dispatched"] = False
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    active_task_ref = task.task_id if task is not None else bot_spec.name
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="worktree",
+        active_task_id=active_task_ref,
+    )
+    try:
+        if task is not None:
+            worker_status, prop_id, detail, tokens_used = _dispatch_worker(
+                repo,
+                bcb_dir,
+                p_dir,
+                bot_spec,
+                verdict,
+                repo_cfg,
+                task=task,
+                task_messages=dispatcher.build_task_messages(bot_spec, task),
+                target_files=task.target_files,
+                stage_fn=lambda st: stop_policy.record_bot_stage(
+                    ledger_path, bot_key, stage=st, active_task_id=active_task_ref
+                ),
+            )
+        else:
+            worker_status, prop_id, detail, tokens_used = _dispatch_worker(
+                repo,
+                bcb_dir,
+                p_dir,
+                bot_spec,
+                verdict,
+                repo_cfg,
+                stage_fn=lambda st: stop_policy.record_bot_stage(
+                    ledger_path, bot_key, stage=st, active_task_id=active_task_ref
+                ),
+            )
+    except (LLMBridgeError, RuntimeError, OSError, ValueError) as exc:
+        sig = stop_policy.compute_failure_signature(str(exc))
+        updated_ledger = stop_policy.record_ledger_run(
+            ledger_path,
+            bot_key,
+            trigger_hash=gate1.trigger_hash,
+            tokens_used=0,
+            status="error",
+            failure_sig=sig,
+        )
+        escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="stuck" if escalated_status == "STUCK" else "idle",
+            active_task_id=None,
+        )
+        summary["dispatched"] = True
+        summary["worker_status"] = "error"
+        summary["detail"] = str(exc)
+        print(json.dumps(summary, indent=2))
+        return 1
+
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="scoring",
+        active_task_id=active_task_ref,
+    )
+    ledger_status = "ok" if worker_status in ("bundled", "draft_staged", "dropped_cosmetic") else worker_status
+    fail_sig = None if ledger_status == "ok" else stop_policy.compute_failure_signature(detail)
+    updated_ledger = stop_policy.record_ledger_run(
+        ledger_path,
+        bot_key,
+        trigger_hash=gate1.trigger_hash,
+        tokens_used=tokens_used,
+        status=ledger_status,
+        proposal_created=(worker_status == "bundled"),
+        last_proposal_id=prop_id,
+        failure_sig=fail_sig,
+    )
+    escalated_status = ((updated_ledger.get("bots") or {}).get(bot_key) or {}).get("status")
+    final_stage = _terminal_stage(worker_status, escalated_status)
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage=final_stage,
+        active_task_id=(prop_id or active_task_ref) if final_stage == "ready" else None,
+    )
+    draft_pr = _maybe_open_ci_draft_pr(repo, p_dir, prop_id, verdict, worker_status)
+    summary["dispatched"] = True
+    summary["worker_status"] = worker_status
+    summary["proposal_id"] = prop_id
+    summary["detail"] = detail
+    if draft_pr is not None:
+        summary["draft_pr"] = draft_pr
     print(json.dumps(summary, indent=2))
     return 0 if ledger_status == "ok" else 1
 
@@ -319,14 +1186,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
     leases_path = bcb_dir / "leases.json"
     active_leases: list[locking.LeaseRecord] = []
     if leases_path.exists():
-        reg = locking.ProcessLeaseRegistry(leases_path)
-        now_ts = time.time()
-        active_leases = [
-            rec
-            for rec in reg.list_active()
-            if (now_ts - rec.acquired_at) <= reg.ttl_seconds
-            and locking.is_pid_alive(rec.pid, rec.process_start_time)
-        ]
+        try:
+            reg = locking.ProcessLeaseRegistry(leases_path)
+            now_ts = time.time()
+            active_leases = [
+                rec
+                for rec in reg.list_active()
+                if (now_ts - rec.acquired_at) <= reg.ttl_seconds
+                and locking.is_pid_alive(rec.pid, rec.process_start_time)
+            ]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError):
+            active_leases = []
 
     if getattr(args, "all_repos", False) and adapter.name == "ecosystem":
         agg = adapter.aggregate_state(run_conflict_tagger=False)  # type: ignore[attr-defined]
@@ -519,9 +1389,27 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         repo_path=str(Path(args.repo).resolve()),
         bot_name=args.bot,
         cron=args.cron,
+        wake=args.wake,
+        hub_repo=args.hub_repo,
     )
     print(rendered, end="")
     return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    hub_dir_path = Path(args.hub_dir) if args.hub_dir is not None else None
+    result = watcher.run_watch_tick(
+        repo,
+        wake=args.wake,
+        hub_repo=args.hub_repo,
+        hub_dir=hub_dir_path,
+        allow_public_hub=bool(args.allow_public_hub),
+        dry_run=bool(args.dry_run),
+        adapter_mode=_resolve_cli_adapter_mode(args),
+    )
+    print(json.dumps(result, indent=2))
+    return 1 if result.get("status") == "error" else 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -573,7 +1461,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     rec.pid, rec.process_start_time
                 ):
                     stale_leases += 1
-        except (OSError, json.JSONDecodeError, KeyError, ValueError, locking.LockError) as exc:
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError) as exc:
             issues.append(f"leases.json error: {exc}")
 
     worktrees_dir = bcb_dir / "worktrees"
@@ -626,13 +1514,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--repo", default=".", help="Target repository path.")
 
     p_run = sub.add_parser("run", help="Evaluate and run a declarative .bots/<name>.md worker.")
-    p_run.add_argument("bot", help="Bot name (stem of .bots/<name>.md).")
+    p_run.add_argument("bot", nargs="?", default=None, help="Bot name (stem of .bots/<name>.md).")
     p_run.add_argument("--repo", default=".")
     p_run.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_run.add_argument("--mode", choices=["semi", "auto"], default=None)
     p_run.add_argument("--dry-run", action="store_true")
-    p_run.add_argument("--signal", default="failing_test")
+    p_run.add_argument("--signal", default=None)
     p_run.add_argument("--allow-test-edit", action="store_true")
+    p_run.add_argument("--task", default=None, help="Inline task goal or @path/to/task.md override.")
+    p_run.add_argument("--from-inbox", action="store_true", help="Claim and run approved inbox tasks.")
+    p_run.add_argument("--all", action="store_true", help="Run inbox tasks across all enabled .bots/*.md specs.")
+    p_run.add_argument("--hub-dir", default=None, help="Optional Ecosystem hub root directory.")
+    p_run.add_argument("--max-tasks", type=int, default=1, help="Max inbox tasks per invocation (1..20).")
+    p_run.add_argument("--claim-mode", choices=["auto", "force-local"], default="auto")
+    p_run.add_argument("--from-github-event", default=None, help="Path to GitHub webhook event JSON.")
+    p_run.add_argument("--event-name", default=None, help="Optional GitHub event name override.")
 
     p_status = sub.add_parser("status", help="Show bot ledger, STUCK tasks, leases, and pending proposals.")
     p_status.add_argument("--repo", default=".")
@@ -655,10 +1551,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--note", default="")
 
     p_sched = sub.add_parser("schedule", help="Render non-destructive $0 timer or CI templates.")
-    p_sched.add_argument("--render", required=True, choices=["systemd", "launchd", "agy-schedule", "github-actions"])
-    p_sched.add_argument("--bot", required=True)
+    p_sched.add_argument(
+        "--render",
+        required=True,
+        choices=[
+            "systemd",
+            "launchd",
+            "agy-schedule",
+            "github-actions",
+            "github-inbox",
+            "github-pr",
+            "antigravity-sidecar",
+            "windows-task",
+        ],
+    )
+    p_sched.add_argument("--bot", default="default")
     p_sched.add_argument("--repo", default=".")
     p_sched.add_argument("--cron", default="30 1 * * *")
+    p_sched.add_argument("--wake", choices=["none", "review"], default="none")
+    p_sched.add_argument("--hub-repo", default=None)
+
+    p_watch = sub.add_parser("watch", help="Run bounded ETag hub watch tick and optional Mode 2 wake.")
+    p_watch.add_argument("--repo", default=".")
+    p_watch.add_argument("--wake", choices=["none", "review", "ide"], default="none")
+    p_watch.add_argument("--hub-repo", default=None)
+    p_watch.add_argument("--hub-dir", default=None)
+    p_watch.add_argument("--allow-public-hub", action="store_true")
+    p_watch.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    p_watch.add_argument("--dry-run", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Validate Git, locks, specs, and ToS compliance.")
     p_doc.add_argument("--repo", default=".")
@@ -682,6 +1602,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_review(args)
         if args.command == "schedule":
             return _cmd_schedule(args)
+        if args.command == "watch":
+            return _cmd_watch(args)
         if args.command == "doctor":
             return _cmd_doctor(args)
         parser.print_help()
@@ -689,6 +1611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         BotSpecError,
         ActionVerdictError,
+        github_trigger.GitHubTriggerAuthError,
         LintError,
         bundler.BundleError,
         worktree.WorktreeError,

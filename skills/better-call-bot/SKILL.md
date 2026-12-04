@@ -101,3 +101,22 @@ proposal without mutating the primary branch.
      confirmation, executing `git am --3way` (`applied/`), `gh pr create` /
      `.bcb/pr-drafts/` fallback, or `.bot-proposals/old/` zero-delete
      archiving, and appending an entry to `.bcb/audit.jsonl`.
+
+## Fleet Telemetry, `+ Add Bot` & Workspace Settings (`v1.1.0`)
+
+- **Stage Progress & Auto-Heal:** Each Fleet card displays the 6-node
+  lifecycle track (`pulling_inbox` -> `worktree` -> `running_tests` ->
+  `scoring` -> `ready`/`stuck`) with active-only `4 s` polling. Transient
+  stages without a live PID lease after `120 s` auto-heal to `idle` or `stuck`.
+- **Zero-Secret Bot & Config Authoring (`G13`):**
+  - Use **+ Add Bot** or **Configure** in the Fleet tab (`upsert_bot`) and
+    **Workspace Settings** (`update_repo_config`) via `app_preview_action` +
+    `app_confirm_action` (`300 s` `approval_id`, unified diff preview,
+    `prior_*_sha256` TOCTOU verification, `.bcb/spec-history/old/` archiving).
+  - Never include API keys, tokens, or secrets in `.bots/*.md` or
+    `.bcb/config.yaml`. Switching to `mode: auto` switches `ide` to
+    `local_http` (`127.0.0.1` / `::1`); `official_api` reads strictly from the
+    host `BCB_API_KEY` environment variable.
+- **Zero-Token Watch & Schedules:** Run `bcb watch --repo . --wake none` (or
+  `--wake review` for consolidated `agentapi` pointer wakes) and render
+  templates with `bcb schedule --render <target>`.

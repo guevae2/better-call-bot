@@ -735,3 +735,30 @@ body {
     background-position: -200% 0;
   }
 }
+
+/* Stage Track & Drawers */
+.bcb-sbox{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border-radius:7px;background:var(--bcb-bg-primary);border:1px solid var(--bcb-border-secondary)}
+.bcb-svg{width:14px;height:14px;flex-shrink:0}
+.bcb-ring{transform-origin:center;animation:bcb-pulse-ring 1.5s ease-in-out infinite}
+.bcb-stage-track{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px}
+.bcb-sn{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0}
+.bcb-sb{width:100%;height:4px;border-radius:99px;background:var(--bcb-bg-tertiary);overflow:hidden}
+.bcb-sb::after{content:"";display:block;width:100%;height:100%;background:currentColor;opacity:0}
+.bcb-sn.ok{color:var(--bcb-text-success)}
+.bcb-sn.ok .bcb-sb{background:var(--bcb-text-success)}
+.bcb-sn.act{color:var(--bcb-text-info)}
+.bcb-sn.act .bcb-sb::after{opacity:.9;animation:bcb-stage-flow 1.2s ease-in-out infinite}
+.bcb-sn.err{color:var(--bcb-text-danger)}
+.bcb-sn.err .bcb-sb{background:var(--bcb-text-danger)}
+.bcb-sl{font-size:9px;color:var(--bcb-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.bcb-sn.act .bcb-sl,.bcb-sn.ok .bcb-sl,.bcb-sn.err .bcb-sl{color:currentColor;font-weight:700}
+@keyframes bcb-pulse-ring{0%,100%{transform:scale(.92);opacity:.95}50%{transform:scale(1.16);opacity:.35}}
+@keyframes bcb-stage-flow{0%,100%{transform:translateX(-65%);opacity:.35}50%{transform:translateX(0);opacity:1}}
+@media(prefers-reduced-motion:reduce){.bcb-skeleton-line,.bcb-ring,.bcb-sn.act .bcb-sb::after{animation:none!important;transition:none!important}.bcb-sn.act .bcb-sb::after{transform:none;opacity:.9}}
+.bcb-drawer{border-color:var(--bcb-text-info)}
+.bcb-fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
+.bcb-f{display:flex;flex-direction:column;gap:3px}
+.bcb-ff{grid-column:1/-1}
+.bcb-fl{font-size:11px;font-weight:600;color:var(--bcb-text-secondary)}
+.bcb-fhw{color:var(--bcb-text-warning)}
+.bcb-ta{resize:vertical}

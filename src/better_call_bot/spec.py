@@ -128,6 +128,7 @@ class RepoConfig:
     lint_command: tuple[str, ...] = ()
     min_oracle_score: float = 0.75
     borderline_critique_enabled: bool = False
+    github_allow_member: bool = False
 
 
 @dataclass(frozen=True)
@@ -240,10 +241,36 @@ def validate_backend_config(
     _check_tos_and_oauth(combined_text, line=line, path=path)
 
     if llm_endpoint is not None:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in llm_endpoint):
+            raise BotSpecError(
+                "llm_endpoint must not contain control characters or newlines.",
+                line=line,
+                path=path,
+            )
         endpoint = llm_endpoint.strip()
         if not endpoint:
             raise BotSpecError("llm_endpoint must be non-empty when provided.", line=line, path=path)
+        if any(ch.isspace() for ch in endpoint):
+            raise BotSpecError(
+                "llm_endpoint must not contain whitespace.",
+                line=line,
+                path=path,
+            )
         parsed = urlparse(endpoint)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise BotSpecError(
+                f"llm_endpoint '{endpoint}' has an invalid port: {exc}",
+                line=line,
+                path=path,
+            ) from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise BotSpecError(
+                f"llm_endpoint '{endpoint}' port must be between 1 and 65535.",
+                line=line,
+                path=path,
+            )
         if parsed.username is not None or parsed.password is not None:
             raise BotSpecError(
                 "llm_endpoint must not embed URL userinfo credentials.",
@@ -339,6 +366,10 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
     if not isinstance(critique, bool):
         raise BotSpecError("config.judge.borderline_critique_enabled must be a boolean.", line=1, path=p)
 
+    raw_allow_member = data.get("github_allow_member", False)
+    if type(raw_allow_member) is not bool:
+        raise BotSpecError("config.github_allow_member must be a boolean.", line=1, path=p)
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
@@ -347,6 +378,7 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         lint_command=tuple(lint_cmd),
         min_oracle_score=float(min_score),
         borderline_critique_enabled=critique,
+        github_allow_member=raw_allow_member,
     )
 
 

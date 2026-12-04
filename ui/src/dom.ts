@@ -9,6 +9,7 @@ export interface ElementOptions {
   placeholder?: string;
   disabled?: boolean;
   checked?: boolean;
+  attrs?: Record<string, string | number>;
   role?: string;
   ariaLabel?: string;
   ariaSelected?: string;
@@ -41,7 +42,17 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     }
   }
 
-  if (node instanceof HTMLButtonElement || node instanceof HTMLInputElement || node instanceof HTMLSelectElement) {
+  if (opts.attrs) {
+    for (const [k, v] of Object.entries(opts.attrs)) {
+      node.setAttribute(k, String(v));
+    }
+  }
+  if (
+    node instanceof HTMLButtonElement ||
+    node instanceof HTMLInputElement ||
+    node instanceof HTMLSelectElement ||
+    node instanceof HTMLTextAreaElement
+  ) {
     if (opts.disabled !== undefined) node.disabled = opts.disabled;
   }
   if (node instanceof HTMLButtonElement || node instanceof HTMLInputElement) {
@@ -50,13 +61,16 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   if (
     node instanceof HTMLInputElement ||
     node instanceof HTMLSelectElement ||
-    node instanceof HTMLOptionElement
+    node instanceof HTMLOptionElement ||
+    node instanceof HTMLTextAreaElement
   ) {
     if (opts.value !== undefined) node.value = opts.value;
   }
-  if (node instanceof HTMLInputElement) {
+  if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
     if (opts.placeholder !== undefined) node.placeholder = opts.placeholder;
-    if (opts.checked !== undefined) node.checked = opts.checked;
+  }
+  if (node instanceof HTMLInputElement && opts.checked !== undefined) {
+    node.checked = opts.checked;
   }
 
   if (opts.onClick) {

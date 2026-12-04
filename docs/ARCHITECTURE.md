@@ -1,4 +1,4 @@
-# Better Call Bot (`BCB`) — `v1.0.0` Architecture Guide
+# Better Call Bot (`BCB`) — `v1.1.0` Architecture Guide
 
 Better Call Bot (`BCB`) is a standalone, `$0.00/mo`-capable Git repository worker engine with deterministic 3-gate governance, locked `git worktree` sandboxes, a native MCP App Morning Review UI, and an optional `GoogleEcosystemAdapter`.
 
@@ -13,10 +13,13 @@ better-call-bot/
 ├── .bots/                         # Declarative worker manifests (enabled: false by default)
 ├── .bcb/                          # Per-repo atomic state, locks, worktrees, and queues
 │   ├── config.yaml                # Optional repo defaults, worker overrides, oracle/judge settings
-│   ├── bot-ledger.json            # Per-bot status, daily caps, STUCK lock, TriggerHash history
+│   ├── bot-ledger.json            # Per-bot status, stage telemetry, daily caps, STUCK lock, TriggerHash
 │   ├── approvals.json             # Single-use 300s approval_id tokens (bound to SHA-256 digests)
 │   ├── leases.json                # ProcessLeaseRegistry (pid, process_start_time)
 │   ├── audit.jsonl                # Secret-redacted append-only action log
+│   ├── etag-cache.json            # Private-hub ETag 304 cache for bcb watch
+│   ├── wake-ledger.jsonl          # Idempotent Mode 2 agentapi wake receipts
+│   ├── spec-history/old/          # Zero-delete archive of prior .bots/*.md and config.yaml revisions
 │   ├── worktrees/<task-id>/       # Locked temporary sandboxes (mode: auto)
 │   ├── quarantine/<task-id>/      # Below-threshold (Q < 0.75) rejected runs
 │   ├── approval-queue/            # Staged status: draft proposals (mode: semi / fallback)
@@ -28,13 +31,15 @@ better-call-bot/
 │   ├── action_gate.py             # Single-authority ActionVerdict + HMAC/SHA-256 alignment check
 │   ├── spec.py                    # .bots/*.md & .bcb/config.yaml parser, 4-tier mode resolver, ToS guard
 │   ├── linter.py                  # Secret/PII scanner, banned-prose check, 200 KiB cap, archive_to_old()
-│   ├── cli.py                     # bcb CLI (init, run, status, review, schedule, doctor)
-│   ├── scheduler.py               # Non-destructive $0 template renderer (systemd, launchd, agy-schedule, github-actions)
-│   ├── mcp_server.py              # stdio FastMCP App server (bcb-mcp)
-│   ├── actions.py                 # Morning Review state, 2-step preview/confirm, audit log
+│   ├── dispatcher.py              # Async inbox task parser, 2-layer local + Git CAS claim, snapshot loop-back
+│   ├── watcher.py                 # Zero-token ETag hub watcher & opt-in Mode 2 agentapi wake bridge
+│   ├── cli.py                     # bcb CLI (init, run, status, review, schedule, watch, doctor)
+│   ├── scheduler.py               # Non-destructive $0 templates (systemd, launchd, agy-schedule, GHA, sidecar, windows-task)
+│   ├── mcp_server.py              # stdio FastMCP App server (bcb-mcp, locked at 7 tools)
+│   ├── actions.py                 # Morning Review state, stage auto-heal, 2-step preview/confirm, upsert_bot/update_repo_config
 │   ├── static/dashboard.html      # Pre-built single-file UI (< 250 KiB)
 │   ├── storage/                   # locking.py, worktree.py, bundler.py
-│   ├── gates/                     # dispatch.py, oracle.py, judge.py, stop_policy.py
+│   ├── gates/                     # dispatch.py, oracle.py, judge.py, stop_policy.py, github_trigger.py
 │   ├── workers/                   # llm_bridge.py, base.py, bug_hunter.py, security_hunter.py, project_researcher.py, recursive_improver.py
 │   └── adapters/                  # base.py (WorkspaceAdapter + StandaloneAdapter), ecosystem.py (GoogleEcosystemAdapter)
 ├── plugin/better-call-bot/        # Portable Antigravity plugin bundle (10-key plugin.json + bin/bcb-mcp)
@@ -97,8 +102,9 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
   - `app_toggle_bot`
   - `app_save_ui_state`
   - `app_get_audit_log` (capped at `<= 200` rows)
-- **Sandbox & Integrity:** `ui/build.mjs` compiles `ui/src/*` into a self-contained `static/dashboard.html` (`< 250 KiB`, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, and host-capability gating (`app.getHostCapabilities()`). `MERGE_READY` renders only when `oracle.json` (`s_test == 1`) matches `patch_sha256` and `verdict_sha256`.
-- **2-Step Tokenized Mutations (`actions.py`):** `app_preview_action` runs dry-run validation, binds `patch_sha256` and `verdict_sha256`, and mints a single-use `300 s` `approval_id` in `.bcb/approvals.json` under `AtomicFileLock`. `app_confirm_action(approval_id)` atomically consumes the token, verifies no TOCTOU drift, executes `git am --3way` / `gh pr create --draft` (or `.bcb/pr-drafts/` fallback) / `old/` archive, and logs to `.bcb/audit.jsonl`.
+- **Sandbox & Integrity:** `ui/build.mjs` compiles `ui/src/*` into a self-contained `static/dashboard.html` (`< 250 KiB`, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, `prefers-reduced-motion` CSS transitions, active-only `4 s` Fleet polling (`run_conflict_tagger=False`), and host-capability gating (`app.getHostCapabilities()`). `MERGE_READY` renders only when `oracle.json` (`s_test == 1`) matches `patch_sha256` and `verdict_sha256`.
+- **Stage Telemetry & Auto-Heal (`stop_policy.py`, `actions.py`):** `record_bot_stage()` atomically records `VALID_BOT_STAGES` (`idle`, `pulling_inbox`, `worktree`, `running_tests`, `scoring`, `ready`, `stuck`), `stage_updated_at`, and `active_task_id` in `.bcb/bot-ledger.json`. `_scan_bots_and_exceptions()` checks `ProcessLeaseRegistry` and auto-heals any transient stage without a live PID lease and `age > 120 s` to `stuck` or `idle`.
+- **2-Step Tokenized Mutations (`actions.py`):** `app_preview_action` runs dry-run validation, binds `patch_sha256`/`verdict_sha256` (or `prior_manifest_sha256`/`prior_config_sha256` for `upsert_bot` and `update_repo_config`), and mints a single-use `300 s` `approval_id` in `.bcb/approvals.json` under `AtomicFileLock`. `app_confirm_action(approval_id)` atomically consumes the token, verifies no TOCTOU drift, executes `git am --3way` / `gh pr create --draft` (or `.bcb/pr-drafts/` fallback) / `old/` archive / `.bcb/spec-history/old/` zero-delete config archival, and logs to `.bcb/audit.jsonl`. Zero credential fields exist anywhere in UI payloads (`G13`).
 
 ---
 
@@ -114,7 +120,7 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 
 ---
 
-## 7. Security Matrix (`G1`–`G9`)
+## 7. Security Matrix (`G1`–`G13`)
 
 | ID | Guardrail | Enforcement Mechanism |
 | :--- | :--- | :--- |
@@ -127,6 +133,10 @@ Execution mode (`semi` vs `auto`) is resolved once by `spec.resolve_mode()` in s
 | **G7** | Secret/prose lint & zero-delete | `linter.py` blocks secrets/PII/banned prose before writes, redacts audit logs, and archives superseded files to `old/`. |
 | **G8** | SSRF & loopback enforcement | `local_http` restricted to `127.0.0.1`/`::1`/`localhost` with DNS-pinning; `fetch_https_doc_safe` blocks RFC1918/CGNAT/link-local/cross-scheme redirects. |
 | **G9** | Compute & OAuth ToS blocks | `spec.py` fails closed on interactive cloud notebooks, tunnel domains (`ngrok`, `trycloudflare`), and consumer OAuth credential paths. |
+| **G10** | Task envelope immutability | Addressed `--task` / `inbox/` payloads may narrow `goal`/`target_files` only; `ActionVerdict` stays locked to `.bots/*.md` + `.bcb/config.yaml`. |
+| **G11** | Single-claim CAS lock | `claim_inbox_task_atomic()` combines intra-host `AtomicFileLock` with non-force bare-remote Git fast-forward CAS (`0` duplicate runs). |
+| **G12** | GitHub trigger & sidecar lock | `gates/github_trigger.py` restricts triggers to `OWNER`/`COLLABORATOR` same-repo non-bot events (`0` `pull_request_target`, `0` `${{` in `run:`). |
+| **G13** | Zero-secret UI config & TOCTOU | `upsert_bot` / `update_repo_config` forbid credential keys, bind `prior_*_sha256` against TOCTOU, and archive to `.bcb/spec-history/old/`. |
 
 ---
 
