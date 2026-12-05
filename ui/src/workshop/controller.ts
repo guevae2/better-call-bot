@@ -5,13 +5,12 @@ import {
   LOGICAL_H,
   LOGICAL_W,
   STATIONS,
-  computeIntegerScale,
   getClickableStations,
   getStationDef,
   gridToScreen,
 } from "./geometry.ts";
 import { hitTestWorkshop } from "./hitTest.ts";
-import { renderWorkshopFrame } from "./renderer.ts";
+import { HD_H, HD_SCALE, HD_W, renderWorkshopFrame, resolveBotAppearance } from "./renderer.ts";
 import { getStationWorkerCounts } from "./router.ts";
 import { SpriteCache } from "./sprites.ts";
 import type {
@@ -19,11 +18,21 @@ import type {
   MotionMode,
   StationId,
   ThemeMode,
+  WorkshopThemeId,
   WorkshopWorkerState,
 } from "./types.ts";
 
+const THEME_OPTIONS: ReadonlyArray<{ id: WorkshopThemeId; label: string; title: string }> = [
+  { id: "studio", label: "Studio", title: "Architectural Studio" },
+  { id: "skyship", label: "Skyship", title: "Skyship Deck" },
+  { id: "island", label: "Island", title: "Painted Island" },
+  { id: "cyber", label: "Cyber", title: "Cyber Command" },
+];
+
 export interface WorkshopControllerOptions {
   initialTheme?: ThemeMode;
+  initialWorkshopTheme?: WorkshopThemeId;
+  onWorkshopThemeChange?: (theme: WorkshopThemeId) => void;
   onOpenMorningReview: () => void;
   onOpenFleet: () => void;
   onAddBotInFleet: () => void;
@@ -41,6 +50,7 @@ export interface WorkshopController {
   setVisible(visible: boolean): void;
   setHidden(hidden: boolean): void;
   setTheme(theme: ThemeMode): void;
+  setWorkshopTheme(theme: WorkshopThemeId): void;
   dispose(): void;
 }
 
@@ -65,16 +75,17 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let lastPointerClient: { clientX: number; clientY: number } | null = null;
   let lastInspectorKey = "";
   let lastLegendKey = "";
+  let currentDpr = 0;
 
   const canvas = el("canvas", {
     className: "bcb-workshop-canvas",
-    ariaLabel: "2D pixel workshop floor",
-    attrs: { width: LOGICAL_W, height: LOGICAL_H, tabindex: "0" },
+    ariaLabel: "2.5D Isometric Workshop Floor",
+    attrs: { width: HD_W, height: HD_H, tabindex: "0" },
   });
-  canvas.style.imageRendering = "pixelated";
 
+  const calloutsEl = el("div", { className: "bcb-workshop-callouts" });
   const tooltipEl = el("div", { className: "bcb-workshop-tooltip", attrs: { hidden: "hidden" } });
-  const stageEl = el("div", { className: "bcb-workshop-stage" }, canvas, tooltipEl);
+  const stageEl = el("div", { className: "bcb-workshop-stage" }, canvas, calloutsEl, tooltipEl);
   const emptyCtaEl = el("div", {
     className: "bcb-workshop-empty-cta",
     attrs: { hidden: "hidden" },
@@ -91,6 +102,32 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     type: "button",
     className: "bcb-btn bcb-btn-sm",
   });
+  const themeButtons = new Map<WorkshopThemeId, HTMLButtonElement>();
+  const themeGroupEl = el(
+    "div",
+    {
+      className: "bcb-workshop-theme-group",
+      attrs: { role: "group", "aria-label": "Workshop world theme" },
+    },
+    ...THEME_OPTIONS.map((opt) => {
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: "bcb-workshop-theme-btn",
+          dataset: { workshopTheme: opt.id },
+          attrs: { title: opt.title, "aria-pressed": "false" },
+          onClick: () => {
+            engine.setWorkshopTheme(opt.id);
+            opts.onWorkshopThemeChange?.(opt.id);
+          },
+        },
+        opt.label,
+      );
+      themeButtons.set(opt.id, btn);
+      return btn;
+    }),
+  );
   const legendBarEl = el("div", { className: "bcb-workshop-legend" });
   const inspectorEl = el("aside", {
     className: "bcb-workshop-inspector",
@@ -106,7 +143,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       el("strong", {}, "Workshop Floor"),
       statusPillEl,
     ),
-    el("div", { className: "bcb-workshop-toolbar-right" }, motionBtnEl),
+    el("div", { className: "bcb-workshop-toolbar-right" }, themeGroupEl, motionBtnEl),
   );
 
   const stageWrapEl = el(
@@ -118,18 +155,20 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
 
   const rootEl = el(
     "section",
-    { className: "bcb-workshop-shell", ariaLabel: "Pixel Workshop" },
+    { className: "bcb-workshop-shell", ariaLabel: "2.5D Isometric Workshop" },
     toolbarEl,
     legendBarEl,
     stageWrapEl,
   );
 
   function updateCanvasScale(): void {
-    const outerW = canvasFrameEl.clientWidth || rootEl.clientWidth || (LOGICAL_W + 22);
-    const innerAvail = Math.max(0, outerW - 22);
-    const scale = computeIntegerScale(innerAvail);
-    canvas.style.width = `${LOGICAL_W * scale}px`;
-    canvas.style.height = "auto";
+    const rawDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
+    const dpr = Math.min(2.5, Math.max(1, rawDpr));
+    if (dpr !== currentDpr || canvas.width !== Math.round(HD_W * dpr)) {
+      currentDpr = dpr;
+      canvas.width = Math.round(HD_W * dpr);
+      canvas.height = Math.round(HD_H * dpr);
+    }
   }
 
   function updateStatusAndControls(snap: EngineSnapshot): void {
@@ -138,6 +177,12 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       motionBtnEl.textContent = modeLabel;
     }
     motionBtnEl.setAttribute("aria-pressed", snap.motionMode === "static" ? "true" : "false");
+
+    for (const [id, btn] of themeButtons.entries()) {
+      const act = id === snap.workshopTheme;
+      btn.classList.toggle("is-active", act);
+      btn.setAttribute("aria-pressed", act ? "true" : "false");
+    }
 
     let pillText: string;
     let pillCls: string;
@@ -372,6 +417,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
 
     const activeWorkers = snap.workers.filter((w) => w.walkProgress < 1 || w.station !== "waiting_couch").length;
+    const themeTitle = THEME_OPTIONS.find((t) => t.id === snap.workshopTheme)?.title ?? "Architectural Studio";
     return el(
       "div",
       { className: "bcb-workshop-inspector-body" },
@@ -384,6 +430,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       el(
         "div",
         { className: "bcb-workshop-kv" },
+        el("span", { className: "bcb-fl" }, "World"),
+        el("span", {}, themeTitle),
         el("span", { className: "bcb-fl" }, "Bots"),
         el("span", {}, `${snap.workers.length} total (${activeWorkers} active)`),
         el("span", { className: "bcb-fl" }, "Proposals"),
@@ -425,7 +473,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const dataSig = snap.workers
       .map((w) => `${w.id}:${w.station}:${w.stage}:${w.status}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}`)
       .join("|");
-    const fullKey = `${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
+    const fullKey = `${snap.workshopTheme}::${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
     if (fullKey === lastInspectorKey) return;
     lastInspectorKey = fullKey;
 
@@ -506,6 +554,46 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     tooltipEl.style.top = `${clampedY}px`;
   }
 
+  function updateDomCallouts(snap: EngineSnapshot): void {
+    const placed: Array<{ cx: number; cy: number }> = [];
+    const pills: HTMLElement[] = [];
+
+    for (const w of snap.workers) {
+      const isStuck = w.stage === "stuck" || w.status.toUpperCase() === "STUCK" || Boolean(w.blockedReason);
+      const isSel = snap.selectedTarget?.kind === "worker" && snap.selectedTarget.workerId === w.id;
+      const msg = w.bubbleText || (isStuck ? "STUCK!" : isSel ? w.stage : null);
+      if (!msg) continue;
+
+      const pos = gridToScreen(w.x, w.y);
+      let cx = Math.max(105, Math.min(HD_W - 105, pos.sx * HD_SCALE));
+      let cy = Math.max(54, Math.min(HD_H - 42, pos.sy * HD_SCALE - 46));
+      for (const prev of placed) {
+        if (Math.abs(cx - prev.cx) < 175 && Math.abs(cy - prev.cy) < 34) {
+          cy = Math.max(52, prev.cy - 34);
+        }
+      }
+      placed.push({ cx, cy });
+
+      const prof = resolveBotAppearance(w);
+      const pill = el(
+        "div",
+        {
+          className: `bcb-workshop-callout${isStuck ? " is-alert" : ""}`,
+        },
+        el("span", {
+          className: "bcb-workshop-callout-dot",
+          attrs: { style: `background:${isStuck ? "#f43f5e" : prof.accent}` },
+        }),
+        el("span", { className: "bcb-workshop-callout-name" }, w.name),
+        el("span", {}, msg),
+      );
+      pill.style.left = `${((cx / HD_W) * 100).toFixed(2)}%`;
+      pill.style.top = `${((cy / HD_H) * 100).toFixed(2)}%`;
+      pills.push(pill);
+    }
+    calloutsEl.replaceChildren(...pills);
+  }
+
   function handleRender(snap: EngineSnapshot): void {
     if (lastPointerClient && snap.hasActiveWalk) {
       const pt = toLogicalCoords(lastPointerClient);
@@ -515,22 +603,28 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         engine.setHoveredTarget(refreshed);
       }
     }
+    updateCanvasScale();
     const latestSnap = engine.getSnapshot();
     const ctx = canvas.getContext("2d");
     if (ctx) {
+      const dpr = currentDpr || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       renderWorkshopFrame(
         ctx,
         {
           workers: latestSnap.workers,
           theme: latestSnap.theme,
+          workshopTheme: latestSnap.workshopTheme,
           idleTick: latestSnap.idleTick,
           stuckCount: latestSnap.stuckCount,
           selectedTarget: latestSnap.selectedTarget,
           hoveredTarget: latestSnap.hoveredTarget,
+          omitBubbles: true,
         },
         spriteCache,
       );
     }
+    updateDomCallouts(latestSnap);
     updateStatusAndControls(latestSnap);
     updateLegend(latestSnap);
     updateEmptyCta(latestSnap);
@@ -545,6 +639,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   const engine = new WorkshopEngine(handleRender);
   engine.setMotionMode(detectInitialMotionMode());
   if (opts.initialTheme) engine.setTheme(opts.initialTheme);
+  if (opts.initialWorkshopTheme) engine.setWorkshopTheme(opts.initialWorkshopTheme);
 
   function toLogicalCoords(ev: { clientX: number; clientY: number }): { sx: number; sy: number } | null {
     const rect = canvas.getBoundingClientRect();
@@ -581,6 +676,12 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   canvas.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       engine.setSelectedTarget(null);
+    } else if (ev.key === "t" || ev.key === "T") {
+      const cur = engine.getSnapshot().workshopTheme;
+      const idx = THEME_OPTIONS.findIndex((o) => o.id === cur);
+      const next = THEME_OPTIONS[(idx + 1) % THEME_OPTIONS.length].id;
+      engine.setWorkshopTheme(next);
+      opts.onWorkshopThemeChange?.(next);
     }
   });
 
@@ -642,6 +743,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     },
     setTheme(theme: ThemeMode): void {
       engine.setTheme(theme);
+    },
+    setWorkshopTheme(theme: WorkshopThemeId): void {
+      engine.setWorkshopTheme(theme);
     },
     dispose(): void {
       engine.dispose();

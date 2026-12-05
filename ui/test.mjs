@@ -22,7 +22,7 @@ import {
 } from "./src/workshop/geometry.ts";
 import { hitTestWorkshop } from "./src/workshop/hitTest.ts";
 import { DARK_PALETTE, LIGHT_PALETTE } from "./src/workshop/palettes.ts";
-import { buildRenderPassItems } from "./src/workshop/renderer.ts";
+import { buildRenderPassItems, resolveBotAppearance } from "./src/workshop/renderer.ts";
 import {
   BUBBLE_DURATION_MS,
   WALK_DURATION_MS,
@@ -40,6 +40,7 @@ import {
   decodeRleSprite,
   encodeRleSprite,
 } from "./src/workshop/sprites.ts";
+import { VALID_WORKSHOP_THEMES } from "./src/workshop/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -423,4 +424,67 @@ test("FR-P7-01 & FR-P7-09: UI integration markers and security scan compliance",
   assert.ok(appTs.includes('dataset: { tab: t.id }'));
   assert.ok(appTs.includes('normalizeTab(s.uiState.active_tab)') && appTs.includes(': "morning_review"'));
   assert.ok(appTs.includes('activeTab === "fleet" || activeTab === "workshop"'));
+});
+
+test("4-theme switcher preserves active walkProgress and newly added custom bots get deterministic procedural rigs", () => {
+  assert.deepEqual(VALID_WORKSHOP_THEMES, ["studio", "skyship", "island", "cyber"]);
+
+  const engine = new WorkshopEngine(() => {}, {
+    requestFrame: () => 1,
+    cancelFrame: () => {},
+    now: () => 1000,
+  });
+  const customBots = [
+    { bot_key: "sec-1", name: "sec-1", role: "security_hunter", enabled: true, status: "active", stage: "pulling_inbox", runs_today: 1, last_run_at: null },
+    { bot_key: "fix-1", name: "fix-1", role: "bug_hunter", enabled: true, status: "active", stage: "worktree", runs_today: 1, last_run_at: null },
+    { bot_key: "test-1", name: "test-1", role: "recursive_improver", enabled: true, status: "active", stage: "running_tests", runs_today: 1, last_run_at: null },
+    { bot_key: "rev-1", name: "rev-1", role: "project_researcher", enabled: true, status: "active", stage: "scoring", runs_today: 1, last_run_at: null },
+    { bot_key: "custom-docs-bot", name: "custom-docs-bot", role: "custom", enabled: true, status: "active", stage: "worktree", runs_today: 0, last_run_at: null },
+    { bot_key: "perf-profiler", name: "perf-profiler", role: "custom_profiler", enabled: true, status: "active", stage: "ready", runs_today: 2, last_run_at: null },
+  ];
+
+  // Start mid-walk in visible mode and switch across all 4 themes
+  engine.setVisible(true);
+  engine.syncBots([customBots[1]]);
+  engine.syncBots([{ ...customBots[1], stage: "scoring", status: "active" }]);
+  stepWorkers(engine.getSnapshot().workers, WALK_DURATION_MS / 2);
+  const midWalk = engine.getSnapshot().workers[0].walkProgress;
+  assert.ok(midWalk > 0 && midWalk < 1);
+
+  for (const themeId of VALID_WORKSHOP_THEMES) {
+    engine.setWorkshopTheme(themeId);
+    assert.equal(engine.getSnapshot().workshopTheme, themeId);
+    assert.equal(engine.getSnapshot().workers[0].walkProgress, midWalk);
+  }
+
+  // Newly added 5th & 6th bots spawn cleanly with deterministic unique accents and non-overlapping slots
+  const workers = syncWorkersSnapshot([], customBots);
+  assert.equal(workers.length, 6);
+  const wDoc = workers.find((w) => w.id === "custom-docs-bot");
+  const wPerf = workers.find((w) => w.id === "perf-profiler");
+  assert.ok(wDoc && wPerf);
+  assert.equal(wDoc.station, "work_terminal");
+  assert.equal(wPerf.station, "ready_shelf");
+
+  const docAppearanceA = resolveBotAppearance(wDoc);
+  const docAppearanceB = resolveBotAppearance(wDoc);
+  const perfAppearance = resolveBotAppearance(wPerf);
+  assert.deepEqual(docAppearanceA, docAppearanceB);
+  assert.equal(docAppearanceA.isCustomAccent, true);
+  assert.equal(docAppearanceA.gear, "halo");
+  assert.equal(perfAppearance.isCustomAccent, true);
+  assert.equal(perfAppearance.gear, "fin");
+
+  // Built-in canonical roles keep canonical non-custom accents
+  const fixWorker = workers.find((w) => w.id === "fix-1");
+  assert.ok(fixWorker);
+  assert.equal(resolveBotAppearance(fixWorker).isCustomAccent, false);
+  assert.equal(resolveBotAppearance(fixWorker).gear, "lamp");
+
+  // Pairwise slot separation at work_terminal (fix-1 + custom-docs-bot) >= 7.8px logical
+  const workWorkers = workers.filter((w) => w.station === "work_terminal");
+  assert.equal(workWorkers.length, 2);
+  const pA = gridToScreen(workWorkers[0].x, workWorkers[0].y);
+  const pB = gridToScreen(workWorkers[1].x, workWorkers[1].y);
+  assert.ok(Math.hypot(pA.sx - pB.sx, pA.sy - pB.sy) >= 7.8);
 });

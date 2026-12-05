@@ -309,6 +309,7 @@ def test_host_capabilities_ui_state_persistence_atomic(tmp_path: Path, monkeypat
         "active_tab": "fleet",
         "expanded_id": "prop-001",
         "filter_role": "security_hunter",
+        "workshop_theme": "studio",
     }
 
     with pytest.raises(ValueError, match="active_tab"):

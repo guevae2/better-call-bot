@@ -156,6 +156,7 @@ def app_save_ui_state(
     selected_repo: str | None = None,
     expanded_id: str | None = None,
     filter_role: str = "all",
+    workshop_theme: str = "studio",
 ) -> dict[str, Any]:
     """APP_ONLY: Persist UI preferences atomically across reloads."""
     return actions.save_ui_state(
@@ -163,6 +164,7 @@ def app_save_ui_state(
         selected_repo=selected_repo,
         expanded_id=expanded_id,
         filter_role=filter_role,
+        workshop_theme=workshop_theme,
     )
 
 

@@ -69,6 +69,7 @@ export class BoundedToolClient {
         selected_repo: snapshot.selected_repo,
         expanded_id: snapshot.expanded_id,
         filter_role: snapshot.filter_role,
+        workshop_theme: snapshot.workshop_theme ?? "studio",
       }).catch(() => {
         // Non-fatal: UI state persistence should never block interactive controls.
       });

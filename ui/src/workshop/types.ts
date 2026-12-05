@@ -14,6 +14,23 @@ export type MotionMode = "auto" | "static";
 
 export type ThemeMode = "dark" | "light";
 
+export type WorkshopThemeId = "studio" | "skyship" | "island" | "cyber";
+
+export const VALID_WORKSHOP_THEMES: readonly WorkshopThemeId[] = [
+  "studio",
+  "skyship",
+  "island",
+  "cyber",
+];
+
+export interface BotVisualProfile {
+  accent: string;
+  accentDark: string;
+  eyeCol: string;
+  gear: "dish" | "lamp" | "coils" | "halo" | "fin";
+  isCustomAccent: boolean;
+}
+
 export interface WorkshopWorkerState {
   id: string;
   name: string;

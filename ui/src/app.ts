@@ -19,7 +19,7 @@ import {
 import { BoundedToolClient } from "./rpc";
 import "./styles.css";
 import { createWorkshopController } from "./workshop/controller";
-import type { ThemeMode } from "./workshop/types";
+import type { ThemeMode, WorkshopThemeId } from "./workshop/types";
 import type {
   ActiveDrawer,
   AuditLogEntry,
@@ -119,6 +119,12 @@ function normalizeTab(raw: unknown): DashboardTab {
   return typeof raw === "string" && (VALID_TABS as readonly string[]).includes(raw)
     ? (raw as DashboardTab)
     : "morning_review";
+}
+
+function normalizeWorkshopTheme(raw: unknown): WorkshopThemeId {
+  return raw === "studio" || raw === "skyship" || raw === "island" || raw === "cyber"
+    ? raw
+    : "studio";
 }
 
 function isVerifiedMergeReady(p: ProposalItem): boolean {
@@ -608,6 +614,11 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   const workshop = createWorkshopController({
     initialTheme: readThemeMode(),
+    initialWorkshopTheme: "studio",
+    onWorkshopThemeChange: (nextTheme) => {
+      s.uiState.workshop_theme = nextTheme;
+      persistUiState(true);
+    },
     onOpenMorningReview: () => switchTab("morning_review"),
     onOpenFleet: () => switchTab("fleet"),
     onAddBotInFleet: () => {
@@ -634,6 +645,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       active_tab: "morning_review",
       expanded_id: null,
       filter_role: "all",
+      workshop_theme: "studio",
     },
     capabilities: {
       hasMessage: false,
@@ -823,6 +835,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
         if (!isRefresh) {
           const serverUi = payload.ui_state;
+          const nextWorkshopTheme = normalizeWorkshopTheme(serverUi?.workshop_theme);
           s.uiState = {
             selected_repo: explicitRepo
               ? s.repoPath || explicitRepo
@@ -830,8 +843,10 @@ async function startDashboard(root: HTMLElement): Promise<void> {
             active_tab: explicitTab ?? normalizeTab(serverUi?.active_tab),
             expanded_id: serverUi?.expanded_id ?? null,
             filter_role: serverUi?.filter_role || "all",
+            workshop_theme: nextWorkshopTheme,
           };
           s.uiState.filter_role = effectiveFilterRole();
+          workshop.setWorkshopTheme(nextWorkshopTheme);
           if (explicitRepo || explicitTab) persistUiState(true);
         }
         if (s.uiState.active_tab === "history") void loadAuditLog(true);

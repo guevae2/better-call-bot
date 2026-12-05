@@ -54,6 +54,7 @@ VALID_ACTIONS = frozenset(
     {"apply", "draft_pr", "revise", "dismiss", "upsert_bot", "update_repo_config"}
 )
 VALID_TABS = frozenset({"morning_review", "fleet", "workshop", "history"})
+VALID_WORKSHOP_THEMES = frozenset({"studio", "skyship", "island", "cyber"})
 ALLOWED_UPSERT_BOT_KEYS = frozenset(
     {
         "name",
@@ -317,6 +318,7 @@ def _default_ui_state() -> dict[str, Any]:
         "active_tab": "morning_review",
         "expanded_id": None,
         "filter_role": "all",
+        "workshop_theme": "studio",
     }
 
 
@@ -347,11 +349,15 @@ def load_ui_state(*, ui_state_path: str | Path | None = None) -> dict[str, Any]:
     filter_role = raw.get("filter_role")
     if not isinstance(filter_role, str) or not filter_role.strip():
         filter_role = "all"
+    workshop_theme = raw.get("workshop_theme")
+    if not isinstance(workshop_theme, str) or workshop_theme not in VALID_WORKSHOP_THEMES:
+        workshop_theme = "studio"
     return {
         "selected_repo": selected_repo,
         "active_tab": active_tab,
         "expanded_id": expanded_id,
         "filter_role": filter_role,
+        "workshop_theme": workshop_theme,
     }
 
 
@@ -360,12 +366,17 @@ def save_ui_state(
     selected_repo: str | None = None,
     expanded_id: str | None = None,
     filter_role: str = "all",
+    workshop_theme: str = "studio",
     *,
     ui_state_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically persist UI preferences to `~/.config/better-call-bot/ui_state.json` (or override)."""
     if not isinstance(active_tab, str) or active_tab not in VALID_TABS:
         raise ActionError(f"Invalid active_tab '{active_tab}'; expected one of {sorted(VALID_TABS)}.")
+    if not isinstance(workshop_theme, str) or workshop_theme not in VALID_WORKSHOP_THEMES:
+        raise ActionError(
+            f"Invalid workshop_theme '{workshop_theme}'; expected one of {sorted(VALID_WORKSHOP_THEMES)}."
+        )
     if selected_repo is not None:
         if not isinstance(selected_repo, str) or not selected_repo.strip():
             raise ActionError("Invalid selected_repo: must be a non-empty path or None.")
@@ -384,6 +395,7 @@ def save_ui_state(
         "active_tab": active_tab,
         "expanded_id": expanded_id,
         "filter_role": cleaned_role,
+        "workshop_theme": workshop_theme,
     }
     with locking.AtomicFileLock(path):
         locking.atomic_write_json(path, payload)

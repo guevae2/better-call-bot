@@ -4,6 +4,7 @@ import type {
   HitTarget,
   MotionMode,
   ThemeMode,
+  WorkshopThemeId,
   WorkshopWorkerState,
 } from "./types.ts";
 
@@ -22,6 +23,7 @@ export interface EngineHooks {
 export interface EngineSnapshot {
   workers: readonly WorkshopWorkerState[];
   theme: ThemeMode;
+  workshopTheme: WorkshopThemeId;
   idleTick: number;
   stuckCount: number;
   motionMode: MotionMode;
@@ -47,6 +49,7 @@ export class WorkshopEngine {
   private readonly onRender: (snap: EngineSnapshot) => void;
   private workers: WorkshopWorkerState[] = [];
   private theme: ThemeMode = "dark";
+  private workshopTheme: WorkshopThemeId = "studio";
   private motionMode: MotionMode = "auto";
   private visible = false;
   private hidden = false;
@@ -89,6 +92,7 @@ export class WorkshopEngine {
     return {
       workers: this.workers,
       theme: this.theme,
+      workshopTheme: this.workshopTheme,
       idleTick: this.idleTick,
       stuckCount: this.stuckCount,
       motionMode: this.motionMode,
@@ -131,6 +135,15 @@ export class WorkshopEngine {
     if (this.theme === theme) return;
     this.theme = theme;
     // Live palette switch preserves active walkProgress & coordinates untouched.
+    if (this.visible) {
+      this.emitRender();
+    }
+  }
+
+  setWorkshopTheme(workshopTheme: WorkshopThemeId): void {
+    if (this.workshopTheme === workshopTheme) return;
+    this.workshopTheme = workshopTheme;
+    // Live world theme switch preserves active walkProgress & coordinates untouched.
     if (this.visible) {
       this.emitRender();
     }

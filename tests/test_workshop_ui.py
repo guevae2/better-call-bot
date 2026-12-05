@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -506,11 +506,12 @@ def test_scan_bots_direct_call_real_proposals_dir_populates_fields(tmp_path: Pat
     _init_git_repo(repo)
     cli.main(["init", "--repo", str(repo)])
     _write_bot_spec(repo, "bug-hunter")
+    future_ts = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write_proposal_dir(
         repo,
         "prop-direct-1",
         bot_name="bug-hunter",
-        created_at="2026-12-04T18:30:00Z",
+        created_at=future_ts,
         summary="# Direct scan summary",
     )
 
@@ -518,7 +519,7 @@ def test_scan_bots_direct_call_real_proposals_dir_populates_fields(tmp_path: Pat
     bots = actions._scan_bots_and_exceptions(repo, repo / ".bcb", exceptions)
     assert len(bots) == 1
     assert bots[0]["last_title"] == "Direct scan summary"
-    assert bots[0]["last_updated"] == "2026-12-04T18:30:00Z"
+    assert bots[0]["last_updated"] == future_ts
     assert bots[0]["blocked_reason"] is not None  # incomplete bundle integrity error
 
 
@@ -643,3 +644,40 @@ def test_v1_3_0_cross_file_version_parity(capsys: pytest.CaptureFixture[str]) ->
         cli.main(["--version"])
     assert exc_info.value.code == 0
     assert capsys.readouterr().out.strip() == "bcb 1.3.0"
+
+
+def test_workshop_theme_ui_state_persistence_validation_and_html_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert actions.VALID_WORKSHOP_THEMES == frozenset({"studio", "skyship", "island", "cyber"})
+    state_path = tmp_path / "ui_state.json"
+
+    # Absent file defaults cleanly to studio
+    loaded_default = actions.load_ui_state(ui_state_path=state_path)
+    assert loaded_default["workshop_theme"] == "studio"
+
+    # Valid roundtrip across all 4 themes via mcp_server.app_save_ui_state
+    monkeypatch.setenv("BCB_UI_STATE_PATH", str(state_path))
+    for theme_id in ("studio", "skyship", "island", "cyber"):
+        saved = mcp_server.app_save_ui_state(
+            active_tab="workshop",
+            workshop_theme=theme_id,
+        )
+        assert saved == {"saved": True}
+        assert actions.load_ui_state(ui_state_path=state_path)["workshop_theme"] == theme_id
+
+    # Invalid theme raises ActionError and corrupt file falls back cleanly to studio
+    with pytest.raises(actions.ActionError):
+        actions.save_ui_state(
+            active_tab="workshop",
+            workshop_theme="bogus_theme",
+            ui_state_path=state_path,
+        )
+
+    state_path.write_text(json.dumps({"active_tab": "workshop", "workshop_theme": "bogus"}), encoding="utf-8")
+    assert actions.load_ui_state(ui_state_path=state_path)["workshop_theme"] == "studio"
+
+    # Compiled bundle preserves all 4 world theme identifiers and size gate
+    html = STATIC_DASHBOARD.read_text(encoding="utf-8")
+    for marker in ("studio", "skyship", "island", "cyber", "bcb-workshop-theme-btn", "bcb-workshop-callout"):
+        assert marker in html, f"Expected marker {marker!r} in dashboard.html"

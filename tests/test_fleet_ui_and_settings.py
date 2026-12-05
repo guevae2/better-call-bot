@@ -783,7 +783,7 @@ def test_corrupt_lease_entry_does_not_hide_live_leases_or_crash_cli(
     cli.main(["init", "--repo", str(repo)])
     _write_sample_bot(repo, "bug-hunter", mode="semi")
 
-    now_dt = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+    now_dt = datetime.now(timezone.utc)
     ledger_path = repo / ".bcb" / "bot-ledger.json"
     stop_policy.record_ledger_run(
         ledger_path,

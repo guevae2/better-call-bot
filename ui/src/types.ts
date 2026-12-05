@@ -1,5 +1,7 @@
 export type DashboardTab = "morning_review" | "fleet" | "workshop" | "history";
 
+export type WorkshopThemeId = "studio" | "skyship" | "island" | "cyber";
+
 export type ProposalAction = "apply" | "draft_pr" | "revise" | "dismiss";
 
 export type PreviewActionType = ProposalAction | "upsert_bot" | "update_repo_config";
@@ -79,6 +81,7 @@ export interface UiState {
   active_tab: string;
   expanded_id: string | null;
   filter_role: string;
+  workshop_theme?: WorkshopThemeId;
 }
 
 export interface DashboardStateResponse {
