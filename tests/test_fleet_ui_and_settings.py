@@ -874,8 +874,10 @@ def test_validate_backend_config_rejects_invalid_ports_and_control_chars(tmp_pat
 
 def test_ui_poll_epoch_guard_and_strict_score_parse_in_source() -> None:
     app_ts = (UI_DIR / "src" / "app.ts").read_text(encoding="utf-8")
-    assert "fetchSeq" in app_ts
-    assert "seq !== fetchSeq || !shouldPoll()" in app_ts
+    assert "pollSeq" in app_ts
+    assert "loadSeq" in app_ts
+    assert "seq !== pollSeq || !shouldPoll() || disposed" in app_ts
+    assert "myLoadSeq !== loadSeq || disposed" in app_ts
     assert "Number(d.min_oracle_score.trim())" in app_ts
     assert "Number.parseFloat(d.min_oracle_score)" not in app_ts
 

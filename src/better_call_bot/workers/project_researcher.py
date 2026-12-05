@@ -19,7 +19,7 @@ from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
 from better_call_bot.linter import MODEL_RE, redact_secrets, validate_artifact
 from better_call_bot.spec import BotSpec, is_non_public_ip
 from better_call_bot.storage.bundler import _atomic_write_text
-from better_call_bot.storage.locking import atomic_write_json
+from better_call_bot.storage.locking import AtomicFileLock, atomic_write_json
 from better_call_bot.workers.base import (
     WorkerRunResult,
     assert_tree_unchanged,
@@ -264,38 +264,46 @@ def run_project_researcher(
         )
 
     # mode: auto -> emit at most one daily digest summary.md per UTC day
-    digest_dir = Path(os.path.realpath(p_dir)) / f"research-digest-{day_stamp}"
+    p_root = Path(os.path.realpath(p_dir))
+    if p_dir.is_symlink():
+        raise SecurityError("Proposals directory must not be a symlink.")
+    digest_dir = p_root / f"research-digest-{day_stamp}"
     summary_path = digest_dir / "summary.md"
-    if summary_path.exists():
-        return WorkerRunResult(
-            status="bundled",
-            role="project_researcher",
-            mode="auto",
-            proposal_id=digest_dir.name,
-            proposal_dir=digest_dir,
-            exceptions=tuple(exceptions),
-            detail=f"Daily research digest already exists for {day_stamp}; skipped duplicate.",
-        )
+    packet_path = digest_dir / "state-packet.v1.json"
 
-    full_summary = f"# Daily Research Digest ({day_stamp})\n\n{digest_body}\n"
-    validate_artifact("summary", full_summary)
-    digest_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(summary_path, full_summary)
-    atomic_write_json(
-        digest_dir / "state-packet.v1.json",
-        {
-            "schema_version": 1,
-            "proposal_id": digest_dir.name,
-            "bot_name": verdict.bot_name,
-            "role": "project_researcher",
-            "resolved_mode": "auto",
-            "verdict_sha256": verdict.verdict_sha256,
-            "bot_execution_id": exec_id,
-            "exceptions": exceptions,
-            "claim_boundary": "read_only_research_digest",
-            "created_at": current_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
-    )
+    with AtomicFileLock(p_root / ".proposals"):
+        if digest_dir.is_symlink() or summary_path.is_symlink() or packet_path.is_symlink():
+            raise SecurityError(f"Digest artifact path '{digest_dir}' must not be a symlink.")
+        if summary_path.exists():
+            return WorkerRunResult(
+                status="bundled",
+                role="project_researcher",
+                mode="auto",
+                proposal_id=digest_dir.name,
+                proposal_dir=digest_dir,
+                exceptions=tuple(exceptions),
+                detail=f"Daily research digest already exists for {day_stamp}; skipped duplicate.",
+            )
+
+        full_summary = f"# Daily Research Digest ({day_stamp})\n\n{digest_body}\n"
+        validate_artifact("summary", full_summary)
+        digest_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(summary_path, full_summary)
+        atomic_write_json(
+            packet_path,
+            {
+                "schema_version": 1,
+                "proposal_id": digest_dir.name,
+                "bot_name": verdict.bot_name,
+                "role": "project_researcher",
+                "resolved_mode": "auto",
+                "verdict_sha256": verdict.verdict_sha256,
+                "bot_execution_id": exec_id,
+                "exceptions": exceptions,
+                "claim_boundary": "read_only_research_digest",
+                "created_at": current_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
     assert_tree_unchanged(root, before_fp)
     return WorkerRunResult(
         status="bundled",

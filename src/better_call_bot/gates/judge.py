@@ -4,8 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 from pathlib import PurePosixPath
 import re
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _safe_clamp_finite(value: object, lo: float, hi: float, *, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    f = float(value)
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
 
 SEVERITY_PRESETS: dict[str, float] = {
     "security_vulnerability": 1.0,
@@ -171,7 +183,8 @@ def compute_s_diff(patch_text: str) -> float:
     lines = patch_text.splitlines()
     has_hunk_markers = any(ln.startswith("@@ ") for ln in lines)
     in_hunk = not has_hunk_markers
-
+    rem_old = 0
+    rem_new = 0
     total_changed = 0
     semantic_added: list[str] = []
     semantic_removed: list[str] = []
@@ -183,23 +196,32 @@ def compute_s_diff(patch_text: str) -> float:
     for raw_line in lines:
         if raw_line.startswith("diff --git "):
             in_hunk = False
+            rem_old = rem_new = 0
             add_block = rem_block = False
             add_doc = rem_doc = None
             continue
-        if raw_line.startswith("@@ "):
+        hunk_match = _HUNK_HEADER_RE.match(raw_line)
+        if hunk_match is not None:
             in_hunk = True
+            rem_old = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            rem_new = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
             add_block = rem_block = False
             add_doc = rem_doc = None
             continue
-        if raw_line == "-- ":
-            # git format-patch email signature footer
+        if raw_line == "-- " and (not in_hunk or (rem_old <= 0 and rem_new <= 0)):
+            # git format-patch email signature footer outside active hunk lines
             in_hunk = False
             continue
         if not in_hunk:
             continue
         if _DIFF_HEADER_RE.match(raw_line):
             continue
+        if raw_line.startswith(" "):
+            rem_old = max(0, rem_old - 1)
+            rem_new = max(0, rem_new - 1)
+            continue
         if raw_line.startswith("+"):
+            rem_new = max(0, rem_new - 1)
             total_changed += 1
             cleaned, add_block, add_doc = _strip_comment_or_blank(
                 raw_line[1:], in_block_comment=add_block, doc_quote=add_doc
@@ -207,6 +229,7 @@ def compute_s_diff(patch_text: str) -> float:
             if cleaned:
                 semantic_added.append(cleaned)
         elif raw_line.startswith("-"):
+            rem_old = max(0, rem_old - 1)
             total_changed += 1
             cleaned, rem_block, rem_doc = _strip_comment_or_blank(
                 raw_line[1:], in_block_comment=rem_block, doc_quote=rem_doc
@@ -296,9 +319,9 @@ def score_proposal(
 ) -> JudgeResult:
     """Compute deterministic Gate 2 `Q` score, enforce quarantine `<0.75`, and auto-drop cosmetic diffs."""
     files_tuple = tuple(files_touched)
-    binary_test = 1 if int(s_test) == 1 else 0
-    sev = float(s_sev) if s_sev is not None else SEVERITY_PRESETS.get(severity_kind, 0.50)
-    sev = round(max(0.0, min(1.0, sev)), 4)
+    binary_test = 1 if (not isinstance(s_test, bool) and s_test == 1) else 0
+    raw_sev = s_sev if s_sev is not None else SEVERITY_PRESETS.get(severity_kind, 0.50)
+    sev = round(_safe_clamp_finite(raw_sev, 0.0, 1.0, default=0.0), 4)
     strength = compute_s_strength(
         red_to_green_verified=red_to_green_verified,
         perf_speedup_pct=perf_speedup_pct,
@@ -359,10 +382,9 @@ def score_proposal(
 
     critique_delta = 0.0
     if borderline_critique_enabled and borderline_critique_fn is not None and 0.70 <= q_base < 0.80:
-        raw_delta = float(borderline_critique_fn(q_base))
-        critique_delta = max(-0.08, min(0.08, raw_delta))
+        critique_delta = _safe_clamp_finite(borderline_critique_fn(q_base), -0.08, 0.08, default=0.0)
 
-    q_final = round(max(0.0, min(1.0, q_base + critique_delta)), 4)
+    q_final = round(_safe_clamp_finite(q_base + critique_delta, 0.0, 1.0, default=0.0), 4)
     promoted = q_final >= float(min_oracle_score)
     status_word = "Promoted" if promoted else "Quarantined"
     rationale = (

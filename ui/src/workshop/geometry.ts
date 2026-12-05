@@ -151,14 +151,33 @@ export function clampFloorCoord(v: number): number {
 export function computeSlotPosition(
   stationId: StationId,
   slotIndex: number,
+  ring = 0,
 ): { gx: number; gy: number; slot: number } {
   const st = getStationDef(stationId);
   const slot = ((Math.trunc(slotIndex) % STATION_SLOT_OFFSETS.length) + STATION_SLOT_OFFSETS.length) %
     STATION_SLOT_OFFSETS.length;
-  const [ox, oy] = STATION_SLOT_OFFSETS[slot];
+  const r = Math.max(0, Math.trunc(ring));
+  let gx: number;
+  let gy: number;
+  if (r === 0) {
+    const [ox, oy] = STATION_SLOT_OFFSETS[slot];
+    gx = clampFloorCoord(st.gx + ox);
+    gy = clampFloorCoord(st.gy + oy);
+  } else {
+    const baseAngle = Math.atan2(3.35 - st.gy, 3.35 - st.gx);
+    const spread = Math.PI * 0.78;
+    const angle = baseAngle + (slot / (STATION_SLOT_OFFSETS.length - 1) - 0.5) * spread;
+    const radius = 1.68 + (r - 1) * 0.55;
+    gx = clampFloorCoord(st.gx + Math.cos(angle) * radius);
+    gy = clampFloorCoord(st.gy + Math.sin(angle) * radius);
+    if (gx > 5.35 && gy > 5.35) {
+      if (gx - 5.35 <= gy - 5.35) gx = 5.35;
+      else gy = 5.35;
+    }
+  }
   return {
-    gx: clampFloorCoord(st.gx + ox),
-    gy: clampFloorCoord(st.gy + oy),
+    gx,
+    gy,
     slot,
   };
 }

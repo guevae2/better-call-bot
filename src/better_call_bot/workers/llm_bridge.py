@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import ssl
@@ -262,6 +263,14 @@ def invoke_llm(
     http_post_fn: Callable[[str, bytes, Mapping[str, str], float, int], bytes] | None = None,
 ) -> LLMResponse:
     """Execute bounded inference honoring `ActionVerdict`, loopback/ToS rules, and cost/size caps."""
+    for fname, fval in (
+        ("spent_cost_usd", spent_cost_usd),
+        ("cost_per_1k_tokens_usd", cost_per_1k_tokens_usd),
+        ("timeout_seconds", timeout_seconds),
+        ("max_response_bytes", max_response_bytes),
+    ):
+        if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)) or float(fval) < 0:
+            raise LLMBridgeError(f"Invalid numeric parameter {fname}={fval!r}; expected finite non-negative number.")
     verify_verdict_alignment(verdict)
     combined_instructions = f"{spec.goal}\n{spec.instructions}" if spec.goal else spec.instructions
     validate_backend_config(

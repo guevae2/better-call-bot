@@ -61,9 +61,9 @@ ALWAYS_FORBIDDEN_TASK_PATHS: tuple[str, ...] = (".git/", ".bcb/", ".github/", ".
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 _RESERVED_TASK_IDS = frozenset({"applied", "old", "quarantine"})
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_LOCK_IGNORED_NAMES = frozenset({".claim.lock", ".archive.lock", ".bcb-hub-git.lock"})
+_LOCK_IGNORED_NAMES = frozenset({".claim.lock", ".archive.lock", ".bcb-hub-git.lock", ".publish.lock"})
 _SNAPSHOT_SECTION_HEADING = "## Latest BCB Async Run"
-_ADDRESSED_TAG_CLOSE_RE = re.compile(r"<\s*/\s*addressed_task\s*>", re.I)
+_ADDRESSED_TAG_CLOSE_RE = re.compile(r"<\s*/\s*addressed_task\b[^>]*>", re.I)
 _ADDRESSED_TAG_OPEN_RE = re.compile(r"<\s*addressed_task\b", re.I)
 
 
@@ -847,14 +847,7 @@ def _validate_git_ref(ref: str, *, label: str) -> str:
 
 
 def _run_git(cwd: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
-    )
+    return locking.run_noninteractive_subprocess(["git", *args], cwd=cwd, timeout=60.0)
 
 
 def _git_commit_with_author_fallback(cwd: Path, message: str) -> subprocess.CompletedProcess[str]:
@@ -1502,6 +1495,9 @@ def refresh_project_snapshot(
         if hub_real is not None and (hub_real / ".git").exists():
             remote_tracking_ref = f"refs/remotes/{safe_remote}/{safe_branch}"
             pre_snap_sha = _run_git(hub_real, ["rev-parse", "HEAD"]).stdout.strip()
+            saved_receipt_text: str | None = None
+            if archived_receipt_path is not None and archived_receipt_path.is_file():
+                saved_receipt_text = archived_receipt_path.read_text(encoding="utf-8")
             stage_paths: list[str] = [Path(os.path.realpath(written)).relative_to(hub_real).as_posix()]
             if archived_receipt_path is not None and archived_receipt_path.exists():
                 try:
@@ -1511,110 +1507,166 @@ def refresh_project_snapshot(
                     stage_paths.append(rec_real.relative_to(hub_real).as_posix())
                 except LintError:
                     pass
+            def _rollback_dirty_snapshot(paths_to_clean: list[str]) -> None:
+                if pre_snap_sha:
+                    _run_git(hub_real, ["reset", "-q", "HEAD", "--", *paths_to_clean])
+                else:
+                    _run_git(hub_real, ["rm", "-rf", "--cached", "--ignore-unmatch", "--", *paths_to_clean])
+                for rel_p in paths_to_clean:
+                    tracked = _run_git(hub_real, ["ls-files", "--error-unmatch", "--", rel_p]).returncode == 0
+                    if tracked:
+                        _run_git(hub_real, ["checkout", "--", rel_p])
+                    else:
+                        target_f = hub_real / rel_p
+                        if target_f.is_file() and not target_f.is_symlink():
+                            target_f.unlink(missing_ok=True)
+
             add_proc = _run_git(hub_real, ["add", "--", *stage_paths])
-            if add_proc.returncode == 0:
-                diff_cached = _run_git(hub_real, ["diff", "--cached", "--quiet"])
-                if diff_cached.returncode != 0:
-                    commit_msg = (
-                        f"bcb: refresh snapshot for {safe_slug} ({task_id})\n\n"
-                        f"X-Bot-Execution-ID: {safe_exec}\n"
+            if add_proc.returncode != 0:
+                _rollback_dirty_snapshot(stage_paths)
+                err_detail = (add_proc.stderr or add_proc.stdout).strip()
+                raise RuntimeError(f"git add failed while refreshing snapshot for '{safe_slug}': {err_detail}")
+            diff_cached = _run_git(hub_real, ["diff", "--cached", "--quiet"])
+            if diff_cached.returncode != 0:
+                commit_msg = (
+                    f"bcb: refresh snapshot for {safe_slug} ({task_id})\n\n"
+                    f"X-Bot-Execution-ID: {safe_exec}\n"
+                )
+                commit_proc = _git_commit_with_author_fallback(hub_real, commit_msg)
+                if commit_proc.returncode != 0:
+                    _rollback_dirty_snapshot(stage_paths)
+                    err_detail = (commit_proc.stderr or commit_proc.stdout).strip()
+                    raise RuntimeError(
+                        f"git commit failed while refreshing snapshot for '{safe_slug}': {err_detail}"
                     )
-                    commit_proc = _git_commit_with_author_fallback(hub_real, commit_msg)
-                    if commit_proc.returncode == 0:
-                        remote_probe = _run_git(hub_real, ["remote", "get-url", "--", safe_remote])
-                        if remote_probe.returncode == 0:
-                            push_proc = _run_git(
+                remote_probe = _run_git(hub_real, ["remote", "get-url", "--", safe_remote])
+                if remote_probe.returncode == 0:
+                    push_proc = _run_git(
+                        hub_real,
+                        ["push", "--", safe_remote, f"HEAD:{safe_branch}"],
+                    )
+                    if push_proc.returncode != 0:
+                        rebase_proc = _run_git(
+                            hub_real,
+                            ["pull", "--rebase", "--", safe_remote, safe_branch],
+                        )
+                        if rebase_proc.returncode == 0:
+                            push2 = _run_git(
                                 hub_real,
                                 ["push", "--", safe_remote, f"HEAD:{safe_branch}"],
                             )
-                            if push_proc.returncode != 0:
-                                rebase_proc = _run_git(
+                            if push2.returncode != 0:
+                                fetch_after = _run_git(
                                     hub_real,
-                                    ["pull", "--rebase", "--", safe_remote, safe_branch],
+                                    [
+                                        "fetch",
+                                        "--",
+                                        safe_remote,
+                                        f"+refs/heads/{safe_branch}:{remote_tracking_ref}",
+                                    ],
                                 )
-                                if rebase_proc.returncode == 0:
-                                    push2 = _run_git(
+                                if fetch_after.returncode == 0:
+                                    _run_git(hub_real, ["reset", "--hard", remote_tracking_ref])
+                                elif pre_snap_sha:
+                                    _run_git(hub_real, ["reset", "--hard", pre_snap_sha])
+                                err_detail = (push2.stderr or push2.stdout).strip()
+                                raise RuntimeError(
+                                    f"git push failed while refreshing snapshot for '{safe_slug}': {err_detail}"
+                                )
+                        else:
+                            _run_git(hub_real, ["rebase", "--abort"])
+                            fetch_proc = _run_git(
+                                hub_real,
+                                [
+                                    "fetch",
+                                    "--",
+                                    safe_remote,
+                                    f"+refs/heads/{safe_branch}:{remote_tracking_ref}",
+                                ],
+                            )
+                            if fetch_proc.returncode == 0:
+                                _run_git(hub_real, ["reset", "--hard", remote_tracking_ref])
+                                # Re-apply snapshot (and completed receipt if present) cleanly on top of remote
+                                re_fm: dict[str, Any] = {}
+                                re_body = ""
+                                if snapshot_path.exists():
+                                    re_raw = normalize_line_breaks(
+                                        snapshot_path.read_text(encoding="utf-8")
+                                    )
+                                    parsed_re_fm, parsed_re_body = _split_optional_frontmatter(re_raw)
+                                    if parsed_re_fm is not None:
+                                        re_fm = parsed_re_fm
+                                    re_body = parsed_re_body
+                                re_fm.setdefault(
+                                    "project", redact_secrets(project).strip() or safe_slug
+                                )
+                                re_fm.setdefault("project_slug", safe_slug)
+                                re_fm.setdefault("tag", safe_tag)
+                                re_fm["git_sha"] = _check_single_line(
+                                    git_sha, field_name="git_sha"
+                                )
+                                re_fm["updated"] = updated_iso
+                                re_fm["source"] = "better-call-bot"
+                                re_fm["bot_execution_id"] = safe_exec
+                                re_rendered = _render_frontmatter_and_body(
+                                    re_fm,
+                                    _replace_latest_run_section(
+                                        re_body,
+                                        section,
+                                        project_title=str(re_fm.get("project") or safe_slug),
+                                    ),
+                                )
+                                validate_artifact("snapshot", re_rendered)
+                                written = bundler._atomic_write_text(snapshot_path, re_rendered)
+                                retry_stage = [
+                                    Path(os.path.realpath(written)).relative_to(hub_real).as_posix()
+                                ]
+                                if (
+                                    saved_receipt_text is not None
+                                    and archived_receipt_path is not None
+                                    and archived_receipt_path.parent.exists()
+                                ):
+                                    bundler._atomic_write_text(archived_receipt_path, saved_receipt_text)
+                                    try:
+                                        rec_real = _assert_contained_no_symlinks(
+                                            archived_receipt_path,
+                                            hub_real,
+                                            label="archived_receipt_path",
+                                        )
+                                        retry_stage.append(rec_real.relative_to(hub_real).as_posix())
+                                    except LintError:
+                                        pass
+                                retry_add = _run_git(hub_real, ["add", "--", *retry_stage])
+                                if retry_add.returncode != 0:
+                                    _rollback_dirty_snapshot(retry_stage)
+                                    err_detail = (retry_add.stderr or retry_add.stdout).strip()
+                                    raise RuntimeError(
+                                        f"git add failed while retrying snapshot for '{safe_slug}': {err_detail}"
+                                    )
+                                if _run_git(hub_real, ["diff", "--cached", "--quiet"]).returncode != 0:
+                                    retry_commit = _git_commit_with_author_fallback(hub_real, commit_msg)
+                                    if retry_commit.returncode != 0:
+                                        _rollback_dirty_snapshot(retry_stage)
+                                        err_detail = (retry_commit.stderr or retry_commit.stdout).strip()
+                                        raise RuntimeError(
+                                            f"git commit failed while retrying snapshot for '{safe_slug}': {err_detail}"
+                                        )
+                                    retry_push = _run_git(
                                         hub_real,
                                         ["push", "--", safe_remote, f"HEAD:{safe_branch}"],
                                     )
-                                    if push2.returncode != 0 and pre_snap_sha:
-                                        _run_git(hub_real, ["reset", "--hard", pre_snap_sha])
-                                else:
-                                    _run_git(hub_real, ["rebase", "--abort"])
-                                    saved_receipt_text: str | None = None
-                                    if archived_receipt_path is not None and archived_receipt_path.is_file():
-                                        saved_receipt_text = archived_receipt_path.read_text(encoding="utf-8")
-                                    fetch_proc = _run_git(
-                                        hub_real,
-                                        [
-                                            "fetch",
-                                            "--",
-                                            safe_remote,
-                                            f"+refs/heads/{safe_branch}:{remote_tracking_ref}",
-                                        ],
-                                    )
-                                    if fetch_proc.returncode == 0:
+                                    if retry_push.returncode != 0:
                                         _run_git(hub_real, ["reset", "--hard", remote_tracking_ref])
-                                        # Re-apply snapshot (and completed receipt if present) cleanly on top of remote
-                                        re_fm: dict[str, Any] = {}
-                                        re_body = ""
-                                        if snapshot_path.exists():
-                                            re_raw = normalize_line_breaks(
-                                                snapshot_path.read_text(encoding="utf-8")
-                                            )
-                                            parsed_re_fm, parsed_re_body = _split_optional_frontmatter(re_raw)
-                                            if parsed_re_fm is not None:
-                                                re_fm = parsed_re_fm
-                                            re_body = parsed_re_body
-                                        re_fm.setdefault(
-                                            "project", redact_secrets(project).strip() or safe_slug
+                                        err_detail = (retry_push.stderr or retry_push.stdout).strip()
+                                        raise RuntimeError(
+                                            f"git push failed while refreshing snapshot for '{safe_slug}': {err_detail}"
                                         )
-                                        re_fm.setdefault("project_slug", safe_slug)
-                                        re_fm.setdefault("tag", safe_tag)
-                                        re_fm["git_sha"] = _check_single_line(
-                                            git_sha, field_name="git_sha"
-                                        )
-                                        re_fm["updated"] = updated_iso
-                                        re_fm["source"] = "better-call-bot"
-                                        re_fm["bot_execution_id"] = safe_exec
-                                        re_rendered = _render_frontmatter_and_body(
-                                            re_fm,
-                                            _replace_latest_run_section(
-                                                re_body,
-                                                section,
-                                                project_title=str(re_fm.get("project") or safe_slug),
-                                            ),
-                                        )
-                                        validate_artifact("snapshot", re_rendered)
-                                        written = bundler._atomic_write_text(snapshot_path, re_rendered)
-                                        retry_stage = [
-                                            Path(os.path.realpath(written)).relative_to(hub_real).as_posix()
-                                        ]
-                                        if (
-                                            saved_receipt_text is not None
-                                            and archived_receipt_path is not None
-                                            and archived_receipt_path.parent.exists()
-                                        ):
-                                            bundler._atomic_write_text(archived_receipt_path, saved_receipt_text)
-                                            try:
-                                                rec_real = _assert_contained_no_symlinks(
-                                                    archived_receipt_path,
-                                                    hub_real,
-                                                    label="archived_receipt_path",
-                                                )
-                                                retry_stage.append(rec_real.relative_to(hub_real).as_posix())
-                                            except LintError:
-                                                pass
-                                        _run_git(hub_real, ["add", "--", *retry_stage])
-                                        if _run_git(hub_real, ["diff", "--cached", "--quiet"]).returncode != 0:
-                                            if _git_commit_with_author_fallback(hub_real, commit_msg).returncode == 0:
-                                                retry_push = _run_git(
-                                                    hub_real,
-                                                    ["push", "--", safe_remote, f"HEAD:{safe_branch}"],
-                                                )
-                                                if retry_push.returncode != 0:
-                                                    _run_git(hub_real, ["reset", "--hard", remote_tracking_ref])
-                                    elif pre_snap_sha:
-                                        _run_git(hub_real, ["reset", "--hard", pre_snap_sha])
+                            else:
+                                if pre_snap_sha:
+                                    _run_git(hub_real, ["reset", "--hard", pre_snap_sha])
+                                err_detail = (fetch_proc.stderr or fetch_proc.stdout).strip()
+                                raise RuntimeError(
+                                    f"git fetch/push failed while refreshing snapshot for '{safe_slug}': {err_detail}"
+                                )
 
         return written

@@ -8,14 +8,15 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
-import subprocess
 import time
 import uuid
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
 from better_call_bot.gates import judge, oracle
+from better_call_bot.linter import redact_secrets
 from better_call_bot.spec import BotSpec
 from better_call_bot.storage import bundler, worktree
+from better_call_bot.storage.locking import run_noninteractive_subprocess
 from better_call_bot.workers.base import (
     WorkerRunResult,
     assert_tree_unchanged,
@@ -24,7 +25,7 @@ from better_call_bot.workers.base import (
     extract_worktree_changed_files,
     write_semi_draft,
 )
-from better_call_bot.workers.bug_hunter import _count_patch_loc
+from better_call_bot.workers.bug_hunter import _count_patch_loc, _strip_git_ab_prefix, _unquote_git_path
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 
@@ -37,12 +38,12 @@ def extract_deleted_lines_from_patch(patch_text: str) -> dict[str, list[int]]:
     in_hunk = False
 
     for line in patch_text.splitlines():
-        if line.startswith("--- a/"):
-            current_file = line[6:].strip()
-            in_hunk = False
-            continue
-        if line.startswith("--- /dev/null"):
-            current_file = None
+        if line.startswith("--- "):
+            raw_target = _unquote_git_path(line[4:])
+            if raw_target == "/dev/null":
+                current_file = None
+            else:
+                current_file = _strip_git_ab_prefix(raw_target, "a/")
             in_hunk = False
             continue
         m = _HUNK_HEADER_RE.match(line)
@@ -78,16 +79,13 @@ def check_chesterton_fence(
     safe_rev = rev.strip()
     if not safe_rev or safe_rev.startswith("-") or any(c.isspace() or c == "\x00" for c in safe_rev):
         return True
-    proc = subprocess.run(
+    proc = run_noninteractive_subprocess(
         ["git", "blame", "--line-porcelain", safe_rev, "--", file_rel],
         cwd=Path(repo_root),
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
     if proc.returncode != 0:
-        return False
+        return True
 
     current_ts = int((now or datetime.now(timezone.utc)).timestamp())
     cutoff = current_ts - (window_days * 86400)
@@ -208,6 +206,15 @@ def run_recursive_improver(
         else:
             speedup_pct = 0.0
 
+        if not committed or not patch_text.strip():
+            return WorkerRunResult(
+                status="error",
+                role="recursive_improver",
+                mode="auto",
+                proposal_id=t_id,
+                detail="EmptyPatch: no changes committed by recursive_improver.",
+            )
+
         if judge.is_cosmetic_only_diff(patch_text):
             return WorkerRunResult(
                 status="dropped_cosmetic",
@@ -239,6 +246,7 @@ def run_recursive_improver(
             base_sha=handle.base_sha,
             base_root_for_immutability=root,
             allow_test_edit=verdict.allow_test_edit,
+            env=handle.env,
         )
 
         loc_changed = _count_patch_loc(patch_text)
@@ -281,10 +289,11 @@ def run_recursive_improver(
                 detail=j_res.rationale,
             )
 
+        safe_quarantine_patch = patch_text if last_oracle.secret_scan_clean else redact_secrets(patch_text)
         bundler.write_quarantine_bundle(
             state / "quarantine",
             task_id=t_id,
-            patch_text=patch_text,
+            patch_text=safe_quarantine_patch,
             oracle_result=last_oracle,
             judge_result=j_res,
             reason=j_res.rationale,

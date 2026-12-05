@@ -6,22 +6,32 @@ function trimZodBundle(): Plugin {
     name: "trim-zod-bundle",
     enforce: "pre",
     load(id) {
-      if (id.endsWith("/zod/v4/locales/index.js")) {
+      const normId = id.replace(/\\/g, "/");
+      if (normId.endsWith("/zod/v4/locales/index.js")) {
         return 'export { default as en } from "./en.js";\n';
       }
-      if (id.endsWith("/zod/v4/classic/from-json-schema.js")) {
+      if (normId.endsWith("/zod/v4/locales/en.js")) {
+        return 'export default function () { return { localeError: () => "Invalid input" }; }\n';
+      }
+      if (normId.endsWith("/zod/v4/classic/from-json-schema.js")) {
         return "export function fromJSONSchema() { return {}; }\n";
       }
-      if (id.endsWith("/zod/v4/core/json-schema-processors.js")) {
-        return "export const allProcessors = {}; export function toJSONSchema() { return {}; }\n";
+      if (normId.endsWith("/zod/v4/core/json-schema-processors.js")) {
+        return "export const allProcessors = {}; export function aggregateChecks() {} export function toJSONSchema() { return {}; }\n";
       }
-      if (id.endsWith("/zod/v4/core/to-json-schema.js")) {
+      if (normId.endsWith("/zod/v4/core/doc.js")) {
+        return "export class Doc { write() {} compile() { return () => {}; } }\n";
+      }
+      if (normId.endsWith("/zod/v4/core/visit.js")) {
+        return "export function visit(s) { return s; }\n";
+      }
+      if (normId.endsWith("/zod/v4/core/to-json-schema.js")) {
         return "export function toJSONSchema() { return {}; }\nexport function createStandardJSONSchemaMethod() { return () => ({}); }\nexport function createToJSONSchemaMethod() { return () => ({}); }\n";
       }
-      if (id.endsWith("/zod/v4/core/json-schema-generator.js")) {
+      if (normId.endsWith("/zod/v4/core/json-schema-generator.js")) {
         return "export class JSONSchemaGenerator {}\n";
       }
-      if (id.endsWith("/zod/v4/core/compile.js")) {
+      if (normId.endsWith("/zod/v4/core/compile.js")) {
         return [
           'export const INVALID = Symbol.for("zod.compile.invalid");',
           "export class ZodCompileAsyncError extends Error {}",
@@ -31,10 +41,10 @@ function trimZodBundle(): Plugin {
           "export function compileFn() { return undefined; }",
         ].join("\n");
       }
-      if (id.endsWith("/zod/v3/index.js") || id.endsWith("/zod/v3/external.js")) {
+      if (normId.endsWith("/zod/v3/index.js") || normId.endsWith("/zod/v3/external.js")) {
         return "export function object() { return {}; }\n";
       }
-      if (id.includes("/zod-to-json-schema/")) {
+      if (normId.includes("/zod-to-json-schema/")) {
         return "export function zodToJsonSchema() { return {}; }\n";
       }
       return null;

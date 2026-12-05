@@ -229,14 +229,20 @@ def evaluate_action_verdict(
     )
 
 
-def _strip_dot_slash(path_str: str) -> str:
-    cleaned = path_str.strip().replace("\\", "/")
+def _strip_leading_dot_slash_only(path_str: str) -> str:
+    cleaned = path_str.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    return _strip_leading_dot_slash_only(path_str.strip())
+
+
 def _matches_forbidden_path(rel_path: str, forbidden_globs: Sequence[str]) -> str | None:
+    if "\x00" in rel_path:
+        return "<invalid_or_absolute_path>"
     cleaned = _strip_dot_slash(rel_path)
     if not cleaned or cleaned.startswith("/"):
         return "<invalid_or_absolute_path>"
@@ -248,10 +254,12 @@ def _matches_forbidden_path(rel_path: str, forbidden_globs: Sequence[str]) -> st
     basename = PurePosixPath(norm).name
     for pattern in forbidden_globs:
         pat_raw = _strip_dot_slash(pattern)
-        if not pat_raw:
+        if not pat_raw or pat_raw == ".":
             continue
         is_dir_prefix = pat_raw.endswith("/")
         pat = posixpath.normpath(pat_raw)
+        if not pat or pat in (".", "..") or pat.startswith("../"):
+            continue
         if is_dir_prefix and (
             norm == pat
             or norm.startswith(pat + "/")
@@ -349,20 +357,47 @@ def verify_verdict_alignment(
 
     root_real = Path(os.path.realpath(repo_root)) if repo_root is not None else None
     for target in target_paths:
+        if not isinstance(target, str) or "\x00" in target:
+            raise ActionVerdictMismatchError(f"Target path '{target}' must be a valid relative path.")
         stripped_target = _strip_dot_slash(target)
-        if not stripped_target or stripped_target == ".":
+        if (
+            not stripped_target
+            or stripped_target == "."
+            or stripped_target.startswith("/")
+            or (len(stripped_target) >= 2 and stripped_target[1] == ":" and stripped_target[0].isalpha())
+        ):
             raise ActionVerdictMismatchError(f"Target path '{target}' must be a non-empty relative path.")
-        check_target = target
-        if root_real is not None:
-            candidate = Path(os.path.realpath(root_real / stripped_target))
-            try:
-                check_target = candidate.relative_to(root_real).as_posix()
-            except ValueError as exc:
+        norm_literal = posixpath.normpath(stripped_target)
+        if norm_literal == ".." or norm_literal.startswith("../"):
+            raise ActionVerdictMismatchError(f"Target path '{target}' escapes repository root.")
+        raw_no_dot_slash = _strip_leading_dot_slash_only(target)
+        norm_raw = posixpath.normpath(raw_no_dot_slash) if raw_no_dot_slash else ""
+        if raw_no_dot_slash and raw_no_dot_slash != norm_literal:
+            matched_raw = _matches_forbidden_path(raw_no_dot_slash, verdict.forbidden_paths)
+            if matched_raw is not None:
                 raise ActionVerdictMismatchError(
-                    f"Target path '{target}' escapes repository root '{root_real}'."
-                ) from exc
-        matched_glob = _matches_forbidden_path(check_target, verdict.forbidden_paths)
-        if matched_glob is not None:
+                    f"Target path '{target}' matches forbidden_paths pattern '{matched_raw}'."
+                )
+        matched_literal = _matches_forbidden_path(norm_literal, verdict.forbidden_paths)
+        if matched_literal is not None:
             raise ActionVerdictMismatchError(
-                f"Target path '{target}' matches forbidden_paths pattern '{matched_glob}'."
+                f"Target path '{target}' matches forbidden_paths pattern '{matched_literal}'."
             )
+        if root_real is not None:
+            probe_rels = [norm_literal]
+            if norm_raw and norm_raw not in (".", "..") and not norm_raw.startswith("../") and norm_raw != norm_literal:
+                probe_rels.append(norm_raw)
+            for rel_probe in probe_rels:
+                candidate = Path(os.path.realpath(root_real / rel_probe))
+                try:
+                    resolved_rel = candidate.relative_to(root_real).as_posix()
+                except ValueError as exc:
+                    raise ActionVerdictMismatchError(
+                        f"Target path '{target}' escapes repository root '{root_real}'."
+                    ) from exc
+                if resolved_rel != rel_probe:
+                    matched_resolved = _matches_forbidden_path(resolved_rel, verdict.forbidden_paths)
+                    if matched_resolved is not None:
+                        raise ActionVerdictMismatchError(
+                            f"Target path '{target}' resolves to '{resolved_rel}' matching forbidden_paths pattern '{matched_resolved}'."
+                        )

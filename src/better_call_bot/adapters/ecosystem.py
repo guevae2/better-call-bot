@@ -132,7 +132,7 @@ class GoogleEcosystemAdapter:
         try:
             _assert_contained_no_symlinks(eco_path, self.repo_root, label=".ecosystem.json")
             raw = json.loads(eco_path.read_text(encoding="utf-8"))
-        except (LintError, OSError, json.JSONDecodeError) as exc:
+        except (LintError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             self.last_exceptions.append(
                 {
                     "kind": "source_unavailable",
@@ -169,6 +169,21 @@ class GoogleEcosystemAdapter:
         else:
             notebook_id = notebook_id.strip()
 
+        allowed_root = os.environ.get("BCB_ALLOWED_ROOT", "").strip()
+        allowed_real = Path(os.path.realpath(allowed_root)) if allowed_root else None
+        if allowed_real is not None:
+            try:
+                Path(os.path.realpath(self.repo_root)).relative_to(allowed_real)
+            except ValueError:
+                self.last_exceptions.append(
+                    {
+                        "kind": "source_unavailable",
+                        "source": slug,
+                        "detail": f"Repo '{self.repo_root}' escapes BCB_ALLOWED_ROOT '{allowed_real}'.",
+                    }
+                )
+                return []
+
         handoff_dir: Path | None = None
         try:
             if isinstance(raw.get("handoff_dir"), str) and raw["handoff_dir"].strip():
@@ -176,18 +191,48 @@ class GoogleEcosystemAdapter:
             elif isinstance(raw.get("vault_root"), str) and raw["vault_root"].strip():
                 vault_root = _resolve_safe_dir_path(raw["vault_root"].strip(), label="vault_root")
                 handoff_dir = _resolve_safe_dir_path(vault_root / "_Handoff", label="handoff_dir")
-        except LintError as exc:
+            if handoff_dir is not None:
+                contain_base = allowed_real if allowed_real is not None else self.repo_root
+                handoff_dir.relative_to(contain_base)
+        except (LintError, ValueError) as exc:
             self.last_exceptions.append(
-                {"kind": "source_unavailable", "source": slug, "detail": str(exc)}
+                {
+                    "kind": "source_unavailable",
+                    "source": slug,
+                    "detail": f"Unsafe handoff_dir in .ecosystem.json: {exc}",
+                }
             )
+            handoff_dir = None
 
         local_hub_dir = self.hub_dir
         if isinstance(raw.get("hub_dir"), str) and raw["hub_dir"].strip():
             try:
-                local_hub_dir = _resolve_safe_dir_path(raw["hub_dir"].strip(), label="hub_dir")
-            except LintError as exc:
+                cand_hub = _resolve_safe_dir_path(raw["hub_dir"].strip(), label="hub_dir")
+                if allowed_real is not None:
+                    cand_hub.relative_to(allowed_real)
+                else:
+                    in_repo = False
+                    try:
+                        cand_hub.relative_to(self.repo_root)
+                        in_repo = True
+                    except ValueError:
+                        in_repo = False
+                    if not in_repo:
+                        home_real = Path(os.path.realpath(Path.home()))
+                        if cand_hub == Path("/") or cand_hub == home_real or not (
+                            cand_hub.is_dir() and ((cand_hub / "projects").is_dir() or (cand_hub / ".git").exists())
+                        ):
+                            raise ValueError(
+                                f"hub_dir '{cand_hub}' outside repo_root requires an existing hub (.git or projects/) or BCB_ALLOWED_ROOT."
+                            )
+                local_hub_dir = cand_hub
+            except (LintError, ValueError) as exc:
                 self.last_exceptions.append(
-                    {"kind": "source_unavailable", "source": slug, "detail": str(exc)}
+                    {
+                        "kind": "source_unavailable",
+                        "source": slug,
+                        "detail": f"Unsafe hub_dir in .ecosystem.json: {exc}",
+                    }
                 )
 
         min_score, score_ok = _validate_min_score(raw.get("min_oracle_score"))
@@ -280,7 +325,7 @@ class GoogleEcosystemAdapter:
 
         try:
             data = json.loads(reg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             self.last_exceptions.append(
                 {
                     "kind": "source_unavailable",
@@ -385,21 +430,34 @@ class GoogleEcosystemAdapter:
                     handoff_dir = _resolve_safe_dir_path(
                         vault_dir / "_Handoff", label=f"{safe_slug}.handoff_dir"
                     )
-            except LintError as exc:
+                if handoff_dir is not None and allowed_real is not None:
+                    handoff_dir.relative_to(allowed_real)
+            except (LintError, ValueError) as exc:
                 self.last_exceptions.append(
-                    {"kind": "source_unavailable", "source": safe_slug, "detail": str(exc)}
+                    {
+                        "kind": "source_unavailable",
+                        "source": safe_slug,
+                        "detail": f"Unsafe handoff_dir: {exc}",
+                    }
                 )
                 handoff_dir = None
 
             entry_hub_dir = self.hub_dir
             if isinstance(raw_entry.get("hub_dir"), str) and raw_entry["hub_dir"].strip():
                 try:
-                    entry_hub_dir = _resolve_safe_dir_path(
+                    cand_hub = _resolve_safe_dir_path(
                         raw_entry["hub_dir"].strip(), label=f"{safe_slug}.hub_dir"
                     )
-                except LintError as exc:
+                    if allowed_real is not None:
+                        cand_hub.relative_to(allowed_real)
+                    entry_hub_dir = cand_hub
+                except (LintError, ValueError) as exc:
                     self.last_exceptions.append(
-                        {"kind": "source_unavailable", "source": safe_slug, "detail": str(exc)}
+                        {
+                            "kind": "source_unavailable",
+                            "source": safe_slug,
+                            "detail": f"Unsafe hub_dir: {exc}",
+                        }
                     )
 
             nb_raw = raw_entry.get("notebook_id")
@@ -621,11 +679,53 @@ class GoogleEcosystemAdapter:
         )
         deadline = time.monotonic() + timeout
         stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        stderr_eof = False
+        stdout_eof = False
+
+        def _append_stderr(chunk: bytes) -> None:
+            if not chunk:
+                return
+            stderr_buf.extend(chunk)
+            if len(stderr_buf) > MAX_STDERR_SNIPPET_BYTES:
+                del stderr_buf[: len(stderr_buf) - MAX_STDERR_SNIPPET_BYTES]
+
+        def _drain_stderr_nonblocking() -> bool:
+            nonlocal stderr_eof
+            if proc.stderr is None or stderr_eof:
+                return True
+            try:
+                fd = proc.stderr.fileno()
+                if hasattr(os, "set_blocking"):
+                    os.set_blocking(fd, False)
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        stderr_eof = True
+                        return True
+                    _append_stderr(chunk)
+            except BlockingIOError:
+                return False
+            except (AttributeError, OSError, ValueError):
+                stderr_eof = True
+                return True
+
+        def _safe_unregister(sel: selectors.BaseSelector, fileobj: Any) -> None:
+            try:
+                sel.unregister(fileobj)
+            except (KeyError, ValueError):
+                pass
 
         def _read_line_bounded() -> dict[str, Any]:
+            nonlocal stdout_eof
             assert proc.stdout is not None
             sel = selectors.DefaultSelector()
             sel.register(proc.stdout, selectors.EVENT_READ)
+            if proc.stderr is not None and not stderr_eof:
+                try:
+                    sel.register(proc.stderr, selectors.EVENT_READ)
+                except (AttributeError, OSError, ValueError):
+                    pass
             try:
                 while True:
                     nl_idx = stdout_buf.find(b"\n")
@@ -639,6 +739,8 @@ class GoogleEcosystemAdapter:
                         if not isinstance(parsed, dict):
                             raise ValueError(f"'{cmd[0]}' returned non-object JSON-RPC message.")
                         return parsed
+                    if stdout_eof:
+                        raise EOFError(f"'{cmd[0]}' closed stdout unexpectedly.")
                     if len(stdout_buf) > MAX_JSONRPC_LINE_BYTES:
                         raise ValueError(
                             f"'{cmd[0]}' exceeded {MAX_JSONRPC_LINE_BYTES} byte JSON-RPC line limit."
@@ -653,10 +755,19 @@ class GoogleEcosystemAdapter:
                         raise TimeoutError(
                             f"Timed out waiting for '{cmd[0]}' JSON-RPC response ({timeout:.1f}s)."
                         )
-                    chunk = os.read(proc.stdout.fileno(), 4096)
-                    if not chunk:
-                        raise EOFError(f"'{cmd[0]}' closed stdout unexpectedly.")
-                    stdout_buf.extend(chunk)
+                    for key, _mask in events:
+                        if key.fileobj is proc.stderr:
+                            if _drain_stderr_nonblocking():
+                                _safe_unregister(sel, proc.stderr)
+                            continue
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        if not chunk:
+                            stdout_eof = True
+                            _safe_unregister(sel, proc.stdout)
+                            if b"\n" not in stdout_buf:
+                                raise EOFError(f"'{cmd[0]}' closed stdout unexpectedly.")
+                        else:
+                            stdout_buf.extend(chunk)
             finally:
                 sel.close()
 
@@ -669,10 +780,70 @@ class GoogleEcosystemAdapter:
                     return msg
 
         def _send(msg: dict[str, Any]) -> None:
+            nonlocal stdout_eof
             assert proc.stdin is not None
             payload = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
-            proc.stdin.write(payload)
-            proc.stdin.flush()
+            try:
+                in_fd = proc.stdin.fileno()
+                if hasattr(os, "set_blocking"):
+                    os.set_blocking(in_fd, False)
+            except (AttributeError, OSError, ValueError):
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+                return
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdin, selectors.EVENT_WRITE)
+            if proc.stdout is not None and not stdout_eof:
+                try:
+                    sel.register(proc.stdout, selectors.EVENT_READ)
+                except (AttributeError, OSError, ValueError):
+                    pass
+            if proc.stderr is not None and not stderr_eof:
+                try:
+                    sel.register(proc.stderr, selectors.EVENT_READ)
+                except (AttributeError, OSError, ValueError):
+                    pass
+            view = memoryview(payload)
+            offset = 0
+            try:
+                while offset < len(view):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out writing to '{cmd[0]}' JSON-RPC stdin ({timeout:.1f}s)."
+                        )
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        raise TimeoutError(
+                            f"Timed out writing to '{cmd[0]}' JSON-RPC stdin ({timeout:.1f}s)."
+                        )
+                    for key, _mask in events:
+                        if key.fileobj is proc.stderr:
+                            if _drain_stderr_nonblocking():
+                                _safe_unregister(sel, proc.stderr)
+                        elif key.fileobj is proc.stdout:
+                            try:
+                                chunk = os.read(proc.stdout.fileno(), 4096)
+                                if not chunk:
+                                    stdout_eof = True
+                                    _safe_unregister(sel, proc.stdout)
+                                else:
+                                    stdout_buf.extend(chunk)
+                                    if len(stdout_buf) > MAX_JSONRPC_LINE_BYTES:
+                                        _safe_unregister(sel, proc.stdout)
+                                        raise ValueError(
+                                            f"'{cmd[0]}' exceeded {MAX_JSONRPC_LINE_BYTES} byte JSON-RPC line limit."
+                                        )
+                            except (BlockingIOError, AttributeError, OSError):
+                                pass
+                        elif key.fileobj is proc.stdin:
+                            try:
+                                written = os.write(in_fd, view[offset:])
+                                offset += written
+                            except BlockingIOError:
+                                continue
+            finally:
+                sel.close()
 
         try:
             _send(
@@ -778,15 +949,8 @@ class GoogleEcosystemAdapter:
                 "result": create_result,
             }
         except (TimeoutError, EOFError, ValueError, OSError, json.JSONDecodeError) as exc:
-            stderr_snippet = ""
-            if proc.stderr is not None:
-                try:
-                    fd = proc.stderr.fileno()
-                    os.set_blocking(fd, False)
-                    raw_err = os.read(fd, MAX_STDERR_SNIPPET_BYTES)
-                    stderr_snippet = raw_err.decode("utf-8", errors="replace").strip()
-                except (OSError, ValueError):
-                    stderr_snippet = ""
+            _drain_stderr_nonblocking()
+            stderr_snippet = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
             detail = f"{exc}" + (f" ({stderr_snippet})" if stderr_snippet else "")
             return {
                 "staged": False,
@@ -914,14 +1078,12 @@ class GoogleEcosystemAdapter:
         if hub_base is not None:
             safe_slug = validate_slug(target.slug)
             inbox_dir = hub_base / "projects" / safe_slug / "inbox"
-            if inbox_dir.exists() or inbox_dir.is_symlink():
-                _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
+            _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
             return inbox_dir
 
         repo_path = _resolve_safe_dir_path(target.repo_path, label="target.repo_path")
         inbox_dir = repo_path / ".bcb" / "inbox"
-        if inbox_dir.exists() or inbox_dir.is_symlink():
-            _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
+        _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
         return inbox_dir
 
     def discover_inbox_tasks(
@@ -975,8 +1137,7 @@ class GoogleEcosystemAdapter:
         safe_slug = validate_slug(target.slug)
         safe_tag = validate_tag(target.tag or "BCB")
         snapshot_path = hub_base / "projects" / safe_slug / "snapshot.md"
-        if snapshot_path.exists() or snapshot_path.is_symlink():
-            _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
+        _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
 
         git_root = hub_base if (commit_and_push and (hub_base / ".git").exists()) else None
         return dispatcher.refresh_project_snapshot(

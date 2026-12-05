@@ -488,3 +488,162 @@ test("4-theme switcher preserves active walkProgress and newly added custom bots
   const pB = gridToScreen(workWorkers[1].x, workWorkers[1].y);
   assert.ok(Math.hypot(pA.sx - pB.sx, pA.sy - pB.sy) >= 7.8);
 });
+
+test("cycle1 ui guards: extractToolPayload isError, parseCmd, prototype keys, and 10-bot outer ring", async () => {
+  const { extractToolPayload } = await import("./src/rpc.ts");
+  const { parseCmd } = await import("./src/dom.ts");
+
+  // 1. extractToolPayload normalizes JSON {message} and plain-text errors into .error when isError=true
+  const errPayload = extractToolPayload({
+    isError: true,
+    content: [{ type: "text", text: '{"message":"boom"}' }],
+  });
+  assert.equal(errPayload.error, "boom");
+  const plainErrPayload = extractToolPayload({
+    isError: true,
+    content: [{ type: "text", text: "plain err" }],
+  });
+  assert.equal(plainErrPayload.error, "plain err");
+
+  // 2. parseCmd preserves commas inside flags, handles quoted args, and parses JSON arrays
+  assert.deepEqual(parseCmd('ruff check --select=E,F -k "test_a or test_b"'), [
+    "ruff",
+    "check",
+    "--select=E,F",
+    "-k",
+    "test_a or test_b",
+  ]);
+  assert.deepEqual(parseCmd('["uv", "run", "pytest", "-q"]'), ["uv", "run", "pytest", "-q"]);
+
+  // 3. Prototype property keys ("constructor", "__proto__") do not crash or resolve to Object.prototype functions
+  const protoRoleBot = {
+    bot_key: "r::constructor",
+    name: "constructor",
+    role: "constructor",
+    mode: "semi",
+    enabled: true,
+    active_task_id: null,
+  };
+  assert.equal(mapBotToStation(protoRoleBot).station, "waiting_couch");
+  const protoWorker = syncWorkersSnapshot([], [protoRoleBot])[0];
+  const protoApp = resolveBotAppearance(protoWorker);
+  assert.equal(typeof protoApp.accent, "string");
+
+  const protoIdBot = {
+    bot_key: "r::p2",
+    name: "__proto__",
+    role: "__proto__",
+    mode: "semi",
+    enabled: false,
+    active_task_id: null,
+  };
+  assert.equal(mapBotToStation(protoIdBot).station, "waiting_couch");
+  const protoW2 = syncWorkersSnapshot([], [protoIdBot])[0];
+  assert.equal(typeof resolveBotAppearance(protoW2).accent, "string");
+
+  // 4. 10 bots at one station occupy distinct outer ring positions without colliding with inner ring
+  const tenBots = Array.from({ length: 10 }, (_, idx) => ({
+    bot_key: `r::b${idx}`,
+    name: `b-${idx}`,
+    role: "bug_hunter",
+    mode: "semi",
+    enabled: false,
+    active_task_id: null,
+  }));
+  const tenWorkers = syncWorkersSnapshot([], tenBots);
+  assert.equal(tenWorkers.length, 10);
+  const w8 = gridToScreen(tenWorkers[8].x, tenWorkers[8].y);
+  const w9 = gridToScreen(tenWorkers[9].x, tenWorkers[9].y);
+  assert.ok(Math.hypot(w8.sx - w9.sx, w8.sy - w9.sy) >= 6.0);
+  for (let i = 0; i < 8; i++) {
+    const wi = gridToScreen(tenWorkers[i].x, tenWorkers[i].y);
+    assert.ok(Math.hypot(w8.sx - wi.sx, w8.sy - wi.sy) >= 5.0);
+  }
+});
+
+test("cycle2 ui guards: 16-slot geometry across all stations, workshop_theme isError fallback, and jitless order", async () => {
+  // 1. All 7 stations keep >= 6.5px screen separation for idx=0..15 and outer ring avoids island cove
+  for (const st of STATIONS) {
+    const pts = Array.from({ length: 16 }, (_, idx) => computeSlotPosition(st.id, idx, Math.floor(idx / 8)));
+    let minDist = Infinity;
+    for (let i = 0; i < 16; i++) {
+      if (i >= 8) {
+        assert.ok(!(pts[i].gx > 5.35 && pts[i].gy > 5.35), `${st.id} slot ${i} entered island water cove`);
+      }
+      const a = gridToScreen(pts[i].gx, pts[i].gy);
+      for (let j = i + 1; j < 16; j++) {
+        const b = gridToScreen(pts[j].gx, pts[j].gy);
+        minDist = Math.min(minDist, Math.hypot(a.sx - b.sx, a.sy - b.sy));
+      }
+    }
+    assert.ok(minDist >= 6.5, `${st.id} minDist ${minDist.toFixed(2)} < 6.5`);
+  }
+
+  // 2. BoundedToolClient downgrades workshop_theme on MCP isError response (not on generic errors) & serializes saves
+  const { BoundedToolClient } = await import("./src/rpc.ts");
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+  };
+  try {
+    const sent = [];
+    const mockApp = {
+      async callServerTool({ name, arguments: args }) {
+        sent.push({ name, args });
+        if (name === "app_save_ui_state" && "workshop_theme" in args && sent.length === 1) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "unexpected keyword argument 'workshop_theme'" }],
+          };
+        }
+        return { isError: false, structuredContent: { saved: true }, content: [] };
+      },
+    };
+    const rpc = new BoundedToolClient(mockApp);
+    rpc.scheduleSaveUiState(
+      { active_tab: "workshop", selected_repo: null, expanded_id: null, filter_role: "all", workshop_theme: "skyship" },
+      true,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sent.length, 2);
+    assert.equal("workshop_theme" in sent[0].args, true);
+    assert.equal("workshop_theme" in sent[1].args, false);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+
+  // 3. Compiled dashboard.html sets zod jitless before MCP schema evaluation
+  const htmlPath = path.resolve(__dirname, "../src/better_call_bot/static/dashboard.html");
+  const html = fs.readFileSync(htmlPath, "utf-8");
+  const jitIdx = html.indexOf("jitless:!0");
+  const protoIdx = html.indexOf("protocolVersion");
+  assert.ok(jitIdx !== -1 && protoIdx !== -1 && jitIdx < protoIdx, "jitless must evaluate before protocol schemas");
+
+  // 4. WorkshopEngine.dispose() permanently stops future rAF scheduling
+  let scheduledAfterDispose = 0;
+  const eng = new WorkshopEngine(() => {}, {
+    requestFrame: () => ++scheduledAfterDispose,
+    cancelFrame: () => {},
+    now: () => 0,
+  });
+  eng.setVisible(true);
+  assert.equal(scheduledAfterDispose, 1);
+  eng.dispose();
+  eng.setVisible(false);
+  eng.setVisible(true);
+  eng.syncBots([
+    {
+      bot_key: "r::b1",
+      name: "b1",
+      role: "bug_hunter",
+      mode: "semi",
+      enabled: true,
+      stage: "worktree",
+      active_task_id: "t1",
+    },
+  ]);
+  assert.equal(eng.currentRafId, null);
+  assert.equal(scheduledAfterDispose, 1);
+});

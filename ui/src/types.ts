@@ -160,6 +160,7 @@ export interface PendingConfirmation {
   expiresAt: string;
   expiresAtMs: number;
   proposalId: string;
+  drawerKey?: string;
   action: PreviewActionType;
   note: string;
   preview: PreviewSummary;

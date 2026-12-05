@@ -1508,6 +1508,7 @@ def invoke_agentapi_wake(
 
             if send_proc.returncode == 0:
                 now_iso = _utc_iso()
+                new_turn_count: int | None = None
                 with locking.AtomicFileLock(thread_p):
                     cur_insp = inspect_watch_thread(
                         safe_repo,
@@ -1515,21 +1516,24 @@ def invoke_agentapi_wake(
                         max_thread_turns=bounded_turns,
                         max_thread_age_days=bounded_age_days,
                     )
-                    base_rec = dict(cur_insp["record"] or prior_record or {})
-                    prev_turns = cur_insp["turn_count"] if isinstance(cur_insp["turn_count"], int) else 1
-                    new_turn_count = prev_turns + 1
-                    updated_record = {
-                        "version": 1,
-                        "project_slug": safe_slug,
-                        "repo_path": str(safe_repo),
-                        "conversation_id": active_cid,
-                        "created_at": base_rec.get("created_at") or now_iso,
-                        "last_woken_at": now_iso,
-                        "turn_count": new_turn_count,
-                        "last_content_sha256": clean_sha,
-                        "last_kind": kind,
-                    }
-                    locking.atomic_write_json(thread_p, updated_record)
+                    # Only update wake-thread.json if it still exists and points to `active_cid`
+                    # (a concurrent `--reset-thread` or rotation must not be resurrected).
+                    if cur_insp["exists"] and cur_insp["conversation_id"] == active_cid:
+                        base_rec = dict(cur_insp["record"] or prior_record or {})
+                        prev_turns = cur_insp["turn_count"] if isinstance(cur_insp["turn_count"], int) else 1
+                        new_turn_count = prev_turns + 1
+                        updated_record = {
+                            "version": 1,
+                            "project_slug": safe_slug,
+                            "repo_path": str(safe_repo),
+                            "conversation_id": active_cid,
+                            "created_at": base_rec.get("created_at") or now_iso,
+                            "last_woken_at": now_iso,
+                            "turn_count": new_turn_count,
+                            "last_content_sha256": clean_sha,
+                            "last_kind": kind,
+                        }
+                        locking.atomic_write_json(thread_p, updated_record)
 
                 locking.append_jsonl_locked(
                     ledger_p,
@@ -1615,7 +1619,9 @@ def invoke_agentapi_wake(
 
     if clean_thread_mode == "rolling":
         with locking.AtomicFileLock(thread_p):
-            if had_prior_file:
+            live_prior = thread_p.exists() and not thread_p.is_symlink()
+            if live_prior:
+                delivery = "rotated"
                 _archive_prior_thread_unlocked(
                     thread_p,
                     history_p,
@@ -1637,7 +1643,7 @@ def invoke_agentapi_wake(
                     "last_kind": kind,
                 }
                 locking.atomic_write_json(thread_p, new_record)
-            elif had_prior_file and thread_p.exists():
+            elif live_prior and thread_p.exists():
                 thread_p.unlink()
 
     ledger_record: dict[str, Any] = {

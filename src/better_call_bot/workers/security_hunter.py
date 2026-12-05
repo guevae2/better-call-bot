@@ -23,11 +23,20 @@ from better_call_bot.workers.base import (
     capture_tree_fingerprint,
     commit_worktree_changes,
     extract_worktree_changed_files,
+    reset_worktree_to_base,
     write_semi_draft,
 )
 from better_call_bot.workers.bug_hunter import _count_patch_loc, _extract_patch_files
 
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?")
+_SEMVER_RE = re.compile(
+    r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?"
+    r"((?:[-.]?(?:a|alpha|b|beta|rc|dev|post|pre)\d*|"
+    r"-[0-9A-Za-z][0-9A-Za-z.-]*)(?:\+[0-9A-Za-z.-]+)?|"
+    r"\+[0-9A-Za-z.-]+)?$"
+)
+_STRICT_PRERELEASE_SUFFIX_RE = re.compile(
+    r"^[-.]?(?:a|alpha|b|beta|rc|c|pre|preview|dev)(?:[.-]?\d+(?:[.-]\d+)*)?$"
+)
 _PEP503_RE = re.compile(r"[-_.]+")
 _DEP_BASENAMES = frozenset(
     {
@@ -45,6 +54,9 @@ _DEP_BASENAMES = frozenset(
 )
 _REQ_SPEC_RE = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*((?:===|==|>=|<=|~=|!=|>|<)[^;#\n]+)"
+)
+_BARE_REQ_RE = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:;.*)?(?:#.*)?$"
 )
 _TOML_KV_VER_RE = re.compile(
     r"""^\s*([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]+)"|'([^']+)'|\{[^}]*?\bversion\s*=\s*["']([^"']+)["'])"""
@@ -71,73 +83,196 @@ def _is_dep_file(path_str: str) -> bool:
     return False
 
 
-def _parse_semver(ver: str) -> tuple[int, int, int] | None:
-    cleaned = ver.strip().lstrip("^~=!<> ")
-    m = _SEMVER_RE.search(cleaned)
+def _parse_semver_detail(ver: str) -> tuple[tuple[int, int, int], bool] | None:
+    cleaned = ver.strip()
+    m = _SEMVER_RE.fullmatch(cleaned)
     if not m:
         return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    ver_tuple = (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+    suffix = (m.group(4) or "").lower()
+    after_release = bool(suffix) and _STRICT_PRERELEASE_SUFFIX_RE.fullmatch(suffix) is None
+    return ver_tuple, after_release
 
 
-def _extract_spec_bounds(spec_str: str) -> tuple[list[tuple[int, int, int]], list[tuple[str, tuple[int, int, int]]]]:
-    """Split a dependency version specifier into `(lower_or_exact_versions, upper_bounds)`."""
+def _parse_semver(ver: str) -> tuple[int, int, int] | None:
+    detail = _parse_semver_detail(ver)
+    return detail[0] if detail is not None else None
+
+
+def _split_union_branches(spec_str: str) -> list[str]:
+    parts = [b.strip() for b in spec_str.split("||")]
+    if not parts or any(not p for p in parts):
+        return []
+    return parts
+
+
+def _upper_max_major(op: str, u: tuple[int, int, int], after_release: bool = False) -> int:
+    if op == "<=" or u[1:] != (0, 0) or after_release:
+        return u[0]
+    return max(0, u[0] - 1)
+
+
+def _extract_spec_bounds(
+    spec_str: str,
+) -> tuple[list[tuple[int, int, int]], list[tuple[str, tuple[int, int, int], bool]], bool]:
+    """Split a single conjunction version specifier into `(lower_or_exact_versions, upper_bounds, had_invalid_clause)`."""
     lowers: list[tuple[int, int, int]] = []
-    uppers: list[tuple[str, tuple[int, int, int]]] = []
-    for clause in re.split(r"\s*(?:,|\|\|)\s*", spec_str):
+    uppers: list[tuple[str, tuple[int, int, int], bool]] = []
+    had_invalid_clause = False
+    clauses = re.split(
+        r"\s*,\s*|\s+(?=(?:===|>=|<=|==|!=|~=|>|<|\^|~|=))",
+        spec_str.strip(),
+    )
+    for clause in clauses:
         c = clause.strip()
-        if not c or c.startswith("!="):
+        if not c:
+            had_invalid_clause = True
+            continue
+        if c.startswith("!="):
+            excl = c[2:].strip()
+            if not excl or re.search(r"\s", excl):
+                had_invalid_clause = True
             continue
         if c.startswith("<="):
             v = _parse_semver(c[2:])
             if v:
-                uppers.append(("<=", v))
+                uppers.append(("<=", v, False))
+            else:
+                had_invalid_clause = True
         elif c.startswith("<"):
+            detail = _parse_semver_detail(c[1:])
+            if detail:
+                uppers.append(("<", detail[0], detail[1]))
+            else:
+                had_invalid_clause = True
+        elif c.startswith("==="):
+            v = _parse_semver(c[3:])
+            if v:
+                lowers.append(v)
+                uppers.append(("<=", v, False))
+            else:
+                had_invalid_clause = True
+        elif c.startswith("=="):
+            v = _parse_semver(c[2:])
+            if v:
+                lowers.append(v)
+                uppers.append(("<=", v, False))
+            else:
+                had_invalid_clause = True
+        elif c.startswith("^"):
             v = _parse_semver(c[1:])
             if v:
-                uppers.append(("<", v))
+                lowers.append(v)
+                if v[0] > 0:
+                    uppers.append(("<", (v[0] + 1, 0, 0), False))
+                elif v[1] > 0:
+                    uppers.append(("<", (0, v[1] + 1, 0), False))
+                else:
+                    uppers.append(("<", (0, 0, v[2] + 1), False))
+            else:
+                had_invalid_clause = True
+        elif c.startswith("~="):
+            raw_v = c[2:].strip()
+            v = _parse_semver(raw_v)
+            if v:
+                lowers.append(v)
+                parts_cnt = len(raw_v.lstrip("vV").split("-", 1)[0].split("+", 1)[0].split("."))
+                if parts_cnt <= 2:
+                    uppers.append(("<", (v[0] + 1, 0, 0), False))
+                else:
+                    uppers.append(("<", (v[0], v[1] + 1, 0), False))
+            else:
+                had_invalid_clause = True
+        elif c.startswith("~"):
+            raw_v = c[1:].strip()
+            v = _parse_semver(raw_v)
+            if v:
+                lowers.append(v)
+                parts_cnt = len(raw_v.lstrip("vV").split("-", 1)[0].split("+", 1)[0].split("."))
+                if parts_cnt <= 1:
+                    uppers.append(("<", (v[0] + 1, 0, 0), False))
+                else:
+                    uppers.append(("<", (v[0], v[1] + 1, 0), False))
+            else:
+                had_invalid_clause = True
+        elif c.startswith((">=", ">")):
+            v = _parse_semver(c[2:] if c.startswith(">=") else c[1:])
+            if v:
+                lowers.append(v)
+            else:
+                had_invalid_clause = True
+        elif c.startswith("="):
+            v = _parse_semver(c[1:])
+            if v:
+                lowers.append(v)
+                uppers.append(("<=", v, False))
+            else:
+                had_invalid_clause = True
         else:
+            # Bare pin (e.g. "1.2.3") constrains upper version to exact tuple.
             v = _parse_semver(c)
             if v:
                 lowers.append(v)
-    return lowers, uppers
+                uppers.append(("<=", v, False))
+            else:
+                had_invalid_clause = True
+    return lowers, uppers, had_invalid_clause
 
 
 def check_semver_bump_allowed(old_ver: str, new_ver: str) -> tuple[bool, str]:
-    """Allow patch/minor dependency bumps; reject major version increases or upper-bound widening/removal."""
-    old_lowers, old_uppers = _extract_spec_bounds(old_ver)
-    new_lowers, new_uppers = _extract_spec_bounds(new_ver)
-
-    if old_uppers and not new_uppers:
-        return False, f"major_upper_bound_dropped:{old_ver}->{new_ver}"
-
-    if old_uppers and new_uppers:
-        old_max_major = max(
-            u[0] if (op == "<=" or u[1:] != (0, 0)) else max(0, u[0] - 1)
-            for op, u in old_uppers
-        )
-        new_max_major = max(
-            u[0] if (op == "<=" or u[1:] != (0, 0)) else max(0, u[0] - 1)
-            for op, u in new_uppers
-        )
-        if new_max_major > old_max_major:
-            return False, f"major_upper_bound_widened:{old_ver}->{new_ver}"
-
-    old_t = old_lowers[0] if old_lowers else _parse_semver(old_ver)
-    if old_t is None or (not new_lowers and _parse_semver(new_ver) is None):
+    """Allow patch/minor dependency bumps; reject major version increases, union widening, or upper-bound removal."""
+    old_branch_strs = _split_union_branches(old_ver)
+    new_branch_strs = _split_union_branches(new_ver)
+    if not old_branch_strs or not new_branch_strs:
         return False, f"unparseable_semver:{old_ver}->{new_ver}"
 
-    candidates = new_lowers if new_lowers else [_parse_semver(new_ver)]
-    for cand in candidates:
-        assert cand is not None
-        if cand[0] > old_t[0]:
-            return False, f"major_bump_blocked:{old_ver}->{new_ver}"
+    old_branches = [_extract_spec_bounds(b) for b in old_branch_strs]
+    new_branches = [_extract_spec_bounds(b) for b in new_branch_strs]
+    if any(bad for _, _, bad in old_branches) or any(bad for _, _, bad in new_branches):
+        return False, f"unparseable_semver:{old_ver}->{new_ver}"
 
-    new_t = max(candidates)  # type: ignore[type-var]
-    if new_t < old_t:
-        return False, f"downgrade_blocked:{old_ver}->{new_ver}"
-    if new_t[1] > old_t[1]:
+    old_all_lowers = [v for lowers, _, _ in old_branches for v in lowers]
+    old_t = min(old_all_lowers) if old_all_lowers else None
+    if old_t is None:
+        return False, f"unparseable_semver:{old_ver}->{new_ver}"
+
+    old_all_have_uppers = all(bool(uppers) for _, uppers, _ in old_branches)
+    old_max_major = (
+        max(
+            min(_upper_max_major(op, u, after_rel) for op, u, after_rel in uppers)
+            for _, uppers, _ in old_branches
+        )
+        if old_all_have_uppers
+        else None
+    )
+
+    best_new_t: tuple[int, int, int] | None = None
+    for b_lowers, b_uppers, _ in new_branches:
+        if old_all_have_uppers and not b_uppers:
+            return False, f"major_upper_bound_dropped:{old_ver}->{new_ver}"
+        if old_max_major is not None and b_uppers:
+            branch_max_major = min(_upper_max_major(op, u, after_rel) for op, u, after_rel in b_uppers)
+            if branch_max_major > old_max_major:
+                return False, f"major_upper_bound_widened:{old_ver}->{new_ver}"
+
+        if old_all_lowers and not b_lowers:
+            return False, f"downgrade_blocked:{old_ver}->{new_ver}"
+        candidates = b_lowers if b_lowers else ([b_uppers[0][1]] if b_uppers else [])
+        if not candidates:
+            return False, f"unparseable_semver:{old_ver}->{new_ver}"
+        for cand in candidates:
+            if cand[0] > old_t[0]:
+                return False, f"major_bump_blocked:{old_ver}->{new_ver}"
+        b_max = max(candidates)
+        if b_max < old_t:
+            return False, f"downgrade_blocked:{old_ver}->{new_ver}"
+        if best_new_t is None or b_max > best_new_t:
+            best_new_t = b_max
+
+    assert best_new_t is not None
+    if best_new_t[1] > old_t[1]:
         return True, "minor"
-    if new_t[2] > old_t[2]:
+    if best_new_t[2] > old_t[2]:
         return True, "patch"
     return True, "unchanged"
 
@@ -271,6 +406,10 @@ def _extract_structured_deps_from_file(path: Path) -> dict[str, list[str]]:
                     m = _REQ_SPEC_RE.match(req)
                     if m:
                         deps[_canon_pkg(m.group(1))].append(m.group(2).strip())
+                    else:
+                        bm = _BARE_REQ_RE.match(req)
+                        if bm:
+                            deps[_canon_pkg(bm.group(1))].append("")
             opt = proj.get("optional-dependencies")
             if isinstance(opt, dict):
                 for group_reqs in opt.values():
@@ -280,6 +419,10 @@ def _extract_structured_deps_from_file(path: Path) -> dict[str, list[str]]:
                                 m = _REQ_SPEC_RE.match(req)
                                 if m:
                                     deps[_canon_pkg(m.group(1))].append(m.group(2).strip())
+                                else:
+                                    bm = _BARE_REQ_RE.match(req)
+                                    if bm:
+                                        deps[_canon_pkg(bm.group(1))].append("")
         # Cargo.toml / Poetry dependencies tables
         for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
             tbl = data.get(sec)
@@ -340,6 +483,10 @@ def _extract_structured_deps_from_file(path: Path) -> dict[str, list[str]]:
         m = _REQ_SPEC_RE.match(s)
         if m:
             deps[_canon_pkg(m.group(1))].append(m.group(2).strip())
+        else:
+            bm = _BARE_REQ_RE.match(s)
+            if bm:
+                deps[_canon_pkg(bm.group(1))].append("")
     return deps
 
 
@@ -428,6 +575,8 @@ def run_security_hunter(
         teardown_opts,
     ):
         for attempt in range(spec.resource_limits.max_retries + 1):
+            if attempt > 0:
+                reset_worktree_to_base(handle.path, handle.base_sha)
             raw_summary = candidate_fn(handle, attempt) or f"Patched security issue {slug}."
             safe_summary = redact_secrets(raw_summary)
             committed = commit_worktree_changes(handle.path, f"sec({slug}): attempt {attempt + 1}")
@@ -456,6 +605,7 @@ def run_security_hunter(
                 regression_tests=regression_tests,
                 base_root_for_immutability=root,
                 allow_test_edit=verdict.allow_test_edit,
+                env=handle.env,
             )
             last_oracle = replace(
                 raw_oracle,

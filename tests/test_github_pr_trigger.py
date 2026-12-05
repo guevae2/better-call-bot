@@ -109,6 +109,11 @@ def _comment_payload(
     }
     if is_pr:
         issue["pull_request"] = {"url": f"https://api.github.com/repos/org/repo/pulls/{number}"}
+        if pr_payload is None:
+            pr_payload = {
+                "head": {"repo": {"fork": False, "full_name": "org/repo"}},
+                "base": {"repo": {"full_name": "org/repo"}},
+            }
     payload: dict = {
         "repository": {"full_name": "org/repo"},
         "sender": {"login": actor, "type": "User"},
@@ -161,7 +166,7 @@ def test_yaml_template_github_pr_and_inbox_security_guards() -> None:
     pr_yaml = scheduler.render_schedule("github-pr", repo_path=".", bot_name="bug-hunter")
     assert "pull_request_target" not in pr_yaml
     pr_doc = yaml.safe_load(pr_yaml)
-    assert pr_doc["permissions"] == {"contents": "read"}
+    assert pr_doc["permissions"] == {"contents": "read", "pull-requests": "read"}
 
     on_cfg = pr_doc.get("on") if "on" in pr_doc else pr_doc[True]
     assert set(on_cfg.keys()) == {"issues", "issue_comment", "pull_request"}

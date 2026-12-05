@@ -558,14 +558,12 @@ def resolve_inbox_dir(
     if hub_base is not None:
         safe_slug = validate_slug(target.slug)
         inbox_dir = hub_base / "projects" / safe_slug / "inbox"
-        if inbox_dir.exists() or inbox_dir.is_symlink():
-            _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
+        _assert_contained_no_symlinks(inbox_dir, hub_base, label="inbox_dir")
         return inbox_dir
 
     repo_path = _resolve_safe_dir_path(target.repo_path, label="target.repo_path")
     inbox_dir = repo_path / ".bcb" / "inbox"
-    if inbox_dir.exists() or inbox_dir.is_symlink():
-        _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
+    _assert_contained_no_symlinks(inbox_dir, repo_path, label="inbox_dir")
     return inbox_dir
 
 
@@ -626,8 +624,7 @@ def refresh_snapshot(
     safe_slug = validate_slug(target.slug)
     safe_tag = validate_tag(target.tag or "BCB")
     snapshot_path = hub_base / "projects" / safe_slug / "snapshot.md"
-    if snapshot_path.exists() or snapshot_path.is_symlink():
-        _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
+    _assert_contained_no_symlinks(snapshot_path, hub_base, label="snapshot_path")
 
     git_root = hub_base if (commit_and_push and (hub_base / ".git").exists()) else None
     return dispatcher.refresh_project_snapshot(

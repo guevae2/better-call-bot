@@ -14,7 +14,7 @@ MAX_NOTE_BYTES = 200 * 1024  # 204,800 B
 MAX_SNAPSHOT_BYTES = 16 * 1024  # 16,384 B
 
 LINE_BREAK_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
-MARKDOWN_LINK_TARGET_RE = re.compile(r"\]\((?:file|https?)://(?:[^\s()]+|\([^\s()]*\))+\)")
+MARKDOWN_LINK_TARGET_RE = re.compile(r"\]\((?:file|https?)://(?:[^\s()]|\([^\s()]*\))+\)")
 
 MODEL_RE = re.compile(
     r"\b(deep[- ]?seek|qwen\w*|haiku|sonnet|opus|claude|gemma|mistral|mixtral|"

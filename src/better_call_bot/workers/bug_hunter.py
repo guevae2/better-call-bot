@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import time
 import uuid
 
@@ -18,6 +18,7 @@ from better_call_bot.workers.base import (
     capture_tree_fingerprint,
     commit_worktree_changes,
     extract_worktree_changed_files,
+    reset_worktree_to_base,
     write_semi_draft,
 )
 
@@ -85,11 +86,17 @@ def run_bug_hunter(
         teardown_opts,
     ):
         for attempt in range(spec.resource_limits.max_retries + 1):
+            if attempt > 0:
+                reset_worktree_to_base(handle.path, handle.base_sha)
             summary_note = candidate_fn(handle, attempt) or f"Fixed {slug} with regression coverage."
             committed = commit_worktree_changes(handle.path, f"fix({slug}): attempt {attempt + 1}")
             files_touched = extract_worktree_changed_files(handle.path, handle.base_sha)
             verify_verdict_alignment(verdict, target_paths=files_touched, repo_root=handle.path)
             last_patch = bundler.export_worktree_patch(handle.path, handle.base_sha) if committed else ""
+
+            effective_reg_tests = tuple(regression_tests) or tuple(
+                p for p in files_touched if oracle._is_named_test_file(PurePosixPath(p.replace("\\", "/")))
+            )
 
             last_oracle = oracle.run_oracle(
                 handle.path,
@@ -99,13 +106,14 @@ def run_bug_hunter(
                 lint_command=lint_command,
                 base_sha=handle.base_sha,
                 base_worktree_for_r2g=root,
-                regression_tests=regression_tests,
+                regression_tests=effective_reg_tests,
                 base_root_for_immutability=root,
                 allow_test_edit=verdict.allow_test_edit,
+                env=handle.env,
             )
 
             # Enforce non-empty regression_tests & R2G proof in bug_hunter mode: auto.
-            if last_oracle.s_test == 1 and (not regression_tests or not last_oracle.red_to_green_verified):
+            if last_oracle.s_test == 1 and (not effective_reg_tests or not last_oracle.red_to_green_verified):
                 last_oracle = replace(
                     last_oracle,
                     s_test=0,

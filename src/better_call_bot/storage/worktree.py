@@ -18,7 +18,13 @@ import tempfile
 from typing import Any
 
 from better_call_bot.gates.judge import ROLE_CRITICALITY
-from better_call_bot.storage.locking import ProcessLeaseRegistry, atomic_write_json
+from better_call_bot.storage.bundler import RESERVED_PROPOSAL_DIRS
+from better_call_bot.storage.locking import (
+    AtomicFileLock,
+    ProcessLeaseRegistry,
+    atomic_write_json,
+    run_noninteractive_subprocess,
+)
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 
@@ -51,14 +57,7 @@ def _slugify(value: str) -> str:
 
 
 def _run_git(repo_root: Path, args: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
-    )
+    proc = run_noninteractive_subprocess(["git", *args], cwd=repo_root, timeout=30.0)
     if check and proc.returncode != 0:
         raise WorktreeError(
             f"git {' '.join(args)} failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
@@ -229,21 +228,27 @@ def teardown_worktree(
     _run_git(root, ["worktree", "remove", "--force", "--", str(wt)], check=False)
     _run_git(root, ["worktree", "prune"], check=False)
 
-    if wt.exists() and state_dir is not None:
-        wt_root = Path(os.path.realpath(state_dir)) / "worktrees"
-        _assert_inside(wt, wt_root)
-        shutil.rmtree(wt, ignore_errors=False)
+    rmtree_exc: OSError | None = None
+    try:
+        if wt.exists() and state_dir is not None:
+            wt_root = Path(os.path.realpath(state_dir)) / "worktrees"
+            _assert_inside(wt, wt_root)
+            shutil.rmtree(wt, ignore_errors=False)
+    except OSError as exc:
+        rmtree_exc = exc
+    finally:
+        if state_dir is not None:
+            cache_root = Path(os.path.realpath(state_dir)) / "caches"
+            task_cache = cache_root / wt.name
+            if task_cache.exists():
+                _assert_inside(task_cache, cache_root)
+                shutil.rmtree(task_cache, ignore_errors=True)
 
-    if state_dir is not None:
-        cache_root = Path(os.path.realpath(state_dir)) / "caches"
-        task_cache = cache_root / wt.name
-        if task_cache.exists():
-            _assert_inside(task_cache, cache_root)
-            shutil.rmtree(task_cache, ignore_errors=True)
-
-    if branch_name and not keep_branch:
-        safe_branch = _validate_git_ref(branch_name, "branch_name")
-        _run_git(root, ["branch", "-D", "--", safe_branch], check=False)
+        if branch_name and not keep_branch:
+            safe_branch = _validate_git_ref(branch_name, "branch_name")
+            _run_git(root, ["branch", "-D", "--", safe_branch], check=False)
+    if rmtree_exc is not None:
+        raise rmtree_exc
 
 
 @contextmanager
@@ -264,7 +269,7 @@ def managed_worktree(
     state = Path(os.path.realpath(state_dir))
     safe_task_id = _validate_segment(task_id, "task_id")
     registry = lease_registry or ProcessLeaseRegistry(state / "leases.json")
-    registry.acquire(safe_task_id, metadata={"role": role, "slug": slug})
+    lease = registry.acquire(safe_task_id, metadata={"role": role, "slug": slug})
     teardown_opts: dict[str, bool] = {"keep_branch": False}
     handle: WorktreeHandle | None = None
     try:
@@ -279,17 +284,23 @@ def managed_worktree(
             probe_bind=probe_bind,
             used_ports=used_ports,
         )
-        yield handle, teardown_opts
+        try:
+            yield handle, teardown_opts
+        finally:
+            if handle is not None:
+                teardown_worktree(
+                    repo_root,
+                    handle.path,
+                    state_dir=state,
+                    branch_name=handle.branch_name,
+                    keep_branch=bool(teardown_opts.get("keep_branch", False)),
+                )
     finally:
-        if handle is not None:
-            teardown_worktree(
-                repo_root,
-                handle.path,
-                state_dir=state,
-                branch_name=handle.branch_name,
-                keep_branch=bool(teardown_opts.get("keep_branch", False)),
-            )
-        registry.release(safe_task_id)
+        registry.release(
+            safe_task_id,
+            owner_pid=lease.pid,
+            owner_start_time=lease.process_start_time,
+        )
 
 
 def reconcile_worktrees(
@@ -305,42 +316,60 @@ def reconcile_worktrees(
     reclaimed: list[str] = []
     worktrees_root = state / "worktrees"
 
-    with lease_registry.locked():
-        lease_registry.reclaim_stale(now=now)
-        active_ids = {rec.lease_id for rec in lease_registry.list_active()}
+    try:
+        with lease_registry.locked():
+            lease_registry.reclaim_stale(now=now)
+            active_ids = {rec.lease_id for rec in lease_registry.list_active()}
 
-        if worktrees_root.is_dir() and not worktrees_root.is_symlink():
-            for entry in sorted(worktrees_root.iterdir()):
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                try:
-                    _assert_inside(entry, worktrees_root)
-                except WorktreeError:
-                    continue
-                task_id = entry.name
-                if task_id in active_ids:
-                    continue
-                # Detect branch name from worktree HEAD before removal so orphan bot/* branch cleans up too.
-                branch_proc = subprocess.run(
-                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                    cwd=entry,
-                    capture_output=True,
-                    text=True,
-                    shell=False,
-                    check=False,
-                )
-                branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
-                if branch == "HEAD" or not (branch and branch.startswith("bot/")):
-                    branch = None
-                teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
-                reclaimed.append(task_id)
-
-    _run_git(root, ["worktree", "prune"], check=False)
+            if worktrees_root.is_dir() and not worktrees_root.is_symlink():
+                for entry in sorted(worktrees_root.iterdir()):
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    try:
+                        _assert_inside(entry, worktrees_root)
+                    except WorktreeError:
+                        continue
+                    task_id = entry.name
+                    if task_id in active_ids:
+                        continue
+                    # Detect branch name from worktree HEAD before removal so orphan bot/* branch cleans up too.
+                    branch_proc = run_noninteractive_subprocess(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        cwd=entry,
+                        timeout=15.0,
+                    )
+                    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+                    if branch == "HEAD" or not (branch and branch.startswith("bot/")):
+                        branch = None
+                    try:
+                        teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
+                        reclaimed.append(task_id)
+                    except (OSError, WorktreeError):
+                        continue
+    finally:
+        _run_git(root, ["worktree", "prune"], check=False)
     return reclaimed
 
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_rebase_status_locked(p_dir: Path, bundle_dir: Path, status: str) -> bool:
+    """Persist `rebase_status` ONLY if `bundle_dir` and `state-packet.v1.json` still exist under lock."""
+    with AtomicFileLock(p_dir / ".proposals"):
+        packet_path = bundle_dir / "state-packet.v1.json"
+        if not bundle_dir.is_dir() or not packet_path.is_file() or packet_path.is_symlink():
+            return False
+        try:
+            fresh = _load_json(packet_path)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(fresh, dict):
+            return False
+        fresh["rebase_status"] = status
+        atomic_write_json(packet_path, fresh)
+        return True
 
 
 def tag_proposal_conflicts(
@@ -361,32 +390,42 @@ def tag_proposal_conflicts(
         return {}
 
     candidates: list[tuple[tuple[Any, ...], Path, dict[str, Any], Path]] = []
-    ignored_dirs = {"applied", "old", "quarantine"}
 
-    for bundle_dir in sorted(p_dir.iterdir()):
-        if bundle_dir.is_symlink() or not bundle_dir.is_dir() or bundle_dir.name in ignored_dirs:
-            continue
-        try:
-            _assert_inside(bundle_dir, p_dir)
-        except WorktreeError:
-            continue
-        packet_path = bundle_dir / "state-packet.v1.json"
-        patch_path = bundle_dir / "patch.diff"
-        judge_path = bundle_dir / "judge.json"
-        if packet_path.is_symlink() or judge_path.is_symlink():
-            continue
-        if not (packet_path.is_file() and patch_path.is_file()):
-            continue
-        packet = _load_json(packet_path)
-        judge_data = _load_json(judge_path) if judge_path.is_file() else {}
-        sort_key = (
-            -float(judge_data.get("q_score", 0.0)),
-            ROLE_CRITICALITY.get(str(packet.get("role", "custom")), 99),
-            int(judge_data.get("upstream_dep_order", 0)),
-            float(judge_data.get("s_blast", 0.0)),
-            str(packet.get("proposal_id", bundle_dir.name)),
-        )
-        candidates.append((sort_key, bundle_dir, packet, patch_path))
+    with AtomicFileLock(p_dir / ".proposals"):
+        for bundle_dir in sorted(p_dir.iterdir()):
+            if (
+                bundle_dir.is_symlink()
+                or not bundle_dir.is_dir()
+                or bundle_dir.name.startswith(".")
+                or bundle_dir.name in RESERVED_PROPOSAL_DIRS
+            ):
+                continue
+            try:
+                _assert_inside(bundle_dir, p_dir)
+            except WorktreeError:
+                continue
+            packet_path = bundle_dir / "state-packet.v1.json"
+            patch_path = bundle_dir / "patch.diff"
+            judge_path = bundle_dir / "judge.json"
+            if packet_path.is_symlink() or judge_path.is_symlink():
+                continue
+            if not (packet_path.is_file() and patch_path.is_file()):
+                continue
+            try:
+                packet = _load_json(packet_path)
+                judge_data = _load_json(judge_path) if judge_path.is_file() else {}
+                if not isinstance(packet, dict) or not isinstance(judge_data, dict):
+                    continue
+                sort_key = (
+                    -float(judge_data.get("q_score", 0.0)),
+                    ROLE_CRITICALITY.get(str(packet.get("role", "custom")), 99),
+                    int(judge_data.get("upstream_dep_order", 0)),
+                    float(judge_data.get("s_blast", 0.0)),
+                    str(packet.get("proposal_id", bundle_dir.name)),
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+                continue
+            candidates.append((sort_key, bundle_dir, packet, patch_path))
 
     if not candidates:
         return {}
@@ -401,81 +440,69 @@ def tag_proposal_conflicts(
         try:
             for _sort_key, bundle_dir, packet, patch_path in candidates:
                 proposal_id = str(packet.get("proposal_id", bundle_dir.name))
+                if not bundle_dir.is_dir() or not patch_path.is_file():
+                    continue
                 if patch_path.is_symlink():
                     status = "NEEDS_REBASE"
-                    packet["rebase_status"] = status
-                    atomic_write_json(bundle_dir / "state-packet.v1.json", packet)
-                    statuses[proposal_id] = status
+                    if _write_rebase_status_locked(p_dir, bundle_dir, status):
+                        statuses[proposal_id] = status
                     continue
                 # Check against HEAD + cumulative higher-priority CLEAN patches in temp probe worktree.
-                check_proc = subprocess.run(
-                    ["git", "apply", "--check", "--3way", "--", str(patch_path)],
+                check_proc = run_noninteractive_subprocess(
+                    ["git", "-c", "core.hooksPath=/dev/null", "apply", "--check", "--3way", "--", str(patch_path)],
                     cwd=probe_wt,
-                    capture_output=True,
-                    text=True,
-                    shell=False,
-                    check=False,
+                    timeout=30.0,
                 )
                 has_conflict = "with conflicts" in check_proc.stderr.lower()
                 if check_proc.returncode == 0 and not has_conflict:
                     # Commit cumulative CLEAN patches to probe HEAD so a later failed apply
                     # resets only the failing patch and preserves earlier CLEAN patches.
-                    apply_proc = subprocess.run(
-                        ["git", "apply", "--index", "--3way", "--", str(patch_path)],
+                    apply_proc = run_noninteractive_subprocess(
+                        ["git", "-c", "core.hooksPath=/dev/null", "apply", "--index", "--3way", "--", str(patch_path)],
                         cwd=probe_wt,
-                        capture_output=True,
-                        text=True,
-                        shell=False,
-                        check=False,
+                        timeout=30.0,
                     )
                     if apply_proc.returncode == 0 and "with conflicts" not in apply_proc.stderr.lower():
-                        commit_proc = subprocess.run(
+                        commit_proc = run_noninteractive_subprocess(
                             [
                                 "git",
+                                "-c",
+                                "core.hooksPath=/dev/null",
                                 "-c",
                                 "user.name=BCB Probe",
                                 "-c",
                                 "user.email=probe@local",
                                 "commit",
+                                "--no-verify",
                                 "--no-gpg-sign",
                                 "--allow-empty",
                                 "-m",
                                 f"probe:{proposal_id}",
                             ],
                             cwd=probe_wt,
-                            capture_output=True,
-                            text=True,
-                            shell=False,
-                            check=False,
+                            timeout=30.0,
                         )
                         if commit_proc.returncode == 0:
                             status = "CLEAN"
                         else:
                             status = "NEEDS_REBASE"
-                            subprocess.run(
-                                ["git", "reset", "--hard", "HEAD"],
+                            run_noninteractive_subprocess(
+                                ["git", "-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD"],
                                 cwd=probe_wt,
-                                capture_output=True,
-                                text=True,
-                                shell=False,
-                                check=False,
+                                timeout=15.0,
                             )
                     else:
                         status = "NEEDS_REBASE"
-                        subprocess.run(
-                            ["git", "reset", "--hard", "HEAD"],
+                        run_noninteractive_subprocess(
+                            ["git", "-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD"],
                             cwd=probe_wt,
-                            capture_output=True,
-                            text=True,
-                            shell=False,
-                            check=False,
+                            timeout=15.0,
                         )
                 else:
                     status = "NEEDS_REBASE"
 
-                packet["rebase_status"] = status
-                atomic_write_json(bundle_dir / "state-packet.v1.json", packet)
-                statuses[proposal_id] = status
+                if _write_rebase_status_locked(p_dir, bundle_dir, status):
+                    statuses[proposal_id] = status
         finally:
             teardown_worktree(root, probe_wt, keep_branch=False)
 

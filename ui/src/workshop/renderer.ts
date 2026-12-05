@@ -42,7 +42,7 @@ export const HD_H = LOGICAL_H * HD_SCALE; // 540
 
 const CUSTOM_BOT_PALETTES: ReadonlyArray<{ accent: string; accentDark: string; eyeCol: string }> = [
   { accent: "#2dd4bf", accentDark: "#0f766e", eyeCol: "#5eead4" },
-  { accent: "#fb7185", accentDark: "#be123c", eyeCol: "#fda4af" },
+  { accent: "#f472b6", accentDark: "#be185d", eyeCol: "#f9a8d4" },
   { accent: "#818cf8", accentDark: "#4338ca", eyeCol: "#a5b4fc" },
   { accent: "#a3e635", accentDark: "#4d7c0f", eyeCol: "#bef264" },
   { accent: "#fb923c", accentDark: "#c2410c", eyeCol: "#fdba74" },
@@ -80,7 +80,7 @@ export function resolveBotAppearance(
 ): BotVisualProfile {
   const gear = ROLE_GEAR[worker.role] ?? "fin";
   const rawKey = (worker.rawRole || "").trim().toLowerCase();
-  const canonical = CANONICAL_ACCENTS[rawKey];
+  const canonical = Object.hasOwn(CANONICAL_ACCENTS, rawKey) ? CANONICAL_ACCENTS[rawKey] : undefined;
   if (canonical && worker.role !== "worker") {
     return { ...canonical, gear, isCustomAccent: false };
   }
@@ -965,10 +965,16 @@ function drawWorkerUnit(
     if (prof.gear === "dish") {
       ctx.strokeStyle = prof.accent; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(cx + 4, y - 36); ctx.lineTo(cx + 7.5, y - 42); ctx.stroke();
       ctx.beginPath(); ctx.arc(cx + 7.5, y - 43, 2.3, 0, Math.PI * 2); ctx.fill();
+    } else if (prof.gear === "lamp") {
+      rrect(ctx, cx - 6, y - 39.2, 12, 3.6, 1.8); ctx.fillStyle = prof.accent; ctx.fill();
+      ctx.fillStyle = "#fef9c3"; ctx.beginPath(); ctx.arc(cx, y - 37.4, 1.9, 0, Math.PI * 2); ctx.fill();
     } else if (prof.gear === "halo") {
       ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.ellipse(cx, y - 41, 8, 2.2, 0, 0, Math.PI * 2); ctx.stroke();
     } else if (prof.gear === "coils") {
       for (const dx of [-4.5, 4.5]) { ctx.fillStyle = prof.accent; ctx.beginPath(); ctx.arc(cx + dx, y - 39, 1.9, 0, Math.PI * 2); ctx.fill(); }
+    } else {
+      ctx.fillStyle = prof.accent;
+      ctx.beginPath(); ctx.moveTo(cx - 2.6, y - 36); ctx.lineTo(cx + (w.facingLeft ? 4.5 : -4.5), y - 42.5); ctx.lineTo(cx + 3, y - 36); ctx.closePath(); ctx.fill();
     }
     rrect(ctx, cx - 9.2, y - 28.5, 18.4, 10.5, 4.2); ctx.fillStyle = "#030712"; ctx.fill();
     drawOledEyes(ctx, cx + gaze * 1.3, y - 23.2, mood, blink, prof.eyeCol, tick, cx, y - 29);
@@ -1023,7 +1029,7 @@ function drawWorkerUnit(
 export function renderWorkshopFrame(
   ctx: CanvasRenderingContext2D,
   state: RenderFrameState,
-  _spriteCache: SpriteCache,
+  _spriteCache?: SpriteCache,
 ): void {
   const wTheme: WorkshopThemeId = state.workshopTheme ?? "studio";
   const day = state.theme === "light";

@@ -1,3 +1,4 @@
+import "./zod-jitless";
 import {
   App,
   applyDocumentTheme,
@@ -14,6 +15,7 @@ import {
   buildFileUri,
   el,
   formatShortTime,
+  parseCmd,
   renderUnifiedDiff,
 } from "./dom";
 import { BoundedToolClient } from "./rpc";
@@ -52,8 +54,6 @@ const ToggleAuxPaneResultSchema = z
     isError: z.boolean().optional(),
   })
   .passthrough();
-
-z.config({ jitless: true });
 
 interface AppStore {
   loading: boolean;
@@ -255,31 +255,11 @@ function renderStageGlyph(stage: BotStage): SVGSVGElement {
   return svgEl("svg", { viewBox: "0 0 16 16", class: "bcb-svg", "aria-hidden": "true" }, ring, inner);
 }
 
-function parseCmd(raw: string): string[] {
-  const s = raw.trim();
-  if (!s) return [];
-  if (s.startsWith("[")) {
-    try {
-      const p: unknown = JSON.parse(s);
-      if (Array.isArray(p) && p.every((x) => typeof x === "string")) {
-        return p.map((x) => x.trim()).filter(Boolean);
-      }
-    } catch {
-      /* fallback */
-    }
-  }
-  const out: string[] = [];
-  for (const m of s.matchAll(/"([^"]*)"|'([^']*)'|([^,\s]+)/g)) {
-    const tok = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (tok) out.push(tok);
-  }
-  return out;
-}
-
 const fmtCmd = (a?: readonly string[]) =>
-  Array.isArray(a) ? a.map((t) => (/[\s,]/.test(t) ? JSON.stringify(t) : t)).join(" ") : "";
+  Array.isArray(a) ? a.map((t) => (/[\s]/.test(t) ? JSON.stringify(t) : t)).join(" ") : "";
 
 function fld(label: string, ctrl: HTMLElement, full = false, hint?: HTMLElement): HTMLElement {
+  if (!ctrl.dataset.focusKey) ctrl.dataset.focusKey = `drawer:${label}`;
   return el("label", { className: full ? "bcb-f bcb-ff" : "bcb-f" }, el("span", { className: "bcb-fl" }, label), ctrl, hint);
 }
 
@@ -373,6 +353,7 @@ function renderDrawerView(
   onRender: () => void,
   onClose: () => void,
   onPreview: () => void,
+  onDraftEdit: () => void,
 ): HTMLElement {
   const busy = drawer.submitting;
   const mono = "bcb-input bcb-mono";
@@ -388,6 +369,7 @@ function renderDrawerView(
       d.mode = m;
       d.autoSwitchHint = m === "auto" && b === "ide";
       d.llm_backend = d.autoSwitchHint ? "local_http" : b;
+      onDraftEdit();
       onRender();
     };
     const hint = el(
@@ -398,16 +380,16 @@ function renderDrawerView(
         : BACKEND_DESCRIPTIONS[d.llm_backend],
     );
     fields = [
-      fld("Name", inp(d.name, !d.createOnly || busy, (v) => { d.name = v; }, "text", mono, "bug-hunter")),
-      fld("Role", sel(d.role, toOpts(Array.from(new Set([...BOT_ROLES, d.role].filter(Boolean)))), busy, (v) => { d.role = v; })),
+      fld("Name", inp(d.name, !d.createOnly || busy, (v) => { d.name = v; onDraftEdit(); }, "text", mono, "bug-hunter")),
+      fld("Role", sel(d.role, toOpts(Array.from(new Set([...BOT_ROLES, d.role].filter(Boolean)))), busy, (v) => { d.role = v; onDraftEdit(); })),
       fld("Mode", sel(d.mode, [["semi", "semi (Morning Review)"], ["auto", "auto (Autonomous)"]], busy, (v) => syncMB(v as BotMode, d.llm_backend))),
       fld("LLM Backend (0 UI secrets)", sel(d.llm_backend, toOpts(["ide", "local_http", "official_api"]), busy, (v) => syncMB(d.mode, v as LlmBackend)), false, hint),
-      fld("LLM Endpoint", inp(d.llm_endpoint, busy, (v) => { d.llm_endpoint = v; }, "text", mono, d.llm_backend === "official_api" ? "https://api.openai.com/v1" : "http://127.0.0.1:11434/v1")),
-      fld("Model Tier", sel(d.model_tier, toOpts(Array.from(new Set([...MODEL_TIERS, d.model_tier].filter(Boolean)))), busy, (v) => { d.model_tier = v; })),
-      fld("Trigger", sel(d.trigger_type, toOpts(["manual", "schedule", "event"]), busy, (v) => { d.trigger_type = v as TriggerType; })),
-      fld("Cron", inp(d.cron, busy, (v) => { d.cron = v; }, "text", mono, "*/15 * * * *")),
-      fld("Cooldown (s)", inp(d.cooldown_seconds, busy, (v) => { d.cooldown_seconds = v; }, "number", "bcb-input", undefined, { min: 60, step: 1 })),
-      fld("Goal", inp(d.goal, busy, (v) => { d.goal = v; }, "text", "bcb-input", "Bot goal"), true),
+      fld("LLM Endpoint", inp(d.llm_endpoint, busy, (v) => { d.llm_endpoint = v; onDraftEdit(); }, "text", mono, d.llm_backend === "official_api" ? "https://api.openai.com/v1" : "http://127.0.0.1:11434/v1")),
+      fld("Model Tier", sel(d.model_tier, toOpts(Array.from(new Set([...MODEL_TIERS, d.model_tier].filter(Boolean)))), busy, (v) => { d.model_tier = v; onDraftEdit(); })),
+      fld("Trigger", sel(d.trigger_type, toOpts(["manual", "schedule", "event"]), busy, (v) => { d.trigger_type = v as TriggerType; onDraftEdit(); })),
+      fld("Cron", inp(d.cron, busy, (v) => { d.cron = v; onDraftEdit(); }, "text", mono, "*/15 * * * *")),
+      fld("Cooldown (s)", inp(d.cooldown_seconds, busy, (v) => { d.cooldown_seconds = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: 60, step: 1 })),
+      fld("Goal", inp(d.goal, busy, (v) => { d.goal = v; onDraftEdit(); }, "text", "bcb-input", "Bot goal"), true),
       fld(
         "Instructions",
         el("textarea", {
@@ -418,6 +400,7 @@ function renderDrawerView(
           attrs: { rows: 3 },
           onInput: (e) => {
             d.instructions = (e.target as HTMLTextAreaElement).value;
+            onDraftEdit();
           },
         }),
         true,
@@ -431,8 +414,10 @@ function renderDrawerView(
           type: "checkbox",
           checked: d.enabled,
           disabled: busy,
+          dataset: { focusKey: "drawer:enabled" },
           onChange: (e) => {
             d.enabled = (e.target as HTMLInputElement).checked;
+            onDraftEdit();
           },
         }),
         "Enabled",
@@ -442,10 +427,10 @@ function renderDrawerView(
     const d = drawer.draft;
     title = "Workspace Settings (.bcb/config.yaml)";
     fields = [
-      fld("Default Mode", sel(d.default_mode, [["", "(Inherit manifest)"], ["semi", "semi"], ["auto", "auto"]], busy, (v) => { d.default_mode = v as "" | BotMode; })),
-      fld("Min Oracle Score (0.50–1.00)", inp(d.min_oracle_score, busy, (v) => { d.min_oracle_score = v; }, "number", "bcb-input", undefined, { min: "0.50", max: "1.00", step: "0.01" })),
-      fld("Test Command", inp(d.test_command, busy, (v) => { d.test_command = v; }, "text", mono, "pytest -q"), true),
-      fld("Lint Command", inp(d.lint_command, busy, (v) => { d.lint_command = v; }, "text", mono, "ruff check ."), true),
+      fld("Default Mode", sel(d.default_mode, [["", "(Inherit manifest)"], ["semi", "semi"], ["auto", "auto"]], busy, (v) => { d.default_mode = v as "" | BotMode; onDraftEdit(); })),
+      fld("Min Oracle Score (0.50–1.00)", inp(d.min_oracle_score, busy, (v) => { d.min_oracle_score = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: "0.50", max: "1.00", step: "0.01" })),
+      fld("Test Command", inp(d.test_command, busy, (v) => { d.test_command = v; onDraftEdit(); }, "text", mono, "pytest -q"), true),
+      fld("Lint Command", inp(d.lint_command, busy, (v) => { d.lint_command = v; onDraftEdit(); }, "text", mono, "ruff check ."), true),
     ];
   }
   actions.push(
@@ -535,7 +520,7 @@ function renderFleetGridView(
           "div",
           { className: "bcb-fleet-top" },
           el("span", { className: "bcb-bot-name bcb-mono" }, bot.bot_key),
-          el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "Enabled" : "Paused"),
+          el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, dataset: { focusKey: `toggle:${bot.bot_key}` }, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "Enabled" : "Paused"),
         ),
         el(
           "div",
@@ -610,7 +595,14 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   let pollTimer: number | null = null;
   let refreshInFlight = false;
   let activeLoad: Promise<void> | null = null;
-  let fetchSeq = 0;
+  let queuedForceIsRefresh: boolean | null = null;
+  let loadSeq = 0;
+  let pollSeq = 0;
+  let auditSeq = 0;
+  let actionSeq = 0;
+  let busyPreviewSeq = 0;
+  let userSwitchedTab = false;
+  let disposed = false;
 
   const workshop = createWorkshopController({
     initialTheme: readThemeMode(),
@@ -627,7 +619,17 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     },
   });
   workshop.setHidden(document.hidden);
-  window.addEventListener("pagehide", () => workshop.dispose(), { once: true });
+
+  function disposeDashboard(): void {
+    if (disposed) return;
+    disposed = true;
+    clearPollTimer();
+    clearCountdown();
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    rpc.flushPendingUiState();
+    workshop.dispose();
+  }
+  window.addEventListener("pagehide", disposeDashboard, { once: true });
 
   const s: AppStore = {
     loading: true,
@@ -676,6 +678,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   function shouldPoll(): boolean {
     const activeTab = normalizeTab(s.uiState.active_tab);
     return (
+      !disposed &&
       s.connected &&
       s.hasLoadedOnce &&
       (activeTab === "fleet" || activeTab === "workshop") &&
@@ -704,10 +707,36 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   function applyDashboardPayload(payload: DashboardStateResponse, requestedRepo?: string): void {
-    s.repoPath = payload.repo_path || requestedRepo || "";
+    const prevRepo = s.repoPath;
+    const nextRepo = payload.repo_path || requestedRepo || "";
+    if (prevRepo && nextRepo && prevRepo !== nextRepo) {
+      ++actionSeq;
+      ++busyPreviewSeq;
+      s.actionBusyProposalId = null;
+      s.activeDrawer = null;
+      if (s.pendingConfirm && !s.pendingConfirm.submitting) {
+        s.pendingConfirm = null;
+        clearCountdown();
+      }
+      s.auditEntries = [];
+      s.auditLoadedForRepo = null;
+    }
+    s.repoPath = nextRepo;
     s.proposals = Array.isArray(payload.proposals) ? payload.proposals : [];
     s.exceptions = Array.isArray(payload.exceptions) ? payload.exceptions : [];
-    s.bots = Array.isArray(payload.bots) ? payload.bots : [];
+    const incomingBots = Array.isArray(payload.bots) ? payload.bots : [];
+    if (s.togglingBots.size > 0) {
+      const prevByKey = new Map(s.bots.map((b) => [b.bot_key, b]));
+      s.bots = incomingBots.map((b) => {
+        if (s.togglingBots.has(b.bot_key)) {
+          const cur = prevByKey.get(b.bot_key);
+          if (cur) return { ...b, enabled: cur.enabled };
+        }
+        return b;
+      });
+    } else {
+      s.bots = incomingBots;
+    }
     if (payload.repo_config) s.repoConfig = payload.repo_config;
     s.uiState.filter_role = effectiveFilterRole();
     workshop.syncSnapshot({ bots: s.bots, proposals: s.proposals, exceptions: s.exceptions });
@@ -718,19 +747,26 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       syncPolling();
       return;
     }
-    const seq = ++fetchSeq;
+    const seq = ++pollSeq;
     refreshInFlight = true;
     try {
       const requestedRepo = s.uiState.selected_repo || s.repoPath || undefined;
       const args: Record<string, unknown> = { run_conflict_tagger: false };
       if (requestedRepo) args.repo_path = requestedRepo;
       const payload = await rpc.callTool<DashboardStateResponse>("app_get_dashboard_state", args);
-      if (seq !== fetchSeq || !shouldPoll()) return;
+      if (seq !== pollSeq || !shouldPoll() || disposed) return;
       if (!payload.error) {
         applyDashboardPayload(payload, requestedRepo);
         if (normalizeTab(s.uiState.active_tab) === "workshop") {
-          // workshop.syncSnapshot already ran inside applyDashboardPayload.
+          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader());
+          document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
+          const exNode = renderExceptionsBanner();
+          document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
         } else if (s.activeDrawer) {
+          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader());
+          document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
+          const exNode = renderExceptionsBanner();
+          document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
           document.getElementById("bcb-fleet-grid-wrap")?.replaceWith(
             renderFleetGridView(
               s.bots,
@@ -747,7 +783,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       // Transient poll errors retry on next tick while active.
     } finally {
       refreshInFlight = false;
-      syncPolling();
+      if (!disposed) syncPolling();
     }
   }
 
@@ -776,8 +812,8 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         badge.textContent = text;
         badge.className = expired ? "bcb-badge bcb-badge-danger" : "bcb-badge bcb-badge-info";
       }
-      if (confirmBtn && expired) {
-        confirmBtn.disabled = true;
+      if (expired) {
+        if (confirmBtn) confirmBtn.disabled = true;
         clearCountdown();
       }
     }, 1000);
@@ -785,33 +821,45 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   async function loadAuditLog(force = false): Promise<void> {
     if (!force && s.auditLoadedForRepo === s.repoPath && s.auditEntries.length > 0) return;
+    const myAuditSeq = ++auditSeq;
+    const targetRepo = s.repoPath;
     s.auditLoading = true;
     render();
     try {
       const args: Record<string, unknown> = { limit: 50 };
-      if (s.repoPath) args.repo_path = s.repoPath;
+      if (targetRepo) args.repo_path = targetRepo;
       const res = await rpc.callTool<AuditLogResponse>("app_get_audit_log", args);
+      if (myAuditSeq !== auditSeq || disposed || s.repoPath !== targetRepo) return;
       if (res.error) {
         s.banner = { kind: "error", title: "Failed to load audit history", detail: res.error };
       } else {
         s.auditEntries = Array.isArray(res.entries) ? res.entries : [];
-        s.auditLoadedForRepo = s.repoPath;
+        s.auditLoadedForRepo = targetRepo;
       }
     } catch (err) {
+      if (myAuditSeq !== auditSeq || disposed) return;
       s.banner = {
         kind: "error",
         title: "Failed to load audit history",
         detail: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      s.auditLoading = false;
-      render();
+      if (myAuditSeq === auditSeq) {
+        s.auditLoading = false;
+        render();
+      }
     }
   }
 
-  function loadDashboard(isRefresh: boolean): Promise<void> {
-    if (activeLoad) return activeLoad;
-    ++fetchSeq;
+  function loadDashboard(isRefresh: boolean, forceReload = false): Promise<void> {
+    if (activeLoad) {
+      if (forceReload) {
+        queuedForceIsRefresh = queuedForceIsRefresh === null ? isRefresh : (queuedForceIsRefresh && isRefresh);
+      }
+      return activeLoad;
+    }
+    const myLoadSeq = ++loadSeq;
+    ++pollSeq;
     const task = (async () => {
       if (isRefresh) s.refreshing = true;
       else s.loading = true;
@@ -824,33 +872,39 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         if (requestedRepo) args.repo_path = requestedRepo;
 
         const payload = await rpc.callTool<DashboardStateResponse>("app_get_dashboard_state", args);
+        if (myLoadSeq !== loadSeq || disposed) return;
         if (payload.error) {
           s.banner = { kind: "error", title: "Unable to load dashboard state", detail: payload.error };
           return;
         }
         applyDashboardPayload(payload, requestedRepo);
         s.hasLoadedOnce = true;
-        s.initialToolArgsTab = null;
-        s.initialToolArgsRepo = null;
 
-        if (!isRefresh) {
+        const arrivedNewerRepo = s.initialToolArgsRepo !== explicitRepo && Boolean(s.initialToolArgsRepo);
+        const arrivedNewerTab = s.initialToolArgsTab !== explicitTab && Boolean(s.initialToolArgsTab);
+        if (s.initialToolArgsRepo === explicitRepo) s.initialToolArgsRepo = null;
+        if (s.initialToolArgsTab === explicitTab) s.initialToolArgsTab = null;
+
+        if (!isRefresh && !arrivedNewerRepo && !arrivedNewerTab) {
           const serverUi = payload.ui_state;
           const nextWorkshopTheme = normalizeWorkshopTheme(serverUi?.workshop_theme);
+          const resolvedTab = explicitTab ?? (userSwitchedTab ? normalizeTab(s.uiState.active_tab) : normalizeTab(serverUi?.active_tab));
           s.uiState = {
             selected_repo: explicitRepo
               ? s.repoPath || explicitRepo
-              : (serverUi?.selected_repo ?? (s.repoPath || null)),
-            active_tab: explicitTab ?? normalizeTab(serverUi?.active_tab),
+              : (s.repoPath || serverUi?.selected_repo || null),
+            active_tab: resolvedTab,
             expanded_id: serverUi?.expanded_id ?? null,
             filter_role: serverUi?.filter_role || "all",
             workshop_theme: nextWorkshopTheme,
           };
           s.uiState.filter_role = effectiveFilterRole();
           workshop.setWorkshopTheme(nextWorkshopTheme);
-          if (explicitRepo || explicitTab) persistUiState(true);
+          if (explicitRepo || explicitTab || userSwitchedTab) persistUiState(true);
         }
         if (s.uiState.active_tab === "history") void loadAuditLog(true);
       } catch (err) {
+        if (myLoadSeq !== loadSeq || disposed) return;
         s.banner = {
           kind: "error",
           title: "Dashboard sync failed",
@@ -860,8 +914,17 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         s.loading = false;
         s.refreshing = false;
         activeLoad = null;
-        render();
-        syncPolling();
+        if (!disposed) {
+          render();
+          syncPolling();
+          if (queuedForceIsRefresh !== null) {
+            const nextIsRefresh = queuedForceIsRefresh;
+            queuedForceIsRefresh = null;
+            void loadDashboard(nextIsRefresh, true);
+          }
+        } else {
+          queuedForceIsRefresh = null;
+        }
       }
     })();
     activeLoad = task;
@@ -870,7 +933,8 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function switchTab(tab: DashboardTab): void {
     if (s.uiState.active_tab === tab) return;
-    ++fetchSeq;
+    ++pollSeq;
+    userSwitchedTab = true;
     s.uiState.active_tab = tab;
     persistUiState(true);
     if (tab !== "fleet" && tab !== "workshop") clearPollTimer();
@@ -886,6 +950,8 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     note: string,
     extraPayload: Record<string, unknown> | undefined,
     errorTitle: string,
+    expectedActionSeq: number,
+    drawerKey?: string,
   ): Promise<void> {
     try {
       const args: Record<string, unknown> = { proposal_id: proposalId, action };
@@ -894,6 +960,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       if (s.repoPath) args.repo_path = s.repoPath;
 
       const res = await rpc.callTool<PreviewActionResponse>("app_preview_action", args);
+      if (expectedActionSeq !== actionSeq || disposed) return;
       if (res.error || !res.approval_id || !res.preview) {
         s.banner = { kind: "error", title: errorTitle, detail: res.error || "Server did not issue an approval token." };
         return;
@@ -905,6 +972,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         expiresAt: res.expires_at || new Date(expiresAtMs).toISOString(),
         expiresAtMs,
         proposalId: res.proposal_id ?? proposalId,
+        drawerKey,
         action,
         note,
         preview: res.preview,
@@ -912,19 +980,33 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       };
       startCountdown();
     } catch (err) {
-      s.banner = { kind: "error", title: errorTitle, detail: err instanceof Error ? err.message : String(err) };
+      if (expectedActionSeq === actionSeq && !disposed) {
+        s.banner = { kind: "error", title: errorTitle, detail: err instanceof Error ? err.message : String(err) };
+      }
     }
   }
 
   async function handlePreviewAction(proposal: ProposalItem, action: ProposalAction): Promise<void> {
+    if (s.pendingConfirm?.submitting) return;
+    const mySeq = ++actionSeq;
+    const myBusySeq = ++busyPreviewSeq;
     const note = (s.noteDrafts.get(proposal.proposal_id) ?? "").trim();
     s.actionBusyProposalId = proposal.proposal_id;
     s.banner = null;
     render();
     try {
-      await requestPreview(action, proposal.proposal_id, note, undefined, `Preview failed for ${proposal.proposal_id}`);
+      await requestPreview(
+        action,
+        proposal.proposal_id,
+        note,
+        undefined,
+        `Preview failed for ${proposal.proposal_id}`,
+        mySeq,
+      );
     } finally {
-      s.actionBusyProposalId = null;
+      if (s.actionBusyProposalId === proposal.proposal_id && myBusySeq === busyPreviewSeq) {
+        s.actionBusyProposalId = null;
+      }
       render();
     }
   }
@@ -932,6 +1014,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   async function handleConfirmAction(): Promise<void> {
     const pending = s.pendingConfirm;
     if (!pending || pending.submitting) return;
+    const mySeq = ++actionSeq;
     if (Date.now() >= pending.expiresAtMs) {
       s.banner = {
         kind: "warning",
@@ -956,9 +1039,11 @@ async function startDashboard(root: HTMLElement): Promise<void> {
           detail: res.error || res.detail || "Action could not be confirmed.",
           path: res.path,
         };
-        s.pendingConfirm = null;
-        clearCountdown();
-        await loadDashboard(true);
+        if (s.pendingConfirm === pending) {
+          s.pendingConfirm = null;
+          clearCountdown();
+        }
+        await loadDashboard(true, true);
         return;
       }
       s.banner = {
@@ -968,23 +1053,30 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         path: res.path,
       };
       if (pending.proposalId) s.noteDrafts.delete(pending.proposalId);
-      if (pending.action === "upsert_bot" || pending.action === "update_repo_config") s.activeDrawer = null;
-      s.pendingConfirm = null;
-      clearCountdown();
-      await loadDashboard(true);
+      if ((pending.action === "upsert_bot" || pending.action === "update_repo_config") && mySeq === actionSeq) {
+        s.activeDrawer = null;
+      }
+      if (s.pendingConfirm === pending) {
+        s.pendingConfirm = null;
+        clearCountdown();
+      }
+      await loadDashboard(true, true);
       if (s.uiState.active_tab === "history") await loadAuditLog(true);
       else s.auditLoadedForRepo = null;
     } catch (err) {
       s.banner = { kind: "error", title: "Confirm action failed", detail: err instanceof Error ? err.message : String(err) };
-      s.pendingConfirm = null;
-      clearCountdown();
+      if (s.pendingConfirm === pending) {
+        s.pendingConfirm = null;
+        clearCountdown();
+      }
     } finally {
       render();
     }
   }
 
   function openDrawer(kind: "bot" | "repo_config", bot?: BotFleetItem): void {
-    if (s.pendingConfirm && !s.pendingConfirm.proposalId) {
+    ++actionSeq;
+    if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
       s.pendingConfirm = null;
       clearCountdown();
     }
@@ -997,7 +1089,8 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   function closeDrawer(): void {
-    if (s.pendingConfirm && !s.pendingConfirm.proposalId) {
+    ++actionSeq;
+    if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
       s.pendingConfirm = null;
       clearCountdown();
     }
@@ -1007,7 +1100,9 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   async function handlePreviewDrawerAction(): Promise<void> {
     const drawer = s.activeDrawer;
-    if (!drawer || drawer.submitting) return;
+    if (!drawer || drawer.submitting || s.pendingConfirm?.submitting) return;
+    const mySeq = ++actionSeq;
+    const drawerKey = drawer.kind === "bot" ? `bot:${drawer.draft.name.trim()}` : "repo_config";
     const built = buildDrawerPayload(drawer);
     if ("errorTitle" in built) {
       s.banner = { kind: "warning", title: built.errorTitle, detail: built.errorDetail };
@@ -1018,7 +1113,15 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     s.banner = null;
     render();
     try {
-      await requestPreview(built.action, "", "", built.payload, `${formatActionLabel(built.action)} preview failed`);
+      await requestPreview(
+        built.action,
+        "",
+        "",
+        built.payload,
+        `${formatActionLabel(built.action)} preview failed`,
+        mySeq,
+        drawerKey,
+      );
     } finally {
       if (s.activeDrawer === drawer) drawer.submitting = false;
       render();
@@ -1027,23 +1130,28 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   async function handleToggleBot(bot: BotFleetItem, nextEnabled: boolean): Promise<void> {
     if (s.togglingBots.has(bot.bot_key)) return;
-    ++fetchSeq;
+    ++pollSeq;
     const prevEnabled = bot.enabled;
     bot.enabled = nextEnabled;
     s.togglingBots.add(bot.bot_key);
+    workshop.syncSnapshot({ bots: s.bots, proposals: s.proposals, exceptions: s.exceptions });
     render();
     try {
       const args: Record<string, unknown> = { bot_key: bot.bot_key, enabled: nextEnabled };
       if (s.repoPath) args.repo_path = s.repoPath;
       const res = await rpc.callTool<ToggleBotResponse>("app_toggle_bot", args);
+      const liveBot = s.bots.find((b) => b.bot_key === bot.bot_key) || bot;
       if (res.error) {
-        bot.enabled = prevEnabled;
+        liveBot.enabled = prevEnabled;
         s.banner = { kind: "error", title: `Failed to toggle ${bot.bot_key}`, detail: res.error };
       } else if (typeof res.enabled === "boolean") {
-        bot.enabled = res.enabled;
+        liveBot.enabled = res.enabled;
       }
+      workshop.syncSnapshot({ bots: s.bots, proposals: s.proposals, exceptions: s.exceptions });
     } catch (err) {
-      bot.enabled = prevEnabled;
+      const liveBot = s.bots.find((b) => b.bot_key === bot.bot_key) || bot;
+      liveBot.enabled = prevEnabled;
+      workshop.syncSnapshot({ bots: s.bots, proposals: s.proposals, exceptions: s.exceptions });
       s.banner = {
         kind: "error",
         title: `Failed to toggle ${bot.bot_key}`,
@@ -1057,18 +1165,20 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   async function handleDiscussInChat(proposal: ProposalItem): Promise<void> {
     if (!s.capabilities.hasMessage) return;
+    const files = Array.isArray(proposal.files_touched) ? proposal.files_touched : [];
+    const diffText = typeof proposal.patch_diff === "string" ? proposal.patch_diff : "";
     const contextSummary = [
       `Proposal: ${proposal.proposal_id}`,
       `Bot: ${proposal.bot_name} (${proposal.role})`,
       `Repo: ${s.repoPath || "active workspace"}`,
-      `Branch: ${proposal.branch_name}`,
-      `Score: Q=${proposal.q_score.toFixed(2)}, S_test=${proposal.s_test}, Rebase=${proposal.rebase_status}, MergeReady=${String(isVerifiedMergeReady(proposal))}`,
+      `Branch: ${proposal.branch_name || ""}`,
+      `Score: Q=${Number(proposal.q_score ?? 0).toFixed(2)}, S_test=${proposal.s_test}, Rebase=${proposal.rebase_status}, MergeReady=${String(isVerifiedMergeReady(proposal))}`,
       proposal.integrity_error ? `IntegrityError: ${proposal.integrity_error}` : "",
-      `Files: ${proposal.files_touched.join(", ") || "(none)"}`,
-      `Summary: ${proposal.summary}`,
+      `Files: ${files.join(", ") || "(none)"}`,
+      `Summary: ${proposal.summary || ""}`,
       "",
       "Patch Diff:",
-      proposal.patch_diff.slice(0, 12000),
+      diffText.slice(0, 12000),
     ]
       .filter(Boolean)
       .join("\n");
@@ -1146,6 +1256,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       {
         className: "bcb-select",
         ariaLabel: "Filter proposals by role",
+        dataset: { focusKey: "header:role-filter" },
         value: activeFilter,
         onChange: (event) => {
           s.uiState.filter_role = (event.target as HTMLSelectElement).value || "all";
@@ -1382,13 +1493,15 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   function renderProposalCard(proposal: ProposalItem): HTMLElement {
     const verified = isVerifiedMergeReady(proposal);
     const expanded = s.uiState.expanded_id === proposal.proposal_id;
-    const busy = s.actionBusyProposalId === proposal.proposal_id;
+    const busy = s.actionBusyProposalId === proposal.proposal_id || Boolean(s.pendingConfirm?.submitting);
     const pendingForThis =
       s.pendingConfirm && s.pendingConfirm.proposalId !== "" && s.pendingConfirm.proposalId === proposal.proposal_id
         ? s.pendingConfirm
         : null;
+    const filesTouched = Array.isArray(proposal.files_touched) ? proposal.files_touched : [];
+    const patchDiff = typeof proposal.patch_diff === "string" ? proposal.patch_diff : "";
 
-    const fileChips = proposal.files_touched.map((file) =>
+    const fileChips = filesTouched.map((file) =>
       s.capabilities.hasAuxPane
         ? el("button", { type: "button", className: "bcb-file-chip bcb-file-chip-btn", title: `Open ${file} in side pane`, onClick: () => { void handleOpenAuxFile(file); } }, file)
         : el("span", { className: "bcb-file-chip" }, file),
@@ -1408,6 +1521,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
           type: "button",
           className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
           ariaExpanded: String(expanded),
+          dataset: { focusKey: `diff-toggle:${proposal.proposal_id}` },
           onClick: () => {
             s.uiState.expanded_id = s.uiState.expanded_id === proposal.proposal_id ? null : proposal.proposal_id;
             persistUiState(false);
@@ -1428,9 +1542,17 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       className: "bcb-input bcb-note-input",
       placeholder: "Optional revision note or dismissal reason...",
       ariaLabel: `Note for ${proposal.proposal_id}`,
+      dataset: { focusKey: `note:${proposal.proposal_id}` },
       value: s.noteDrafts.get(proposal.proposal_id) ?? "",
       onInput: (event) => {
         s.noteDrafts.set(proposal.proposal_id, (event.target as HTMLInputElement).value);
+        if (s.actionBusyProposalId === proposal.proposal_id) ++actionSeq;
+        if (s.pendingConfirm && s.pendingConfirm.proposalId === proposal.proposal_id && !s.pendingConfirm.submitting) {
+          ++actionSeq;
+          s.pendingConfirm = null;
+          clearCountdown();
+          render();
+        }
       },
     });
 
@@ -1471,7 +1593,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         { className: "bcb-meta-row" },
         el("span", { className: "bcb-mono" }, proposal.proposal_id),
         el("span", { className: "bcb-mono" }, `branch: ${proposal.branch_name}`),
-        el("span", {}, `${proposal.files_touched.length} file${proposal.files_touched.length === 1 ? "" : "s"}`),
+        el("span", {}, `${filesTouched.length} file${filesTouched.length === 1 ? "" : "s"}`),
         el("span", {}, formatShortTime(proposal.created_at)),
       ),
       fileChips.length > 0 ? el("div", { className: "bcb-files-row" }, ...fileChips) : null,
@@ -1479,7 +1601,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       el("div", { className: "bcb-actions-row" }, el("div", { className: "bcb-actions-group" }, ...actionButtons), el("div", { className: "bcb-actions-group" }, ...secondaryActions)),
       pendingForThis ? renderConfirmBar(pendingForThis) : null,
       expanded
-        ? renderUnifiedDiff(proposal.patch_diff, s.fullDiffIds.has(proposal.proposal_id), () => {
+        ? renderUnifiedDiff(patchDiff, s.fullDiffIds.has(proposal.proposal_id), () => {
             s.fullDiffIds.add(proposal.proposal_id);
             render();
           })
@@ -1516,15 +1638,29 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ),
     );
     const drawer = s.activeDrawer;
+    const currentDrawerKey = drawer
+      ? drawer.kind === "bot"
+        ? `bot:${drawer.draft.name.trim()}`
+        : "repo_config"
+      : undefined;
     const pending =
       drawer &&
       s.pendingConfirm &&
+      s.pendingConfirm.drawerKey === currentDrawerKey &&
       ((drawer.kind === "bot" && s.pendingConfirm.action === "upsert_bot") ||
         (drawer.kind === "repo_config" && s.pendingConfirm.action === "update_repo_config"))
         ? renderConfirmBar(s.pendingConfirm)
         : null;
+    const invalidateDrawerConfirm = () => {
+      ++actionSeq;
+      if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
+        s.pendingConfirm = null;
+        clearCountdown();
+        render();
+      }
+    };
     const drawerNode = drawer
-      ? renderDrawerView(drawer, pending, render, closeDrawer, () => { void handlePreviewDrawerAction(); })
+      ? renderDrawerView(drawer, pending, render, closeDrawer, () => { void handlePreviewDrawerAction(); }, invalidateDrawerConfirm)
       : null;
     const fleetContent = renderFleetGridView(
       s.bots,
@@ -1567,7 +1703,12 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         const ts = entry.timestamp || entry.ts || entry.created_at || "";
         const outcome = String(entry.outcome || "ok");
         const isOk = outcome.toLowerCase() === "ok" || outcome.toLowerCase() === "success";
-        const target = entry.proposal_id || entry.bot_key || "";
+        const target =
+          entry.proposal_id ||
+          entry.bot_key ||
+          (typeof (entry as { bot_name?: unknown }).bot_name === "string"
+            ? (entry as { bot_name: string }).bot_name
+            : "");
         return el(
           "article",
           { className: "bcb-history-row" },
@@ -1591,6 +1732,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   function render(): void {
+    if (disposed) return;
     const activeTab = normalizeTab(s.uiState.active_tab);
     const isWorkshop = activeTab === "workshop";
     workshop.setTheme(readThemeMode());
@@ -1603,17 +1745,54 @@ async function startDashboard(root: HTMLElement): Promise<void> {
           : activeTab === "history"
             ? renderHistory()
             : renderMorningReview();
+    const exBanner = renderExceptionsBanner();
     const children: Array<HTMLElement | null> = [
-      renderHeader(),
-      renderTabs(),
+      el("div", { className: "bcb-slot", attrs: { id: "bcb-header-slot" } }, renderHeader()),
+      el("div", { className: "bcb-slot", attrs: { id: "bcb-tabs-slot" } }, renderTabs()),
       renderNoticeBanner(),
-      renderExceptionsBanner(),
+      el("div", { className: "bcb-slot", attrs: { id: "bcb-exceptions-slot" } }, ...(exBanner ? [exBanner] : [])),
       body,
     ];
+    const activeEl = document.activeElement as HTMLElement | null;
+    const focusKey =
+      activeEl && root.contains(activeEl)
+        ? (activeEl.dataset?.focusKey || (activeEl.dataset?.tab ? `tab:${activeEl.dataset.tab}` : activeEl.id) || "")
+        : "";
+    const selStart =
+      activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement ? activeEl.selectionStart : null;
+    const selEnd =
+      activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement ? activeEl.selectionEnd : null;
     root.replaceChildren(...children.filter((node): node is HTMLElement => node !== null));
+    if (focusKey) {
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(focusKey)
+          : focusKey.replace(/["\\]/g, "\\$&");
+      const tabAttr = focusKey.startsWith("tab:") ? focusKey.slice(4).replace(/["\\]/g, "\\$&") : "";
+      const nextEl =
+        root.querySelector<HTMLElement>(`[data-focus-key="${escaped}"]`) ||
+        (tabAttr ? root.querySelector<HTMLElement>(`[data-tab="${tabAttr}"]`) : null) ||
+        (document.getElementById(focusKey) as HTMLElement | null);
+      if (nextEl && root.contains(nextEl)) {
+        nextEl.focus({ preventScroll: true });
+        if (
+          (nextEl instanceof HTMLInputElement || nextEl instanceof HTMLTextAreaElement) &&
+          selStart !== null &&
+          selEnd !== null &&
+          nextEl.type !== "checkbox" &&
+          nextEl.type !== "number"
+        ) {
+          try {
+            nextEl.setSelectionRange(selStart, selEnd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
   }
 
-  document.addEventListener("visibilitychange", () => {
+  function onVisibilityChange(): void {
     workshop.setHidden(document.hidden);
     if (document.hidden) {
       clearPollTimer();
@@ -1621,14 +1800,22 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       syncPolling();
       if (shouldPoll() && !refreshInFlight && !activeLoad) void pollFleetOnce();
     }
-  });
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
 
   app.ontoolinput = ({ arguments: args }) => {
+    let hasExplicitInputOverride = false;
     if (args && typeof args === "object") {
-      if (typeof args.repo_path === "string" && args.repo_path.trim()) s.initialToolArgsRepo = args.repo_path.trim();
-      if (typeof args.tab === "string" && (VALID_TABS as readonly string[]).includes(args.tab)) s.initialToolArgsTab = args.tab as DashboardTab;
+      if (typeof args.repo_path === "string" && args.repo_path.trim()) {
+        s.initialToolArgsRepo = args.repo_path.trim();
+        hasExplicitInputOverride = true;
+      }
+      if (typeof args.tab === "string" && (VALID_TABS as readonly string[]).includes(args.tab)) {
+        s.initialToolArgsTab = args.tab as DashboardTab;
+        hasExplicitInputOverride = true;
+      }
     }
-    if (!s.connected || s.proposals.length === 0) {
+    if (!s.connected || !s.hasLoadedOnce || hasExplicitInputOverride) {
       s.loading = true;
       render();
     }
@@ -1653,8 +1840,15 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       }
     }
     if (s.connected && (hasExplicitOverride || !s.hasLoadedOnce)) {
-      if (activeLoad && hasExplicitOverride) void activeLoad.then(() => loadDashboard(false));
-      else void loadDashboard(false);
+      if (activeLoad && hasExplicitOverride) void activeLoad.then(() => loadDashboard(false, true));
+      else void loadDashboard(false, hasExplicitOverride);
+    } else if (!hasExplicitOverride) {
+      s.initialToolArgsRepo = null;
+      s.initialToolArgsTab = null;
+      if (s.loading && s.hasLoadedOnce) {
+        s.loading = false;
+        render();
+      }
     }
   };
 

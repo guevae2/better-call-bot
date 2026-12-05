@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -122,7 +123,10 @@ def check_pre_run_guards(
 
     last_run_at = entry.get("last_run_at")
     if isinstance(last_run_at, str) and last_run_at.strip():
-        elapsed = (current_dt - _parse_iso(last_run_at)).total_seconds()
+        try:
+            elapsed = (current_dt - _parse_iso(last_run_at)).total_seconds()
+        except (ValueError, TypeError):
+            elapsed = float(spec.trigger.cooldown_seconds)
         if elapsed < spec.trigger.cooldown_seconds:
             return StopDecision(
                 False,
@@ -130,9 +134,24 @@ def check_pre_run_guards(
                 f"cooldown_active:{int(elapsed)}s<{spec.trigger.cooldown_seconds}s",
             )
 
+    def _safe_nonneg_int(val: object) -> int:
+        if isinstance(val, bool):
+            return 0
+        if isinstance(val, int):
+            return val if val >= 0 else 0
+        if isinstance(val, float):
+            return int(val) if math.isfinite(val) and val >= 0 else 0
+        if isinstance(val, str):
+            try:
+                parsed = int(val.strip())
+                return parsed if parsed >= 0 else 0
+            except ValueError:
+                return 0
+        return 0
+
     today_str = current_dt.strftime("%Y-%m-%d")
     same_day = entry.get("runs_date") == today_str
-    runs_today = int(entry.get("runs_today", 0)) if same_day else 0
+    runs_today = _safe_nonneg_int(entry.get("runs_today", 0)) if same_day else 0
     if runs_today >= spec.resource_limits.max_runs_per_day:
         return StopDecision(
             False,
@@ -140,7 +159,7 @@ def check_pre_run_guards(
             f"max_runs_per_day_reached:{runs_today}>={spec.resource_limits.max_runs_per_day}",
         )
 
-    proposals_today = int(entry.get("proposals_today", 0)) if same_day else 0
+    proposals_today = _safe_nonneg_int(entry.get("proposals_today", 0)) if same_day else 0
     if proposals_today >= spec.resource_limits.max_daily_proposals:
         return StopDecision(
             False,
@@ -155,11 +174,14 @@ def check_pre_run_guards(
             if not isinstance(item, Mapping):
                 continue
             ts_val = item.get("ts")
-            tok_val = item.get("tokens", 0)
+            tok_val = _safe_nonneg_int(item.get("tokens", 0))
             if isinstance(ts_val, str):
-                age = (current_dt - _parse_iso(ts_val)).total_seconds()
+                try:
+                    age = (current_dt - _parse_iso(ts_val)).total_seconds()
+                except (ValueError, TypeError):
+                    continue
                 if age <= 3600.0:
-                    tokens_last_hour += int(tok_val)
+                    tokens_last_hour += tok_val
         if tokens_last_hour >= spec.resource_limits.hourly_token_cap:
             return StopDecision(
                 False,
@@ -180,6 +202,15 @@ def check_in_run_guards(
     limits: ResourceLimits,
 ) -> StopDecision:
     """Enforce retries, turns, per-execution tokens, USD spend, and watchdog caps."""
+    for field_name, val in (
+        ("retry_count", retry_count),
+        ("turn_count", turn_count),
+        ("tokens_used", tokens_used),
+        ("cost_usd", cost_usd),
+        ("elapsed_seconds", elapsed_seconds),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
+            return StopDecision(False, "cap_exceeded", f"invalid_metric:{field_name}")
     if retry_count > limits.max_retries:
         return StopDecision(False, "cap_exceeded", f"max_retries_exceeded:{retry_count}>{limits.max_retries}")
     if turn_count > limits.max_turns:
@@ -262,9 +293,24 @@ def record_ledger_run(
             bots = {}
             state["bots"] = bots
         prev = dict(bots.get(bot_key) or {})
+        def _safe_nonneg_int(val: object) -> int:
+            if isinstance(val, bool):
+                return 0
+            if isinstance(val, int):
+                return val if val >= 0 else 0
+            if isinstance(val, float):
+                return int(val) if math.isfinite(val) and val >= 0 else 0
+            if isinstance(val, str):
+                try:
+                    parsed = int(val.strip())
+                    return parsed if parsed >= 0 else 0
+                except ValueError:
+                    return 0
+            return 0
+
         same_day = prev.get("runs_date") == today_str
-        runs_today = (int(prev.get("runs_today", 0)) if same_day else 0) + 1
-        proposals_today = (int(prev.get("proposals_today", 0)) if same_day else 0) + (
+        runs_today = (_safe_nonneg_int(prev.get("runs_today", 0)) if same_day else 0) + 1
+        proposals_today = (_safe_nonneg_int(prev.get("proposals_today", 0)) if same_day else 0) + (
             1 if proposal_created else 0
         )
 
@@ -276,13 +322,17 @@ def record_ledger_run(
                     continue
                 ts_val = item.get("ts")
                 if isinstance(ts_val, str):
-                    age = (current_dt - _parse_iso(ts_val)).total_seconds()
+                    try:
+                        age = (current_dt - _parse_iso(ts_val)).total_seconds()
+                    except (ValueError, TypeError):
+                        continue
                     if age <= 3600.0:
-                        pruned_window.append({"ts": ts_val, "tokens": int(item.get("tokens", 0))})
-        if tokens_used > 0:
-            pruned_window.append({"ts": iso_now, "tokens": int(tokens_used)})
+                        pruned_window.append({"ts": ts_val, "tokens": _safe_nonneg_int(item.get("tokens", 0))})
+        safe_tokens = _safe_nonneg_int(tokens_used)
+        if safe_tokens > 0:
+            pruned_window.append({"ts": iso_now, "tokens": safe_tokens})
 
-        consecutive_failures = int(prev.get("consecutive_failures", 0))
+        consecutive_failures = _safe_nonneg_int(prev.get("consecutive_failures", 0))
         prev_sig = prev.get("last_failure_sig")
         final_status = status
         if status == "ok":

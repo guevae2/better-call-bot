@@ -60,6 +60,7 @@ export class WorkshopEngine {
   private lastTickMs: number | null = null;
   private selectedTarget: HitTarget | null = null;
   private hoveredTarget: HitTarget | null = null;
+  private disposed = false;
 
   constructor(onRender: (snap: EngineSnapshot) => void, hooks?: Partial<EngineHooks>) {
     this.onRender = onRender;
@@ -76,7 +77,7 @@ export class WorkshopEngine {
   }
 
   get shouldAnimate(): boolean {
-    return this.visible && !this.hidden && this.motionMode === "auto";
+    return !this.disposed && this.visible && !this.hidden && this.motionMode === "auto";
   }
 
   get targetFps(): 0 | 12 | 60 {
@@ -107,32 +108,48 @@ export class WorkshopEngine {
   }
 
   setVisible(visible: boolean): void {
-    if (this.visible === visible) return;
+    if (this.disposed || this.visible === visible) return;
     this.visible = visible;
     this.syncLoop();
     if (this.visible) this.emitRender();
   }
 
   setHidden(hidden: boolean): void {
-    if (this.hidden === hidden) return;
+    if (this.disposed || this.hidden === hidden) return;
     this.hidden = hidden;
     this.syncLoop();
     if (this.shouldAnimate) this.emitRender();
   }
 
   setMotionMode(mode: MotionMode): void {
-    if (this.motionMode === mode) return;
+    if (this.disposed || this.motionMode === mode) return;
     this.motionMode = mode;
     if (mode === "static") {
+      this.workers = this.workers.map((w) =>
+        w.walkProgress < 1 || w.walkFrame !== 0 || w.viaCorridor || w.bubbleText
+          ? {
+              ...w,
+              x: w.targetX,
+              y: w.targetY,
+              walkProgress: 1,
+              walkFrame: 0,
+              viaCorridor: false,
+              bubbleText: null,
+              bubbleRemainingMs: 0,
+            }
+          : w,
+      );
       this.stopLoop();
     } else {
       this.syncLoop();
     }
-    this.emitRender();
+    if (this.visible) {
+      this.emitRender();
+    }
   }
 
   setTheme(theme: ThemeMode): void {
-    if (this.theme === theme) return;
+    if (this.disposed || this.theme === theme) return;
     this.theme = theme;
     // Live palette switch preserves active walkProgress & coordinates untouched.
     if (this.visible) {
@@ -141,7 +158,7 @@ export class WorkshopEngine {
   }
 
   setWorkshopTheme(workshopTheme: WorkshopThemeId): void {
-    if (this.workshopTheme === workshopTheme) return;
+    if (this.disposed || this.workshopTheme === workshopTheme) return;
     this.workshopTheme = workshopTheme;
     // Live world theme switch preserves active walkProgress & coordinates untouched.
     if (this.visible) {
@@ -154,7 +171,7 @@ export class WorkshopEngine {
     if (this.visible) this.emitRender();
   }
 
-  setHoveredTarget(target: HitTarget | null): void {
+  setHoveredTargetSilent(target: HitTarget | null): boolean {
     const prevKey = this.hoveredTarget
       ? this.hoveredTarget.kind === "worker"
         ? `w:${this.hoveredTarget.workerId}`
@@ -165,12 +182,18 @@ export class WorkshopEngine {
         ? `w:${target.workerId}`
         : `s:${target.station}`
       : "";
-    if (prevKey === nextKey) return;
+    if (prevKey === nextKey) return false;
     this.hoveredTarget = target;
+    return true;
+  }
+
+  setHoveredTarget(target: HitTarget | null): void {
+    if (!this.setHoveredTargetSilent(target)) return;
     if (this.visible) this.emitRender();
   }
 
   syncBots(bots: readonly BotFleetItem[], stuckExceptionsCount = 0): void {
+    if (this.disposed) return;
     const instant = !this.visible || this.motionMode === "static";
     this.workers = syncWorkersSnapshot(this.workers, bots, { instant });
     const stuckWorkers = this.workers.filter(
@@ -231,10 +254,12 @@ export class WorkshopEngine {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.stopLoop();
   }
 
   private emitRender(): void {
+    if (this.disposed) return;
     this.onRender(this.getSnapshot());
   }
 

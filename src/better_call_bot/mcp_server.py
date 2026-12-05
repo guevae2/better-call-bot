@@ -221,7 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(f"Invalid --data-dir '{raw_dir}': path traversal is forbidden.")
         data_dir = Path(os.path.realpath(raw_dir))
         data_dir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("BCB_DATA_DIR", str(data_dir))
+        os.environ["BCB_DATA_DIR"] = str(data_dir)
     mcp.run(transport="stdio", show_banner=False)
     return 0
 

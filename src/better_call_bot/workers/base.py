@@ -15,6 +15,7 @@ from better_call_bot.gates.judge import JudgeResult
 from better_call_bot.gates.oracle import OracleResult
 from better_call_bot.linter import validate_artifact
 from better_call_bot.storage.bundler import _atomic_write_text, _resolve_contained_bundle_dir, _validate_bundle_id
+from better_call_bot.storage.locking import run_noninteractive_subprocess
 from better_call_bot.workers.llm_bridge import SecurityError
 
 
@@ -51,13 +52,10 @@ def _is_bcb_internal_porcelain_line(line: str) -> bool:
 
 def git_status_porcelain(repo_root: str | Path, *, ignore_bcb_dirs: bool = False) -> str:
     """Capture `git status --porcelain` shell-free."""
-    proc = subprocess.run(
+    proc = run_noninteractive_subprocess(
         ["git", "status", "--porcelain", "--untracked-files=all"],
         cwd=Path(repo_root),
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git status failed: {proc.stderr.strip()}")
@@ -75,17 +73,15 @@ def capture_tree_fingerprint(repo_root: str | Path) -> str:
     """Capture status + diff + untracked content digest to catch re-edits to pre-dirty files."""
     root = Path(repo_root)
     status = git_status_porcelain(root, ignore_bcb_dirs=True)
-    diff_proc = subprocess.run(
+    diff_proc = run_noninteractive_subprocess(
         ["git", "diff", "HEAD"],
         cwd=root,
-        capture_output=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
     h = hashlib.sha256()
     h.update(status.encode("utf-8", errors="replace"))
     h.update(b"\x00")
-    h.update(diff_proc.stdout or b"")
+    h.update((diff_proc.stdout or "").encode("utf-8", errors="surrogateescape"))
     for line in status.splitlines():
         if line.startswith("?? "):
             rel = line[3:].strip().strip('"')
@@ -174,27 +170,27 @@ def extract_worktree_changed_files(worktree_path: str | Path, base_sha: str) -> 
             seen.add(cleaned)
             files.append(cleaned)
 
-    diff_proc = subprocess.run(
+    diff_proc = run_noninteractive_subprocess(
         ["git", "diff", "--name-only", "-z", base_sha, "HEAD", "--"],
         cwd=wt,
-        capture_output=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
-    if diff_proc.returncode == 0 and diff_proc.stdout:
-        for chunk in diff_proc.stdout.split(b"\x00"):
+    if diff_proc.returncode != 0:
+        raise RuntimeError(f"git diff --name-only failed: {diff_proc.stderr.strip()}")
+    if diff_proc.stdout:
+        for chunk in diff_proc.stdout.split("\x00"):
             if chunk:
-                _add(chunk.decode("utf-8", errors="surrogateescape"))
+                _add(chunk)
 
-    status_proc = subprocess.run(
+    status_proc = run_noninteractive_subprocess(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
         cwd=wt,
-        capture_output=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
-    if status_proc.returncode == 0 and status_proc.stdout:
-        parts = status_proc.stdout.split(b"\x00")
+    if status_proc.returncode != 0:
+        raise RuntimeError(f"git status --porcelain failed: {status_proc.stderr.strip()}")
+    if status_proc.stdout:
+        parts = status_proc.stdout.split("\x00")
         idx = 0
         while idx < len(parts):
             entry = parts[idx]
@@ -202,15 +198,26 @@ def extract_worktree_changed_files(worktree_path: str | Path, base_sha: str) -> 
             if not entry or len(entry) < 4:
                 continue
             status_code = entry[:2]
-            rel_bytes = entry[3:]
-            _add(rel_bytes.decode("utf-8", errors="surrogateescape"))
-            if status_code[:1] in (b"R", b"C") and idx < len(parts):
+            rel_path = entry[3:]
+            _add(rel_path)
+            if status_code[:1] in ("R", "C") and idx < len(parts):
                 extra = parts[idx]
                 idx += 1
                 if extra:
-                    _add(extra.decode("utf-8", errors="surrogateescape"))
+                    _add(extra)
 
     return tuple(files)
+
+
+def reset_worktree_to_base(worktree_path: str | Path, base_sha: str) -> None:
+    """Reset worktree HEAD and untracked files back to `base_sha` before a retry attempt."""
+    wt = Path(worktree_path)
+    reset_proc = run_noninteractive_subprocess(["git", "reset", "--hard", base_sha], cwd=wt, timeout=30.0)
+    if reset_proc.returncode != 0:
+        raise RuntimeError(f"git reset --hard failed: {reset_proc.stderr.strip()}")
+    clean_proc = run_noninteractive_subprocess(["git", "clean", "-fdx"], cwd=wt, timeout=30.0)
+    if clean_proc.returncode != 0:
+        raise RuntimeError(f"git clean -fdx failed: {clean_proc.stderr.strip()}")
 
 
 def commit_worktree_changes(worktree_path: str | Path, message: str) -> bool:
@@ -219,22 +226,19 @@ def commit_worktree_changes(worktree_path: str | Path, message: str) -> bool:
     status = git_status_porcelain(wt)
     if not status.strip():
         return False
-    add_proc = subprocess.run(["git", "add", "-A"], cwd=wt, check=False, shell=False, capture_output=True, text=True)
+    add_proc = run_noninteractive_subprocess(["git", "add", "-A"], cwd=wt, timeout=30.0)
     if add_proc.returncode != 0:
         return False
-    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=wt, check=False, shell=False)
+    staged = run_noninteractive_subprocess(["git", "diff", "--cached", "--quiet"], cwd=wt, timeout=30.0)
     if staged.returncode == 0:
         return False
-    proc = subprocess.run(
+    proc = run_noninteractive_subprocess(
         ["git", "commit", "--no-gpg-sign", "-m", message],
         cwd=wt,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
     if proc.returncode != 0:
-        proc = subprocess.run(
+        proc = run_noninteractive_subprocess(
             [
                 "git",
                 "-c",
@@ -247,9 +251,6 @@ def commit_worktree_changes(worktree_path: str | Path, message: str) -> bool:
                 message,
             ],
             cwd=wt,
-            capture_output=True,
-            text=True,
-            shell=False,
-            check=False,
+            timeout=30.0,
         )
     return proc.returncode == 0

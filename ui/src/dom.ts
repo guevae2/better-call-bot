@@ -227,3 +227,52 @@ export function buildFileUri(repoPath: string, relPath?: string): string | null 
   const encodedRel = relParts.map((seg) => encodeURIComponent(seg)).join("/");
   return `file://${encodedBase}/${encodedRel}`;
 }
+
+export function parseCmd(raw: string): string[] {
+  const s = raw.trim();
+  if (!s) return [];
+  if (s.startsWith("[")) {
+    try {
+      const p: unknown = JSON.parse(s);
+      if (Array.isArray(p) && p.every((x) => typeof x === "string")) {
+        return p.map((x) => x.trim()).filter(Boolean);
+      }
+    } catch {
+      /* fallback */
+    }
+  }
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < s.length) {
+        cur += s[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken || cur.length > 0) {
+        out.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (hasToken || cur.length > 0) {
+    out.push(cur);
+  }
+  return out.filter(Boolean);
+}

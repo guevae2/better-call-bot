@@ -37,6 +37,8 @@ SIDECAR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _IANA_TZ_RE = re.compile(r"^[A-Za-z]+(?:/[A-Za-z0-9_-]+)+$")
 _HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHELL_META_RE = re.compile(r"[;|&$`<>()'\"\\!\n\r\t\x00\u2028\u2029]")
+_SHELL_META_ALLOW_WIN_BS_RE = re.compile(r"[;|&$`<>()'\"!\n\r\t\x00\u2028\u2029]")
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 _CRON_TOKEN_RE = re.compile(r"^(?:\*(?:/(\d+))?|(\d+)(?:-(\d+))?(?:/(\d+))?)$")
 WILDCARD_GRANT_RE = re.compile(r"[\*\?]|\$\(|`|&&|\|\||[;|&<>'\"\\!\n\r\t\x00\u2028\u2029]")
 _MCP_GRANT_RE = re.compile(r"^mcp\(([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\)$")
@@ -212,8 +214,9 @@ def _expand_cron_values(field_str: str, min_val: int, max_val: int, *, is_dow: b
                 a_s, b_s = rng.split("-", 1)
                 a, b = int(a_s), int(b_s)
             else:
-                a = b = int(rng)
-            for v in range(a, b + 1, step):
+                a = int(rng)
+                b = max_val if step_part else a
+            for v in range(a, min(max_val, b) + 1, step):
                 vals.add(0 if (is_dow and v == 7) else v)
     return sorted(vals)
 
@@ -242,7 +245,8 @@ def _validate_single_line_path(value: str, label: str, *, allow_spaces: bool = T
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string.")
     cleaned = value.strip()
-    if _has_control_chars(cleaned) or _SHELL_META_RE.search(cleaned):
+    meta_re = _SHELL_META_ALLOW_WIN_BS_RE if _WINDOWS_DRIVE_PATH_RE.match(cleaned) else _SHELL_META_RE
+    if _has_control_chars(cleaned) or meta_re.search(cleaned):
         raise ValueError(f"Invalid {label} '{value}': forbidden control or shell metacharacters.")
     if not allow_spaces and any(ch.isspace() for ch in cleaned):
         raise ValueError(f"Invalid {label} '{value}': whitespace is not allowed.")
@@ -570,10 +574,8 @@ def render_schedule(
             "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.comment.author_association) && "
             "startsWith(github.event.comment.body, '/bcb ')) || "
             "(github.event_name == 'issues' && "
-            "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.issue.author_association) && "
             "(github.event.label.name == 'bcb:run' || startsWith(github.event.label.name, 'bcb:'))) || "
             "(github.event_name == 'pull_request' && "
-            "contains(fromJSON('[\"OWNER\",\"COLLABORATOR\"]'), github.event.pull_request.author_association) && "
             "github.event.pull_request.head.repo.fork == false && "
             "github.event.pull_request.head.repo.full_name == github.repository && "
             "(github.event.label.name == 'bcb:run' || startsWith(github.event.label.name, 'bcb:')))"
@@ -590,7 +592,7 @@ def render_schedule(
                 "issue_comment": {"types": ["created"]},
                 "pull_request": {"types": ["labeled"]},
             },
-            "permissions": {"contents": "read"},
+            "permissions": {"contents": "read", "pull-requests": "read"},
             "jobs": {
                 "bcb-trigger": {
                     "runs-on": "ubuntu-latest",
@@ -605,12 +607,36 @@ def render_schedule(
                                 "BCB_PR_NUMBER": "${{ github.event.issue.number }}",
                             },
                             "run": (
-                                'head_repo="$(gh api "repos/${BCB_REPO}/pulls/${BCB_PR_NUMBER}" --jq \'.head.repo.full_name // ""\')"\n'
-                                'is_fork="$(gh api "repos/${BCB_REPO}/pulls/${BCB_PR_NUMBER}" --jq \'.head.repo.fork\')"\n'
+                                'pr_json="$(gh api "repos/${BCB_REPO}/pulls/${BCB_PR_NUMBER}")"\n'
+                                'head_repo="$(printf "%s" "$pr_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(((d.get(\'head\') or {}).get(\'repo\') or {}).get(\'full_name\') or \'\')")"\n'
+                                'is_fork="$(printf "%s" "$pr_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(\'false\' if ((d.get(\'head\') or {}).get(\'repo\') or {}).get(\'fork\') is False else \'true\')")"\n'
                                 'if [ "$is_fork" != "false" ] || [ "$head_repo" != "$BCB_REPO" ]; then\n'
                                 '  echo "Refusing fork or mismatched PR head repo" >&2\n'
                                 "  exit 1\n"
-                                "fi"
+                                "fi\n"
+                                'out_ev="${RUNNER_TEMP}/bcb-verified-event.json"\n'
+                                'printf "%s" "$pr_json" | OUT_EV="$out_ev" python3 -c "import json,os,sys; ev=json.load(open(os.environ[\'GITHUB_EVENT_PATH\'],encoding=\'utf-8\')); ev[\'pull_request\']=json.load(sys.stdin); open(os.environ[\'OUT_EV\'],\'w\',encoding=\'utf-8\').write(json.dumps(ev))" || exit 1\n'
+                                'echo "BCB_VERIFIED_EVENT_PATH=${out_ev}" >> "$GITHUB_ENV"'
+                            ),
+                        },
+                        {
+                            "name": "Verify labeler permission for labeled events",
+                            "if": "github.event_name == 'issues' || github.event_name == 'pull_request'",
+                            "env": {
+                                "GH_TOKEN": "${{ github.token }}",
+                                "BCB_REPO": "${{ github.repository }}",
+                                "BCB_SENDER": "${{ github.event.sender.login }}",
+                            },
+                            "run": (
+                                'perm="$(gh api "repos/${BCB_REPO}/collaborators/${BCB_SENDER}/permission" --jq \'.permission // ""\')"\n'
+                                'case "$perm" in\n'
+                                '  admin) assoc="OWNER" ;;\n'
+                                '  maintain|write) assoc="COLLABORATOR" ;;\n'
+                                '  *) echo "Refusing unauthorized labeler permission: $perm" >&2; exit 1 ;;\n'
+                                'esac\n'
+                                'out_ev="${RUNNER_TEMP}/bcb-verified-event.json"\n'
+                                'BCB_ASSOC="$assoc" OUT_EV="$out_ev" python3 -c "import json,os; ev=json.load(open(os.environ[\'GITHUB_EVENT_PATH\'],encoding=\'utf-8\')); ev[\'sender_author_association\']=os.environ[\'BCB_ASSOC\']; open(os.environ[\'OUT_EV\'],\'w\',encoding=\'utf-8\').write(json.dumps(ev))"\n'
+                                'echo "BCB_VERIFIED_EVENT_PATH=${out_ev}" >> "$GITHUB_ENV"'
                             ),
                         },
                         {"uses": "actions/checkout@v4"},
@@ -702,10 +728,11 @@ def render_schedule(
 
     if target == "windows-task":
         uv_bin = _resolve_uv_bin()
+        bcb_project = _resolve_bcb_project_root(project_root, clean_repo)
         interval_minutes = _cron_to_interval_minutes(clean_cron)
         win_args: list[str] = [
             "--project",
-            clean_repo,
+            bcb_project,
             "run",
             "--python",
             "3.12",
@@ -963,13 +990,8 @@ def _archive_sidecar_to_old(sidecar_path: Path, old_dir: Path) -> Path:
         while candidate.exists() or candidate.is_symlink():
             candidate = old_dir / f"sidecar-{stamp}-{counter}.json"
             counter += 1
-        try:
-            os.link(sidecar_path, candidate)
-            os.unlink(sidecar_path)
-            return candidate
-        except OSError:
-            shutil.move(str(sidecar_path), str(candidate))
-            return candidate
+        _atomic_write_text_local(candidate, sidecar_path.read_text(encoding="utf-8"))
+        return candidate
 
 
 def install_antigravity_sidecar(
@@ -1003,11 +1025,20 @@ def install_antigravity_sidecar(
         if p.is_symlink():
             raise ValueError(f"Invalid {lbl} '{p}': symlinks are forbidden.")
 
+    target_dir.mkdir(parents=True, exist_ok=True)
     archived_previous: Path | None = None
-    if sidecar_path.exists():
-        archived_previous = _archive_sidecar_to_old(sidecar_path, old_dir)
-
-    _atomic_write_text_local(sidecar_path, json.dumps(doc, indent=2) + "\n")
+    with locking.AtomicFileLock(target_dir / ".sidecar-install"):
+        for p, lbl in (
+            (sidecars_dir, "sidecars_dir"),
+            (target_dir, "sidecar_dir"),
+            (old_dir, "old_dir"),
+            (sidecar_path, "sidecar_path"),
+        ):
+            if p.is_symlink():
+                raise ValueError(f"Invalid {lbl} '{p}': symlinks are forbidden.")
+        if sidecar_path.exists():
+            archived_previous = _archive_sidecar_to_old(sidecar_path, old_dir)
+        _atomic_write_text_local(sidecar_path, json.dumps(doc, indent=2) + "\n")
 
     requires_project_id = wake in ("review", "ide") or "agent_permissions" in doc
     snippet_entry: dict[str, Any] = {"enabled": True}

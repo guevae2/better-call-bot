@@ -87,7 +87,7 @@ _DEFAULT_FORBIDDEN_PATHS = (".git/", ".bcb/", ".env*", "secrets/")
 _SAFE_BOT_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
 _SAFE_BOT_BRANCH_RE = re.compile(r"^bot/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_IGNORED_PROPOSAL_DIRS = frozenset({"applied", "old", "quarantine", "pr-drafts"})
+_IGNORED_PROPOSAL_DIRS = bundler.RESERVED_PROPOSAL_DIRS
 
 
 class ActionError(ValueError):
@@ -213,7 +213,10 @@ def _validate_note(note: str) -> str:
 def _safe_float(value: Any, *, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Field '{field_name}' must be numeric.")
-    return float(value)
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"Field '{field_name}' must be a finite number.")
+    return num
 
 
 def _safe_int(value: Any, *, field_name: str) -> int:
@@ -254,31 +257,62 @@ def _validate_draft_pr_branch(branch: str) -> str:
 def _is_git_repo(repo_root: Path) -> bool:
     if not repo_root.is_dir():
         return False
-    proc = subprocess.run(
+    proc = locking.run_noninteractive_subprocess(
         ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=repo_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=15.0,
     )
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
 def _has_git_head(repo_root: Path) -> bool:
-    proc = subprocess.run(
+    proc = locking.run_noninteractive_subprocess(
         ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
         cwd=repo_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=15.0,
     )
     return proc.returncode == 0
 
 
 def _verify_proposal_for_ui(bundle_dir: Path) -> dict[str, Any]:
-    """Verify bundle integrity including observed oracle, Judge promotion, and ActionVerdict SHA."""
+    """Verify bundle integrity (including read-only research digests) and ActionVerdict SHA."""
+    packet_path = bundle_dir / "state-packet.v1.json"
+    patch_path = bundle_dir / "patch.diff"
+    if packet_path.is_file() and not packet_path.is_symlink() and not patch_path.exists() and not patch_path.is_symlink():
+        try:
+            packet_raw = json.loads(packet_path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise bundler.BundleIntegrityError(f"Malformed state-packet.v1.json in '{bundle_dir.name}': {exc}") from exc
+        if isinstance(packet_raw, Mapping) and packet_raw.get("claim_boundary") == "read_only_research_digest":
+            if packet_raw.get("role") != "project_researcher":
+                raise bundler.BundleIntegrityError(
+                    f"Bundle '{bundle_dir.name}' read_only_research_digest is restricted to role project_researcher."
+                )
+            if packet_raw.get("proposal_id") != bundle_dir.name:
+                raise bundler.BundleIntegrityError(
+                    f"Bundle '{bundle_dir.name}' state-packet proposal_id '{packet_raw.get('proposal_id')}' does not match directory name."
+                )
+            verdict_sha = str(packet_raw.get("verdict_sha256") or "")
+            if not _SHA256_HEX_RE.match(verdict_sha):
+                raise bundler.BundleIntegrityError(
+                    f"Bundle '{bundle_dir.name}' has missing or malformed ActionVerdict verdict_sha256."
+                )
+            summary_path = bundle_dir / "summary.md"
+            if not summary_path.is_file() or summary_path.is_symlink():
+                raise bundler.BundleIntegrityError(
+                    f"Research digest '{bundle_dir.name}' is missing summary.md."
+                )
+            summary_text = _read_contained_text(bundle_dir, "summary.md")
+            if not summary_text.strip():
+                raise bundler.BundleIntegrityError(f"Research digest '{bundle_dir.name}' has empty summary.md.")
+            return {
+                "state_packet": dict(packet_raw),
+                "oracle": {},
+                "judge": {},
+                "summary": summary_text,
+                "is_digest": True,
+            }
+
     verified = bundler.verify_bundle_integrity(bundle_dir)
     packet = verified["state_packet"]
     oracle_data = verified["oracle"]
@@ -430,7 +464,7 @@ def _scan_proposals(
     sort_keys: dict[str, tuple[Any, ...]] = {}
 
     for entry in sorted(p_dir.iterdir()):
-        if entry.name in _IGNORED_PROPOSAL_DIRS:
+        if entry.name in _IGNORED_PROPOSAL_DIRS or entry.name.startswith("."):
             continue
         if entry.is_symlink():
             exceptions.append(
@@ -457,7 +491,7 @@ def _scan_proposals(
             judge_data = _read_contained_json(entry, "judge.json")
             patch_diff = _read_contained_text(entry, "patch.diff")
             summary = _read_contained_text(entry, "summary.md")
-        except (OSError, json.JSONDecodeError, ActionError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ActionError) as exc:
             exceptions.append({"kind": "integrity", "source": entry.name, "detail": str(exc)})
             continue
 
@@ -468,7 +502,7 @@ def _scan_proposals(
         integrity_error: str | None = None
         try:
             _verify_proposal_for_ui(entry)
-        except (bundler.BundleError, OSError, json.JSONDecodeError) as exc:
+        except (bundler.BundleError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             integrity_error = str(exc)
             exceptions.append(
                 {
@@ -478,7 +512,15 @@ def _scan_proposals(
                 }
             )
 
-        rebase_status = str(packet.get("rebase_status") or "UNKNOWN")
+        rebase_status = (
+            "DIGEST"
+            if (
+                packet.get("claim_boundary") == "read_only_research_digest"
+                and packet.get("role") == "project_researcher"
+                and not patch_diff
+            )
+            else str(packet.get("rebase_status") or "UNKNOWN")
+        )
         raw_s_test = oracle_data.get("s_test", 0)
         s_test = raw_s_test if type(raw_s_test) is int else 0
         try:
@@ -588,28 +630,29 @@ def _scan_bots_and_exceptions(
     spec_mtime_by_key: dict[str, datetime] = {}
     ledger_path = bcb_dir / "bot-ledger.json"
     now_dt = _utc_now(now)
-    live_lease_cached: bool | None = None
+    live_lease_ids_cached: set[str] | None = None
 
     def _has_active_live_lease() -> bool:
-        nonlocal live_lease_cached
-        if live_lease_cached is not None:
-            return live_lease_cached
+        nonlocal live_lease_ids_cached
+        if live_lease_ids_cached is not None:
+            return bool(live_lease_ids_cached)
         leases_path = bcb_dir / "leases.json"
         if not leases_path.exists() and not leases_path.is_symlink():
-            live_lease_cached = False
+            live_lease_ids_cached = set()
             return False
         try:
             _assert_inside_dir(leases_path, bcb_dir, label="leases.json")
             reg = locking.ProcessLeaseRegistry(leases_path)
             now_epoch = now_dt.timestamp()
-            live_lease_cached = any(
-                (now_epoch - rec.acquired_at) <= reg.ttl_seconds
-                and locking.is_pid_alive(rec.pid, rec.process_start_time)
+            live_lease_ids_cached = {
+                rec.lease_id
                 for rec in reg.list_active()
-            )
-        except (ActionError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError):
-            live_lease_cached = False
-        return live_lease_cached
+                if (now_epoch - rec.acquired_at) <= reg.ttl_seconds
+                and locking.is_pid_alive(rec.pid, rec.process_start_time)
+            }
+        except (ActionError, OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError):
+            live_lease_ids_cached = set()
+        return bool(live_lease_ids_cached)
 
     if ledger_path.exists() or ledger_path.is_symlink():
         try:
@@ -691,7 +734,7 @@ def _scan_bots_and_exceptions(
                                 "detail": f"Bot '{key}' is locked STUCK (last_failure_sig={sig}).",
                             }
                         )
-        except (OSError, json.JSONDecodeError, locking.LockError, ActionError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, locking.LockError, ActionError) as exc:
             exceptions.append(
                 {
                     "kind": "source_unavailable",
@@ -953,7 +996,7 @@ def get_dashboard_state(
         if not has_symlink_entry:
             try:
                 worktree.tag_proposal_conflicts(repo_root, p_dir)
-            except (worktree.WorktreeError, OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            except (worktree.WorktreeError, OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
                 exceptions.append(
                     {
                         "kind": "source_unavailable",
@@ -993,13 +1036,10 @@ def _append_audit_event(repo_root: Path, record: dict[str, Any]) -> None:
 def _dry_run_apply(repo_root: Path, patch_path: Path) -> tuple[bool, str]:
     if not _is_git_repo(repo_root) or not _has_git_head(repo_root):
         return False, "Target directory is not a git repository with an initial commit."
-    proc = subprocess.run(
-        ["git", "apply", "--check", "--3way", "--", str(patch_path)],
+    proc = locking.run_noninteractive_subprocess(
+        ["git", "-c", "core.hooksPath=/dev/null", "apply", "--check", "--3way", "--", str(patch_path)],
         cwd=repo_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=30.0,
     )
     stderr_lower = proc.stderr.lower()
     if proc.returncode == 0 and "with conflicts" not in stderr_lower:
@@ -1042,7 +1082,7 @@ def _mint_approval_token(
                 exp = float(v.get("expires_epoch", 0.0))
             except (TypeError, ValueError):
                 continue
-            if exp > now_epoch:
+            if math.isfinite(exp) and exp > now_epoch:
                 active_tokens[k] = v
         active_tokens[approval_id] = stored_record
         return {"version": 1, "tokens": active_tokens}
@@ -1088,7 +1128,7 @@ def _consume_approval_token(
                 exp = float(rec.get("expires_epoch", 0.0))
             except (TypeError, ValueError):
                 continue
-            if exp <= now_epoch:
+            if not math.isfinite(exp) or exp <= now_epoch:
                 continue
             if tid == approval_id and rec.get("repo_path") == str(repo_root):
                 if proposal_id is not None and rec.get("proposal_id") != proposal_id:
@@ -1644,8 +1684,11 @@ def preview_action(
 
     try:
         packet = _read_contained_json(bundle_dir, "state-packet.v1.json")
-    except (OSError, json.JSONDecodeError, ActionError) as exc:
-        return {"error": f"Malformed proposal state-packet: {exc}"}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ActionError) as exc:
+        if action in ("dismiss", "revise"):
+            packet = {}
+        else:
+            return {"error": f"Malformed proposal state-packet: {exc}"}
 
     safe_id = bundle_dir.name
     rebase_status = str(packet.get("rebase_status") or "UNKNOWN")
@@ -1654,23 +1697,41 @@ def preview_action(
     detail = ""
     bound_patch_sha: str | None = None
     bound_verdict_sha: str | None = None
+    bound_branch_name: str | None = None
+    bound_summary_sha: str | None = None
 
     if action in ("apply", "draft_pr"):
         try:
-            verified = _verify_proposal_for_ui(bundle_dir)
-            verified_packet = verified["state_packet"]
-            bound_patch_sha = str(verified_packet.get("patch_sha256") or "")
-            bound_verdict_sha = str(verified_packet.get("verdict_sha256") or "")
+            branch = ""
+            with locking.AtomicFileLock(p_dir / ".proposals"):
+                verified = _verify_proposal_for_ui(bundle_dir)
+                if verified.get("is_digest"):
+                    return {
+                        "error": (
+                            f"Proposal '{safe_id}' is a read-only research digest and cannot be "
+                            "applied or promoted to a Draft PR."
+                        )
+                    }
+                verified_packet = verified["state_packet"]
+                rebase_status = str(verified_packet.get("rebase_status") or rebase_status)
+                bound_patch_sha = str(verified_packet.get("patch_sha256") or "")
+                bound_verdict_sha = str(verified_packet.get("verdict_sha256") or "")
+                if action == "draft_pr":
+                    branch = _validate_draft_pr_branch(str(verified_packet.get("branch_name", "")))
+                    bound_branch_name = branch
+                    bound_summary_sha = hashlib.sha256(str(verified["summary"]).encode("utf-8")).hexdigest()
+                else:
+                    patch_path = _assert_inside_dir(
+                        Path(verified["patch_path"]), bundle_dir, label="patch.diff"
+                    )
+                    dry_run_ok, detail = _dry_run_apply(repo_root, patch_path)
+                    merge_ready = dry_run_ok and rebase_status == "CLEAN"
             if action == "draft_pr":
-                branch = _validate_draft_pr_branch(str(verified_packet.get("branch_name", "")))
                 has_gh = shutil.which("gh") is not None
-                origin_proc = subprocess.run(
+                origin_proc = locking.run_noninteractive_subprocess(
                     ["git", "remote", "get-url", "origin"],
                     cwd=repo_root,
-                    capture_output=True,
-                    text=True,
-                    shell=False,
-                    check=False,
+                    timeout=15.0,
                 )
                 has_origin = origin_proc.returncode == 0
                 merge_ready = rebase_status == "CLEAN"
@@ -1682,13 +1743,14 @@ def preview_action(
                         f"Verified bundle for '{branch}'; 'gh' or 'origin' unavailable, "
                         "will stage markdown Draft PR artifact in .bcb/pr-drafts/."
                     )
-            else:
-                patch_path = _assert_inside_dir(
-                    Path(verified["patch_path"]), bundle_dir, label="patch.diff"
-                )
-                dry_run_ok, detail = _dry_run_apply(repo_root, patch_path)
-                merge_ready = dry_run_ok and rebase_status == "CLEAN"
-        except (bundler.BundleError, ActionError, OSError, json.JSONDecodeError) as exc:
+        except (
+            bundler.BundleError,
+            ActionError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            locking.LockError,
+        ) as exc:
             return {"error": f"Verification failed for '{safe_id}': {exc}"}
     elif action == "revise":
         dry_run_ok = True
@@ -1708,6 +1770,10 @@ def preview_action(
         token_record["patch_sha256"] = bound_patch_sha
     if bound_verdict_sha is not None:
         token_record["verdict_sha256"] = bound_verdict_sha
+    if bound_branch_name is not None:
+        token_record["branch_name"] = bound_branch_name
+    if bound_summary_sha is not None:
+        token_record["summary_sha256"] = bound_summary_sha
 
     try:
         approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
@@ -1734,18 +1800,48 @@ def create_draft_pr_or_fallback(
     proposal_id: str,
     *,
     note: str = "",
+    expected_patch_sha256: str | None = None,
+    expected_verdict_sha256: str | None = None,
+    expected_branch_name: str | None = None,
+    expected_summary_sha256: str | None = None,
 ) -> tuple[str, str, str]:
     """Attempt `git push` + `gh pr create --draft`, falling back cleanly to `.bcb/pr-drafts/<id>.md`."""
     note_str = _validate_note(note)
-    _root, bundle_dir = bundler._resolve_contained_bundle_dir(
-        proposals_dir, proposal_id, label="proposal_id", must_exist=True
+    p_root_probe, _ = bundler._resolve_contained_bundle_dir(
+        proposals_dir, proposal_id, label="proposal_id", must_exist=False
     )
-    verified = _verify_proposal_for_ui(bundle_dir)
-    packet = verified["state_packet"]
-    judge_data = verified["judge"]
-    summary = verified["summary"]
-    branch = _validate_draft_pr_branch(str(packet.get("branch_name", "")))
-    safe_id = bundler._validate_bundle_id(bundle_dir.name, label="proposal_id")
+    with locking.AtomicFileLock(p_root_probe / ".proposals"):
+        _root, bundle_dir = bundler._resolve_contained_bundle_dir(
+            proposals_dir, proposal_id, label="proposal_id", must_exist=True
+        )
+        verified = _verify_proposal_for_ui(bundle_dir)
+        if verified.get("is_digest"):
+            raise bundler.BundleIntegrityError(
+                f"Proposal '{proposal_id}' is a read-only research digest and cannot be promoted to a draft PR."
+            )
+        packet = verified["state_packet"]
+        judge_data = verified["judge"]
+        summary = str(verified["summary"])
+        branch = _validate_draft_pr_branch(str(packet.get("branch_name", "")))
+        safe_id = bundler._validate_bundle_id(bundle_dir.name, label="proposal_id")
+        if expected_patch_sha256 is not None and packet.get("patch_sha256") != expected_patch_sha256:
+            raise bundler.BundleIntegrityError(
+                f"Bundle '{proposal_id}' patch_sha256 changed since preview (TOCTOU rejected)."
+            )
+        if expected_verdict_sha256 is not None and packet.get("verdict_sha256") != expected_verdict_sha256:
+            raise bundler.BundleIntegrityError(
+                f"Bundle '{proposal_id}' verdict_sha256 changed since preview (TOCTOU rejected)."
+            )
+        if expected_branch_name is not None and branch != expected_branch_name:
+            raise bundler.BundleIntegrityError(
+                f"Bundle '{proposal_id}' branch_name changed since preview (TOCTOU rejected)."
+            )
+        if expected_summary_sha256 is not None:
+            actual_summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+            if actual_summary_sha != expected_summary_sha256:
+                raise bundler.BundleIntegrityError(
+                    f"Bundle '{proposal_id}' summary.md changed since preview (TOCTOU rejected)."
+                )
 
     q_score = _safe_float(judge_data.get("q_score", 0.0), field_name="q_score")
     files_touched = judge_data.get("files_touched") or []
@@ -1768,33 +1864,30 @@ def create_draft_pr_or_fallback(
     )
     validate_markdown_note(draft_md, field_name="draft PR markdown")
 
-    origin_proc = subprocess.run(
+    origin_proc = locking.run_noninteractive_subprocess(
         ["git", "remote", "get-url", "origin"],
         cwd=repo_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
+        timeout=15.0,
     )
     gh_bin = shutil.which("gh")
+    pushed_branch = False
+    gh_err = ""
 
     if gh_bin and origin_proc.returncode == 0:
         refspec = f"refs/heads/{branch}:refs/heads/{branch}"
-        push_proc = subprocess.run(
+        push_proc = locking.run_noninteractive_subprocess(
             ["git", "push", "-u", "origin", "--", refspec],
             cwd=repo_root,
-            capture_output=True,
-            text=True,
-            shell=False,
-            check=False,
+            timeout=60.0,
         )
         if push_proc.returncode == 0:
+            pushed_branch = True
             pr_body = (
                 f"{summary.strip()}\n\n## Operator Note\n\n{note_str.strip()}"
                 if note_str.strip()
                 else summary
             )
-            pr_proc = subprocess.run(
+            pr_proc = locking.run_noninteractive_subprocess(
                 [
                     gh_bin,
                     "pr",
@@ -1808,14 +1901,12 @@ def create_draft_pr_or_fallback(
                     pr_body,
                 ],
                 cwd=repo_root,
-                capture_output=True,
-                text=True,
-                shell=False,
-                check=False,
+                timeout=60.0,
             )
             if pr_proc.returncode == 0:
                 pr_url = pr_proc.stdout.strip() or branch
                 return "ok", pr_url, f"Opened Draft PR via gh: {pr_url}"
+            gh_err = redact_secrets((pr_proc.stderr or pr_proc.stdout).strip())[:240]
 
     # Clean fallback: write lint-validated markdown draft artifact under .bcb/pr-drafts/
     bcb_dir = _bcb_dir(repo_root)
@@ -1826,20 +1917,26 @@ def create_draft_pr_or_fallback(
     draft_path = drafts_dir / f"{safe_id}.md"
     _assert_inside_dir(draft_path, drafts_dir, label="pr_draft_md")
     bundler._atomic_write_text(draft_path, draft_md)
+    extra = f" (pushed '{branch}', gh failed: {gh_err})" if pushed_branch and gh_err else " (gh/origin fallback)"
     return (
         "ok",
         str(draft_path),
-        f"Staged local Draft PR artifact at {draft_path} (gh/origin fallback).",
+        f"Staged local Draft PR artifact at {draft_path}{extra}.",
     )
 
 
-def _mark_needs_rebase(bundle_dir: Path) -> None:
-    packet_path = bundle_dir / "state-packet.v1.json"
-    if packet_path.is_file() and not packet_path.is_symlink():
-        packet = json.loads(packet_path.read_text(encoding="utf-8"))
-        if isinstance(packet, dict):
-            packet["rebase_status"] = "NEEDS_REBASE"
-            locking.atomic_write_json(packet_path, packet)
+def _mark_needs_rebase(proposals_dir: Path, bundle_dir: Path) -> None:
+    p_real = Path(os.path.realpath(proposals_dir))
+    with locking.AtomicFileLock(p_real / ".proposals"):
+        packet_path = bundle_dir / "state-packet.v1.json"
+        if packet_path.is_file() and not packet_path.is_symlink():
+            try:
+                packet = json.loads(packet_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return
+            if isinstance(packet, dict):
+                packet["rebase_status"] = "NEEDS_REBASE"
+                locking.atomic_write_json(packet_path, packet)
 
 
 def _sync_bot_enabled_ledger(
@@ -1860,15 +1957,20 @@ def _sync_bot_enabled_ledger(
         if not isinstance(bots, dict):
             bots = {}
             state["bots"] = bots
-        entry = dict(bots.get(scoped_key) or {})
-        entry.setdefault("status", "idle")
-        entry.setdefault("runs_today", 0)
-        entry.setdefault("last_run_at", None)
-        entry.setdefault("stage", "idle")
-        entry.setdefault("stage_updated_at", None)
-        entry.setdefault("active_task_id", None)
-        entry["enabled"] = bool(enabled)
-        bots[scoped_key] = entry
+        raw_legacy = bots.pop(bot_name, None) if scoped_key not in bots and bot_name in bots else None
+        base_entry = (
+            dict(raw_legacy)
+            if isinstance(raw_legacy, dict)
+            else dict(bots.get(scoped_key) if isinstance(bots.get(scoped_key), dict) else {})
+        )
+        base_entry.setdefault("status", "idle")
+        base_entry.setdefault("runs_today", 0)
+        base_entry.setdefault("last_run_at", None)
+        base_entry.setdefault("stage", "idle")
+        base_entry.setdefault("stage_updated_at", None)
+        base_entry.setdefault("active_task_id", None)
+        base_entry["enabled"] = bool(enabled)
+        bots[scoped_key] = base_entry
         if bot_name in bots and isinstance(bots[bot_name], dict):
             alt_entry = dict(bots[bot_name])
             alt_entry["enabled"] = bool(enabled)
@@ -1881,6 +1983,23 @@ def _sync_bot_enabled_ledger(
         _sync,
         default_factory=lambda: {"version": 1, "bots": {}},
     )
+
+
+def _archive_copy_to_old(
+    target_path: Path,
+    *,
+    spec_history_old: Path,
+    repo_root: Path,
+    now_dt: datetime,
+) -> None:
+    spec_history_old.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".archive-stage-", dir=str(target_path.parent)))
+    try:
+        staged = stage_dir / target_path.name
+        shutil.copy2(target_path, staged)
+        archive_to_old(staged, old_dir=spec_history_old, root_dir=repo_root, now=now_dt)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _confirm_upsert_bot(
@@ -1909,17 +2028,6 @@ def _confirm_upsert_bot(
         _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
     spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
 
-    if target_path.exists():
-        actual_prior_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
-        if expected_prior_sha != actual_prior_sha:
-            raise ActionError(
-                f"Manifest '.bots/{bot_name}.md' changed since preview (TOCTOU rejected)."
-            )
-    elif expected_prior_sha is not None:
-        raise ActionError(
-            f"Manifest '.bots/{bot_name}.md' disappeared since preview (TOCTOU rejected)."
-        )
-
     validate_markdown_note(rendered_manifest, check_banned_prose=True, field_name="bot manifest")
     with tempfile.TemporaryDirectory(prefix="bcb-spec-confirm-") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -1927,17 +2035,32 @@ def _confirm_upsert_bot(
         tmp_md.write_text(rendered_manifest, encoding="utf-8")
         validated_spec = load_bot_spec(tmp_md, tmp_root)
 
-    if target_path.exists():
-        spec_history_old.mkdir(parents=True, exist_ok=True)
-        archive_to_old(
-            target_path,
-            old_dir=spec_history_old,
-            root_dir=repo_root,
-            now=now_dt,
-        )
-
     bots_dir.mkdir(parents=True, exist_ok=True)
-    bundler._atomic_write_text(target_path, rendered_manifest)
+    lock_base = bcb_dir / f".bot-config-{bot_name}"
+    with locking.AtomicFileLock(lock_base):
+        if bots_dir.is_symlink():
+            raise ActionError("Invalid .bots directory: symlink is forbidden.")
+        _assert_inside_dir(bots_dir, repo_root, label=".bots")
+        if target_path.exists() or target_path.is_symlink():
+            _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
+        if target_path.exists():
+            actual_prior_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
+            if expected_prior_sha != actual_prior_sha:
+                raise ActionError(
+                    f"Manifest '.bots/{bot_name}.md' changed since preview (TOCTOU rejected)."
+                )
+            _archive_copy_to_old(
+                target_path,
+                spec_history_old=spec_history_old,
+                repo_root=repo_root,
+                now_dt=now_dt,
+            )
+        elif expected_prior_sha is not None:
+            raise ActionError(
+                f"Manifest '.bots/{bot_name}.md' disappeared since preview (TOCTOU rejected)."
+            )
+        bundler._atomic_write_text(target_path, rendered_manifest)
+
     _sync_bot_enabled_ledger(bcb_dir, repo_root, bot_name, validated_spec.enabled)
     return (
         "ok",
@@ -1966,30 +2089,30 @@ def _confirm_update_repo_config(
         _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
     spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
 
-    if cfg_path.exists():
-        actual_prior_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
-        if expected_prior_sha != actual_prior_sha:
-            raise ActionError("Repo config '.bcb/config.yaml' changed since preview (TOCTOU rejected).")
-    elif expected_prior_sha is not None:
-        raise ActionError("Repo config '.bcb/config.yaml' disappeared since preview (TOCTOU rejected).")
-
     check_no_secrets(rendered_config, field_name="config.yaml")
     with tempfile.TemporaryDirectory(prefix="bcb-cfg-confirm-") as tmp_dir:
         tmp_cfg = Path(tmp_dir) / "config.yaml"
         tmp_cfg.write_text(rendered_config, encoding="utf-8")
         load_repo_config(tmp_cfg, repo_root=tmp_dir)
 
-    if cfg_path.exists():
-        spec_history_old.mkdir(parents=True, exist_ok=True)
-        archive_to_old(
-            cfg_path,
-            old_dir=spec_history_old,
-            root_dir=repo_root,
-            now=now_dt,
-        )
-
     bcb_dir.mkdir(parents=True, exist_ok=True)
-    bundler._atomic_write_text(cfg_path, rendered_config)
+    with locking.AtomicFileLock(cfg_path):
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        if cfg_path.exists():
+            actual_prior_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+            if expected_prior_sha != actual_prior_sha:
+                raise ActionError("Repo config '.bcb/config.yaml' changed since preview (TOCTOU rejected).")
+            _archive_copy_to_old(
+                cfg_path,
+                spec_history_old=spec_history_old,
+                repo_root=repo_root,
+                now_dt=now_dt,
+            )
+        elif expected_prior_sha is not None:
+            raise ActionError("Repo config '.bcb/config.yaml' disappeared since preview (TOCTOU rejected).")
+        bundler._atomic_write_text(cfg_path, rendered_config)
+
     return "ok", str(cfg_path), "Updated workspace configuration at .bcb/config.yaml."
 
 
@@ -2044,42 +2167,66 @@ def confirm_action(
                 repo_root, bcb_dir, token, now_dt=now_dt
             )
         else:
-            _root, bundle_dir = bundler._resolve_contained_bundle_dir(
-                p_dir, proposal_id, label="proposal_id", must_exist=True
-            )
+            expected_patch_sha: str | None = None
+            expected_verdict_sha: str | None = None
+            expected_branch_name: str | None = None
+            expected_summary_sha: str | None = None
             if action in ("apply", "draft_pr"):
-                verified = _verify_proposal_for_ui(bundle_dir)
-                verified_packet = verified["state_packet"]
-                expected_patch_sha = token.get("patch_sha256")
-                expected_verdict_sha = token.get("verdict_sha256")
-                if (
-                    not isinstance(expected_patch_sha, str)
-                    or verified_packet.get("patch_sha256") != expected_patch_sha
-                ):
+                expected_patch_sha_raw = token.get("patch_sha256")
+                expected_verdict_sha_raw = token.get("verdict_sha256")
+                if not isinstance(expected_patch_sha_raw, str) or not expected_patch_sha_raw:
                     raise bundler.BundleIntegrityError(
                         f"Bundle '{proposal_id}' patch_sha256 changed since preview (TOCTOU rejected)."
                     )
-                if (
-                    not isinstance(expected_verdict_sha, str)
-                    or verified_packet.get("verdict_sha256") != expected_verdict_sha
-                ):
+                if not isinstance(expected_verdict_sha_raw, str) or not expected_verdict_sha_raw:
                     raise bundler.BundleIntegrityError(
                         f"Bundle '{proposal_id}' verdict_sha256 changed since preview (TOCTOU rejected)."
                     )
+                expected_patch_sha = expected_patch_sha_raw
+                expected_verdict_sha = expected_verdict_sha_raw
+                if action == "draft_pr":
+                    expected_branch_raw = token.get("branch_name")
+                    expected_summary_raw = token.get("summary_sha256")
+                    if not isinstance(expected_branch_raw, str) or not expected_branch_raw:
+                        raise bundler.BundleIntegrityError(
+                            f"Bundle '{proposal_id}' branch_name changed since preview (TOCTOU rejected)."
+                        )
+                    if not isinstance(expected_summary_raw, str) or not expected_summary_raw:
+                        raise bundler.BundleIntegrityError(
+                            f"Bundle '{proposal_id}' summary.md changed since preview (TOCTOU rejected)."
+                        )
+                    expected_branch_name = expected_branch_raw
+                    expected_summary_sha = expected_summary_raw
             if action == "apply":
                 try:
-                    dest = bundler.apply_proposal_bundle(repo_root, p_dir, proposal_id)
+                    dest = bundler.apply_proposal_bundle(
+                        repo_root,
+                        p_dir,
+                        proposal_id,
+                        expected_patch_sha256=expected_patch_sha,
+                        expected_verdict_sha256=expected_verdict_sha,
+                    )
                     outcome = "ok"
                     result_path = str(dest)
                     detail = f"Applied '{proposal_id}' via git am --3way and archived to {dest}."
                 except bundler.BundleApplyError as exc:
-                    _mark_needs_rebase(bundle_dir)
+                    _root_b, bundle_dir = bundler._resolve_contained_bundle_dir(
+                        p_dir, proposal_id, label="proposal_id", must_exist=True
+                    )
+                    _mark_needs_rebase(p_dir, bundle_dir)
                     outcome = "error"
                     result_path = None
                     detail = str(exc)
             elif action == "draft_pr":
                 outcome, result_path, detail = create_draft_pr_or_fallback(
-                    repo_root, p_dir, proposal_id, note=note
+                    repo_root,
+                    p_dir,
+                    proposal_id,
+                    note=note,
+                    expected_patch_sha256=expected_patch_sha,
+                    expected_verdict_sha256=expected_verdict_sha,
+                    expected_branch_name=expected_branch_name,
+                    expected_summary_sha256=expected_summary_sha,
                 )
             elif action == "revise":
                 dest = bundler.dismiss_proposal_bundle(
@@ -2110,6 +2257,7 @@ def confirm_action(
         ActionError,
         FileNotFoundError,
         OSError,
+        UnicodeDecodeError,
         json.JSONDecodeError,
         locking.LockError,
     ) as exc:
@@ -2131,7 +2279,10 @@ def confirm_action(
     }
     if action == "upsert_bot" and token.get("bot_name"):
         audit_record["bot_name"] = str(token["bot_name"])
-    _append_audit_event(repo_root, audit_record)
+    try:
+        _append_audit_event(repo_root, audit_record)
+    except (ActionError, OSError, locking.LockError):
+        pass
 
     return {
         "outcome": outcome,
@@ -2171,18 +2322,31 @@ def toggle_bot(
         if bots_dir.is_symlink():
             return {"error": "Invalid .bots directory: symlink is forbidden."}
         if BOT_NAME_RE.match(bot_name):
-            manifest_path = bots_dir / f"{bot_name}.md"
-            if manifest_path.exists() or manifest_path.is_symlink():
+            manifest_path: Path | None = bots_dir / f"{bot_name}.md"
+            if not (manifest_path.exists() or manifest_path.is_symlink()):
+                manifest_path = None
+                if bots_dir.is_dir():
+                    for md in sorted(bots_dir.glob("*.md")):
+                        if md.is_symlink():
+                            continue
+                        try:
+                            cand_spec = load_bot_spec(md, bots_dir)
+                        except (BotSpecError, OSError):
+                            continue
+                        if cand_spec.name == bot_name:
+                            manifest_path = md
+                            break
+            if manifest_path is not None:
                 try:
                     spec = load_bot_spec(manifest_path, bots_dir)
                 except (BotSpecError, OSError) as exc:
                     return {
-                        "error": f"Cannot enable '{bot_name}': invalid manifest .bots/{bot_name}.md ({exc})."
+                        "error": f"Cannot enable '{bot_name}': invalid manifest {manifest_path.name} ({exc})."
                     }
                 if not spec.enabled:
                     return {
                         "error": (
-                            f"Bot '{bot_name}' has enabled: false in .bots/{bot_name}.md; "
+                            f"Bot '{bot_name}' has enabled: false in {manifest_path.name}; "
                             "use Configure (upsert_bot) to enable it."
                         )
                     }
@@ -2200,6 +2364,14 @@ def toggle_bot(
         entry.setdefault("last_run_at", None)
         entry["enabled"] = flag
         bots[cleaned_key] = entry
+        if "::" not in cleaned_key:
+            scoped = f"{repo_root.name}::{cleaned_key}"
+            scoped_entry = dict(bots.get(scoped) or {})
+            scoped_entry.setdefault("status", "idle")
+            scoped_entry.setdefault("runs_today", 0)
+            scoped_entry.setdefault("last_run_at", None)
+            scoped_entry["enabled"] = flag
+            bots[scoped] = scoped_entry
         state["version"] = 1
         return state
 
@@ -2212,19 +2384,22 @@ def toggle_bot(
     except (OSError, json.JSONDecodeError, locking.LockError) as exc:
         return {"error": f"Failed to update bot-ledger.json: {exc}"}
 
-    _append_audit_event(
-        repo_root,
-        {
-            "timestamp": _iso_utc(_utc_now(now)),
-            "event": "toggle_bot",
-            "action": "toggle_bot",
-            "bot_key": cleaned_key,
-            "enabled": flag,
-            "repo_path": str(repo_root),
-            "outcome": "ok",
-            "detail": f"Set bot '{cleaned_key}' enabled={flag}.",
-        },
-    )
+    try:
+        _append_audit_event(
+            repo_root,
+            {
+                "timestamp": _iso_utc(_utc_now(now)),
+                "event": "toggle_bot",
+                "action": "toggle_bot",
+                "bot_key": cleaned_key,
+                "enabled": flag,
+                "repo_path": str(repo_root),
+                "outcome": "ok",
+                "detail": f"Set bot '{cleaned_key}' enabled={flag}.",
+            },
+        )
+    except (ActionError, OSError, locking.LockError):
+        pass
 
     return {"bot_key": cleaned_key, "enabled": flag}
 
@@ -2273,7 +2448,7 @@ def _select_workspace_target(
     for t in targets:
         if Path(os.path.realpath(t.repo_path)) == repo_root:
             return t
-    return targets[0] if targets else None
+    return None
 
 
 def preview_notebook_stage(
@@ -2475,20 +2650,23 @@ def confirm_notebook_stage(
         detail = str(exc)
         stage_res = {"staged": False, "error": detail}
 
-    _append_audit_event(
-        repo_root,
-        {
-            "timestamp": _iso_utc(now_dt),
-            "event": "confirm_notebook_stage",
-            "action": "stage_notebook_source",
-            "approval_id": approval_id,
-            "title": title,
-            "notebook_id": token.get("notebook_id"),
-            "repo_path": str(repo_root),
-            "outcome": outcome,
-            "detail": detail,
-        },
-    )
+    try:
+        _append_audit_event(
+            repo_root,
+            {
+                "timestamp": _iso_utc(now_dt),
+                "event": "confirm_notebook_stage",
+                "action": "stage_notebook_source",
+                "approval_id": approval_id,
+                "title": title,
+                "notebook_id": token.get("notebook_id"),
+                "repo_path": str(repo_root),
+                "outcome": outcome,
+                "detail": detail,
+            },
+        )
+    except (ActionError, OSError, locking.LockError):
+        pass
 
     return {
         "outcome": outcome,

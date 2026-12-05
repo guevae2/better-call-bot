@@ -11,8 +11,10 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -61,25 +63,38 @@ class AtomicFileLock:
         self.blocking_windows = blocking_windows
         self._fd: int | None = None
         self._depth: int = 0
+        self._thread_lock = threading.RLock()
+        self._owner_thread: int | None = None
 
     def acquire(self) -> None:
         """Acquire the lock, blocking/polling until `timeout_seconds` elapses."""
-        if self._fd is not None:
+        tid = threading.get_ident()
+        if self._owner_thread == tid and self._fd is not None:
+            self._thread_lock.acquire()
             self._depth += 1
             return
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.lock_path, flags, 0o600)
+        if not self._thread_lock.acquire(timeout=self.timeout_seconds):
+            raise LockTimeoutError(
+                f"Timed out after {self.timeout_seconds:.2f}s waiting for thread lock {self.lock_path}"
+            )
         try:
-            if sys.platform == "win32":
-                self._acquire_windows(fd)
-            else:
-                self._acquire_posix(fd)
-        except Exception:
-            os.close(fd)
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.lock_path, flags, 0o600)
+            try:
+                if sys.platform == "win32":
+                    self._acquire_windows(fd)
+                else:
+                    self._acquire_posix(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._fd = fd
+            self._depth = 1
+            self._owner_thread = tid
+        except BaseException:
+            self._thread_lock.release()
             raise
-        self._fd = fd
-        self._depth = 1
 
     def _acquire_posix(self, fd: int) -> None:
         fcntl_mod = _get_fcntl()
@@ -136,14 +151,17 @@ class AtomicFileLock:
 
     def release(self) -> None:
         """Release the lock and close the underlying file descriptor."""
+        tid = threading.get_ident()
         fd = self._fd
-        if fd is None:
+        if fd is None or self._owner_thread != tid:
             return
         if self._depth > 1:
             self._depth -= 1
+            self._thread_lock.release()
             return
         self._depth = 0
         self._fd = None
+        self._owner_thread = None
         try:
             if sys.platform == "win32":
                 msvcrt_mod = _get_msvcrt()
@@ -153,7 +171,10 @@ class AtomicFileLock:
                 fcntl_mod = _get_fcntl()
                 fcntl_mod.flock(fd, fcntl_mod.LOCK_UN)
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            finally:
+                self._thread_lock.release()
 
     def __enter__(self) -> AtomicFileLock:
         self.acquire()
@@ -203,7 +224,10 @@ def read_json_locked(
             raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if not target.exists():
             return default() if callable(default) else default
-        text = target.read_text(encoding="utf-8")
+        try:
+            text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise LockError(f"Invalid UTF-8 JSON file '{target}': {exc}") from exc
         if not text.strip():
             return default() if callable(default) else default
         return json.loads(text)
@@ -222,7 +246,10 @@ def update_json_locked(
         if target.is_symlink():
             raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if target.exists():
-            raw = target.read_text(encoding="utf-8")
+            try:
+                raw = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise LockError(f"Invalid UTF-8 JSON file '{target}': {exc}") from exc
             current = json.loads(raw) if raw.strip() else default_factory()
         else:
             current = default_factory()
@@ -405,7 +432,10 @@ class ProcessLeaseRegistry:
             raise LockError(f"Refusing to follow symlink lease registry '{self.leases_path}'.")
         if not self.leases_path.exists():
             return {"version": 1, "leases": {}}
-        raw = self.leases_path.read_text(encoding="utf-8")
+        try:
+            raw = self.leases_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise LockError(f"Invalid UTF-8 lease registry '{self.leases_path}': {exc}") from exc
         if not raw.strip():
             return {"version": 1, "leases": {}}
         data = json.loads(raw)
@@ -457,13 +487,25 @@ class ProcessLeaseRegistry:
             atomic_write_json(self.leases_path, state)
         return record
 
-    def release(self, lease_id: str) -> bool:
-        """Release `lease_id` if present. Returns True if a lease was removed."""
+    def release(
+        self,
+        lease_id: str,
+        *,
+        owner_pid: int | None = None,
+        owner_start_time: str | None = None,
+    ) -> bool:
+        """Release `lease_id` if present (and owned by caller when fenced). Returns True if removed."""
         with self._lock:
             state = self._load_unlocked()
             leases: dict[str, Any] = state["leases"]
             if lease_id not in leases:
                 return False
+            existing = leases[lease_id]
+            if owner_pid is not None and isinstance(existing, Mapping):
+                if existing.get("pid") != owner_pid:
+                    return False
+                if owner_start_time is not None and existing.get("process_start_time") != owner_start_time:
+                    return False
             del leases[lease_id]
             atomic_write_json(self.leases_path, state)
             return True
@@ -512,3 +554,57 @@ class ProcessLeaseRegistry:
             except (KeyError, TypeError, ValueError):
                 continue
         return active
+
+
+def noninteractive_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return environment with interactive git/gh prompts disabled and C locale."""
+    env = dict(os.environ)
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items()})
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GCM_INTERACTIVE"] = "never"
+    env["LC_ALL"] = "C"
+    return env
+
+
+def run_noninteractive_subprocess(
+    cmd: list[str] | tuple[str, ...],
+    *,
+    cwd: str | Path | None = None,
+    input: str | None = None,
+    timeout: float = 30.0,
+    extra_env: Mapping[str, str] | None = None,
+    errors: str = "surrogateescape",
+) -> subprocess.CompletedProcess[str]:
+    """Run a shell-free subprocess with DEVNULL stdin, non-interactive env, and timeout."""
+    args = [str(c) for c in cmd]
+    try:
+        return subprocess.run(
+            args,
+            cwd=cwd,
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors=errors,
+            shell=False,
+            env=noninteractive_env(extra_env),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stderr_tail = ""
+        if isinstance(exc.stderr, bytes):
+            stderr_tail = exc.stderr.decode("utf-8", errors="replace")
+        elif isinstance(exc.stderr, str):
+            stderr_tail = exc.stderr
+        msg = f"Command timed out after {timeout:.1f}s: {' '.join(args[:4])}"
+        combined_err = f"{stderr_tail}\n{msg}".strip() if stderr_tail else msg
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=124,
+            stdout="",
+            stderr=combined_err,
+        )

@@ -71,11 +71,11 @@ export function mapBotToStation(bot: {
   if (stageKey === "stuck" || statusKey === "stuck" || statusKey === "blocked" || statusKey === "error") {
     return { stage: "stuck", station: "waiting_couch", isStuck: true };
   }
-  if (stageKey && stageKey in STAGE_STATION_ALIASES) {
+  if (stageKey && Object.hasOwn(STAGE_STATION_ALIASES, stageKey)) {
     const mapped = STAGE_STATION_ALIASES[stageKey];
     return { stage: mapped.stage, station: mapped.station, isStuck: mapped.stage === "stuck" };
   }
-  if (statusKey && statusKey in STAGE_STATION_ALIASES) {
+  if (statusKey && Object.hasOwn(STAGE_STATION_ALIASES, statusKey)) {
     const mapped = STAGE_STATION_ALIASES[statusKey];
     return { stage: mapped.stage, station: mapped.station, isStuck: mapped.stage === "stuck" };
   }
@@ -146,7 +146,8 @@ export function syncWorkersSnapshot(
     const stationDef = getStationDef(station);
     group.forEach((item, idx) => {
       const slot = idx % 8;
-      const pos = computeSlotPosition(station, slot);
+      const ring = Math.floor(idx / 8);
+      const pos = computeSlotPosition(station, slot, ring);
       const prev = prevById.get(item.id);
       const lastTitle = item.bot.last_title ?? null;
       const blockedReason = item.bot.blocked_reason ?? null;
@@ -210,8 +211,8 @@ export function syncWorkersSnapshot(
           walkElapsedMs: WALK_DURATION_MS,
           walkFrame: 0,
           viaCorridor: false,
-          bubbleText: stationChanged ? formatArrivalBubble(item.stage, station) : prev.bubbleText,
-          bubbleRemainingMs: stationChanged ? BUBBLE_DURATION_MS : prev.bubbleRemainingMs,
+          bubbleText: null,
+          bubbleRemainingMs: 0,
           lastTitle,
           blockedReason,
           lastUpdated,

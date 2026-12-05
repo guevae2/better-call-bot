@@ -264,6 +264,10 @@ def parse_and_authorize_github_event(
             _verify_same_repo_pr(top_pr, repository)
         elif isinstance(issue_pr, Mapping) and ("head" in issue_pr or "base" in issue_pr):
             _verify_same_repo_pr(issue_pr, repository)
+        elif is_pull_request:
+            raise GitHubTriggerAuthError(
+                "PR issue_comment payload missing head/base metadata; refusing to bypass fork check."
+            )
     elif resolved_event == "pull_request":
         pr_obj = loaded.get("pull_request")
         if not isinstance(pr_obj, Mapping):
@@ -271,11 +275,22 @@ def parse_and_authorize_github_event(
         pr_user = pr_obj.get("user") if isinstance(pr_obj.get("user"), Mapping) else None
         if pr_user is not None and _is_bot_actor(pr_user.get("login"), pr_user):
             raise GitHubTriggerAuthError(f"Bot or empty PR author '{pr_user.get('login')}' is forbidden.")
-        raw_actor = (
-            (sender.get("login") if sender and isinstance(sender.get("login"), str) else None)
-            or (pr_user.get("login") if pr_user else "")
-        )
-        raw_assoc = pr_obj.get("author_association")
+        sender_login = sender.get("login") if sender and isinstance(sender.get("login"), str) else None
+        pr_author_login = pr_user.get("login") if pr_user and isinstance(pr_user.get("login"), str) else None
+        has_sender_assoc = "sender_author_association" in loaded
+        raw_sender_assoc = loaded.get("sender_author_association")
+        if has_sender_assoc and (not isinstance(raw_sender_assoc, str) or not raw_sender_assoc.strip()):
+            raise GitHubTriggerAuthError("Malformed or empty sender_author_association.")
+        if sender_login and (
+            not pr_author_login or sender_login.strip().lower() != pr_author_login.strip().lower()
+        ):
+            if not isinstance(raw_sender_assoc, str) or not raw_sender_assoc.strip():
+                raise GitHubTriggerAuthError(
+                    f"Labeler '{sender_login}' differs from PR author '{pr_author_login}'; "
+                    "cannot rely on PR author_association."
+                )
+        raw_actor = sender_login or pr_author_login or ""
+        raw_assoc = raw_sender_assoc.strip() if has_sender_assoc else pr_obj.get("author_association")
         subject_obj = pr_obj
         raw_number = pr_obj.get("number", loaded.get("number"))
         is_pull_request = True
@@ -287,11 +302,24 @@ def parse_and_authorize_github_event(
         issue_user = issue.get("user") if isinstance(issue.get("user"), Mapping) else None
         if issue_user is not None and _is_bot_actor(issue_user.get("login"), issue_user):
             raise GitHubTriggerAuthError(f"Bot or empty issue author '{issue_user.get('login')}' is forbidden.")
-        raw_actor = (
-            (sender.get("login") if sender and isinstance(sender.get("login"), str) else None)
-            or (issue_user.get("login") if issue_user else "")
+        sender_login = sender.get("login") if sender and isinstance(sender.get("login"), str) else None
+        issue_author_login = (
+            issue_user.get("login") if issue_user and isinstance(issue_user.get("login"), str) else None
         )
-        raw_assoc = issue.get("author_association")
+        has_sender_assoc = "sender_author_association" in loaded
+        raw_sender_assoc = loaded.get("sender_author_association")
+        if has_sender_assoc and (not isinstance(raw_sender_assoc, str) or not raw_sender_assoc.strip()):
+            raise GitHubTriggerAuthError("Malformed or empty sender_author_association.")
+        if sender_login and (
+            not issue_author_login or sender_login.strip().lower() != issue_author_login.strip().lower()
+        ):
+            if not isinstance(raw_sender_assoc, str) or not raw_sender_assoc.strip():
+                raise GitHubTriggerAuthError(
+                    f"Labeler '{sender_login}' differs from issue author '{issue_author_login}'; "
+                    "cannot rely on issue author_association."
+                )
+        raw_actor = sender_login or issue_author_login or ""
+        raw_assoc = raw_sender_assoc.strip() if has_sender_assoc else issue.get("author_association")
         subject_obj = issue
         raw_number = issue.get("number")
 

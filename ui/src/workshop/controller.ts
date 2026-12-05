@@ -12,7 +12,6 @@ import {
 import { hitTestWorkshop } from "./hitTest.ts";
 import { HD_H, HD_SCALE, HD_W, renderWorkshopFrame, resolveBotAppearance } from "./renderer.ts";
 import { getStationWorkerCounts } from "./router.ts";
-import { SpriteCache } from "./sprites.ts";
 import type {
   HitTarget,
   MotionMode,
@@ -68,13 +67,14 @@ function detectInitialMotionMode(): MotionMode {
 }
 
 export function createWorkshopController(opts: WorkshopControllerOptions): WorkshopController {
-  const spriteCache = new SpriteCache();
   let lastBots: readonly BotFleetItem[] = [];
   let lastProposals: readonly ProposalItem[] = [];
   let lastExceptions: readonly ExceptionItem[] = [];
   let lastPointerClient: { clientX: number; clientY: number } | null = null;
   let lastInspectorKey = "";
   let lastLegendKey = "";
+  let lastCalloutsKey = "";
+  let lastTooltipKey = "";
   let currentDpr = 0;
 
   const canvas = el("canvas", {
@@ -161,13 +161,18 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     stageWrapEl,
   );
 
-  function updateCanvasScale(): void {
+  function updateCanvasScale(redrawIfResized = true): void {
     const rawDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
     const dpr = Math.min(2.5, Math.max(1, rawDpr));
-    if (dpr !== currentDpr || canvas.width !== Math.round(HD_W * dpr)) {
+    const targetW = Math.round(HD_W * dpr);
+    const targetH = Math.round(HD_H * dpr);
+    if (dpr !== currentDpr || canvas.width !== targetW || canvas.height !== targetH) {
       currentDpr = dpr;
-      canvas.width = Math.round(HD_W * dpr);
-      canvas.height = Math.round(HD_H * dpr);
+      canvas.width = targetW;
+      canvas.height = targetH;
+      if (redrawIfResized && typeof engine !== "undefined" && engine.getSnapshot().visible) {
+        drawCanvasBitmap(engine.getSnapshot());
+      }
     }
   }
 
@@ -307,7 +312,11 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         el("span", { className: "bcb-fl" }, "Blocked Reason"),
         el(
           "span",
-          { className: w.blockedReason ? "bcb-badge bcb-badge-danger" : "bcb-confirm-detail" },
+          {
+            className: w.blockedReason
+              ? "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge"
+              : "bcb-confirm-detail",
+          },
           w.blockedReason || "—",
         ),
       ),
@@ -470,8 +479,15 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         ? `w:${snap.selectedTarget.workerId}`
         : `s:${snap.selectedTarget.station}`
       : "none";
+    const propCountByBot = new Map<string, number>();
+    for (const p of lastProposals) {
+      if (p.bot_name) propCountByBot.set(p.bot_name, (propCountByBot.get(p.bot_name) ?? 0) + 1);
+    }
     const dataSig = snap.workers
-      .map((w) => `${w.id}:${w.station}:${w.stage}:${w.status}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}`)
+      .map(
+        (w) =>
+          `${w.id}:${w.enabled ? 1 : 0}:${w.rawRole}:${w.station}:${w.stage}:${w.status}:${propCountByBot.get(w.name) ?? 0}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}`,
+      )
       .join("|");
     const fullKey = `${snap.workshopTheme}::${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
     if (fullKey === lastInspectorKey) return;
@@ -511,9 +527,29 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     tooltipEl.setAttribute("hidden", "hidden");
   }
 
+  function drawCanvasBitmap(snap: EngineSnapshot): void {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const dpr = currentDpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderWorkshopFrame(ctx, {
+      workers: snap.workers,
+      theme: snap.theme,
+      workshopTheme: snap.workshopTheme,
+      idleTick: snap.idleTick,
+      stuckCount: snap.stuckCount,
+      selectedTarget: snap.selectedTarget,
+      hoveredTarget: snap.hoveredTarget,
+      omitBubbles: true,
+    });
+  }
+
   function updateTooltip(target: HitTarget | null, snap: EngineSnapshot): void {
     if (!target) {
-      tooltipEl.setAttribute("hidden", "hidden");
+      if (lastTooltipKey !== "") {
+        lastTooltipKey = "";
+        tooltipEl.setAttribute("hidden", "hidden");
+      }
       return;
     }
 
@@ -522,7 +558,10 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (target.kind === "worker") {
       const w = snap.workers.find((item) => item.id === target.workerId);
       if (!w) {
-        tooltipEl.setAttribute("hidden", "hidden");
+        if (lastTooltipKey !== "") {
+          lastTooltipKey = "";
+          tooltipEl.setAttribute("hidden", "hidden");
+        }
         return;
       }
       title = `${w.name} (${w.role})`;
@@ -535,6 +574,12 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       title = `${st.label} (${count})`;
       detail = st.subtitle;
     }
+
+    const sxRounded = Math.round(target.sx);
+    const syRounded = Math.round(target.sy);
+    const tipKey = `${title}|${detail}|${sxRounded}|${syRounded}`;
+    if (tipKey === lastTooltipKey) return;
+    lastTooltipKey = tipKey;
 
     tooltipEl.replaceChildren(
       el("div", { className: "bcb-workshop-tooltip-title" }, title),
@@ -555,8 +600,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   }
 
   function updateDomCallouts(snap: EngineSnapshot): void {
-    const placed: Array<{ cx: number; cy: number }> = [];
-    const pills: HTMLElement[] = [];
+    const placed: Array<{ cx: number; cy: number; name: string; msg: string; isStuck: boolean; accent: string }> = [];
 
     for (const w of snap.workers) {
       const isStuck = w.stage === "stuck" || w.status.toUpperCase() === "STUCK" || Boolean(w.blockedReason);
@@ -565,32 +609,43 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       if (!msg) continue;
 
       const pos = gridToScreen(w.x, w.y);
-      let cx = Math.max(105, Math.min(HD_W - 105, pos.sx * HD_SCALE));
-      let cy = Math.max(54, Math.min(HD_H - 42, pos.sy * HD_SCALE - 46));
-      for (const prev of placed) {
-        if (Math.abs(cx - prev.cx) < 175 && Math.abs(cy - prev.cy) < 34) {
-          cy = Math.max(52, prev.cy - 34);
+      const cx = Math.max(110, Math.min(HD_W - 110, Math.round(pos.sx * HD_SCALE)));
+      let cy = Math.max(54, Math.min(HD_H - 42, Math.round(pos.sy * HD_SCALE - 46)));
+      for (let pass = 0; pass < 3; pass++) {
+        let bumped = false;
+        for (const prev of placed) {
+          if (Math.abs(cx - prev.cx) < 175 && Math.abs(cy - prev.cy) < 34) {
+            cy = Math.max(48, prev.cy - 34);
+            bumped = true;
+          }
         }
+        if (!bumped) break;
       }
-      placed.push({ cx, cy });
-
       const prof = resolveBotAppearance(w);
+      placed.push({ cx, cy, name: w.name, msg, isStuck, accent: prof.accent });
+    }
+
+    const nextKey = placed
+      .map((p) => `${p.cx}:${p.cy}:${p.name}:${p.msg}:${p.isStuck ? 1 : 0}:${p.accent}`)
+      .join("|");
+    if (nextKey === lastCalloutsKey) return;
+    lastCalloutsKey = nextKey;
+
+    const pills = placed.map((p) => {
       const pill = el(
         "div",
-        {
-          className: `bcb-workshop-callout${isStuck ? " is-alert" : ""}`,
-        },
+        { className: `bcb-workshop-callout${p.isStuck ? " is-alert" : ""}` },
         el("span", {
           className: "bcb-workshop-callout-dot",
-          attrs: { style: `background:${isStuck ? "#f43f5e" : prof.accent}` },
+          attrs: { style: `background:${p.isStuck ? "#f43f5e" : p.accent}` },
         }),
-        el("span", { className: "bcb-workshop-callout-name" }, w.name),
-        el("span", {}, msg),
+        el("span", { className: "bcb-workshop-callout-name" }, p.name),
+        el("span", {}, p.msg),
       );
-      pill.style.left = `${((cx / HD_W) * 100).toFixed(2)}%`;
-      pill.style.top = `${((cy / HD_H) * 100).toFixed(2)}%`;
-      pills.push(pill);
-    }
+      pill.style.left = `${((p.cx / HD_W) * 100).toFixed(2)}%`;
+      pill.style.top = `${((p.cy / HD_H) * 100).toFixed(2)}%`;
+      return pill;
+    });
     calloutsEl.replaceChildren(...pills);
   }
 
@@ -600,40 +655,18 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       if (pt) {
         const refreshed = hitTestWorkshop(pt.sx, pt.sy, snap.workers, STATIONS);
         canvas.style.cursor = refreshed ? "pointer" : "default";
-        engine.setHoveredTarget(refreshed);
+        engine.setHoveredTargetSilent(refreshed);
       }
     }
-    updateCanvasScale();
+    updateCanvasScale(false);
     const latestSnap = engine.getSnapshot();
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      const dpr = currentDpr || 1;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      renderWorkshopFrame(
-        ctx,
-        {
-          workers: latestSnap.workers,
-          theme: latestSnap.theme,
-          workshopTheme: latestSnap.workshopTheme,
-          idleTick: latestSnap.idleTick,
-          stuckCount: latestSnap.stuckCount,
-          selectedTarget: latestSnap.selectedTarget,
-          hoveredTarget: latestSnap.hoveredTarget,
-          omitBubbles: true,
-        },
-        spriteCache,
-      );
-    }
+    drawCanvasBitmap(latestSnap);
     updateDomCallouts(latestSnap);
     updateStatusAndControls(latestSnap);
     updateLegend(latestSnap);
     updateEmptyCta(latestSnap);
     updateInspector(latestSnap);
-    if (latestSnap.hoveredTarget) {
-      updateTooltip(latestSnap.hoveredTarget, latestSnap);
-    } else {
-      tooltipEl.setAttribute("hidden", "hidden");
-    }
+    updateTooltip(latestSnap.hoveredTarget, latestSnap);
   }
 
   const engine = new WorkshopEngine(handleRender);

@@ -10,6 +10,8 @@ export class BoundedToolClient {
   private readonly queue: Array<() => void> = [];
   private saveTimer: number | null = null;
   private queuedUiState: UiState | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
+  private supportsWorkshopTheme = true;
 
   constructor(app: App) {
     this.app = app;
@@ -52,6 +54,38 @@ export class BoundedToolClient {
     }
   }
 
+  private async saveSnapshotNow(snapshot: UiState): Promise<void> {
+    const runSave = async (): Promise<void> => {
+      const baseArgs: Record<string, unknown> = {
+        active_tab: snapshot.active_tab,
+        selected_repo: snapshot.selected_repo,
+        expanded_id: snapshot.expanded_id,
+        filter_role: snapshot.filter_role,
+      };
+      const args = this.supportsWorkshopTheme
+        ? { ...baseArgs, workshop_theme: snapshot.workshop_theme ?? "studio" }
+        : baseArgs;
+      const isThemeRejection = (msg: string): boolean =>
+        /workshop_theme|unexpected keyword|additional properties|unknown parameter/i.test(msg);
+      try {
+        const res = await this.callTool<SaveUiStateResponse>("app_save_ui_state", args);
+        if (this.supportsWorkshopTheme && typeof res.error === "string" && isThemeRejection(res.error)) {
+          this.supportsWorkshopTheme = false;
+          await this.callTool<SaveUiStateResponse>("app_save_ui_state", baseArgs).catch(() => {});
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (this.supportsWorkshopTheme && isThemeRejection(msg)) {
+          this.supportsWorkshopTheme = false;
+          await this.callTool<SaveUiStateResponse>("app_save_ui_state", baseArgs).catch(() => {});
+        }
+      }
+    };
+    const next = this.saveChain.then(runSave, runSave);
+    this.saveChain = next.catch(() => {});
+    return next;
+  }
+
   scheduleSaveUiState(state: UiState, immediate = false): void {
     this.queuedUiState = { ...state };
     if (this.saveTimer !== null) {
@@ -64,22 +98,35 @@ export class BoundedToolClient {
       const snapshot = this.queuedUiState;
       this.queuedUiState = null;
       if (!snapshot) return;
-      void this.callTool<SaveUiStateResponse>("app_save_ui_state", {
-        active_tab: snapshot.active_tab,
-        selected_repo: snapshot.selected_repo,
-        expanded_id: snapshot.expanded_id,
-        filter_role: snapshot.filter_role,
-        workshop_theme: snapshot.workshop_theme ?? "studio",
-      }).catch(() => {
-        // Non-fatal: UI state persistence should never block interactive controls.
-      });
+      void this.saveSnapshotNow(snapshot);
     }, delay);
+  }
+
+  flushPendingUiState(): void {
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const snapshot = this.queuedUiState;
+    this.queuedUiState = null;
+    if (snapshot) {
+      void this.saveSnapshotNow(snapshot);
+    }
   }
 }
 
 export function extractToolPayload<T extends object>(result: CallToolResult): T {
+  const isErr = result.isError === true;
   const structured = result.structuredContent;
   if (structured && typeof structured === "object" && !Array.isArray(structured)) {
+    const obj = structured as Record<string, unknown>;
+    if (isErr && (typeof obj.error !== "string" || !obj.error.trim())) {
+      const msg =
+        (typeof obj.message === "string" && obj.message) ||
+        (typeof obj.detail === "string" && obj.detail) ||
+        "Tool invocation returned an error.";
+      return { ...obj, error: msg } as unknown as T;
+    }
     return structured as T;
   }
 
@@ -95,17 +142,28 @@ export function extractToolPayload<T extends object>(result: CallToolResult): T 
     try {
       const parsed: unknown = JSON.parse(combined);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (isErr && (typeof obj.error !== "string" || !obj.error.trim())) {
+          const msg =
+            (typeof obj.message === "string" && obj.message) ||
+            (typeof obj.detail === "string" && obj.detail) ||
+            combined;
+          return { ...obj, error: msg } as unknown as T;
+        }
         return parsed as T;
       }
+      if (isErr) {
+        return { error: combined } as unknown as T;
+      }
     } catch {
-      if (result.isError) {
+      if (isErr) {
         return { error: combined } as unknown as T;
       }
       throw new Error(combined);
     }
   }
 
-  if (result.isError) {
+  if (isErr) {
     return { error: "Tool invocation returned an error." } as unknown as T;
   }
   return {} as T;
