@@ -255,6 +255,89 @@ function renderStageGlyph(stage: BotStage): SVGSVGElement {
   return svgEl("svg", { viewBox: "0 0 16 16", class: "bcb-svg", "aria-hidden": "true" }, ring, inner);
 }
 
+function buildBackdropSvg(mode: ThemeMode): SVGSVGElement {
+  if (mode === "light") {
+    return svgEl(
+      "svg",
+      { "aria-hidden": "true" },
+      svgEl("defs", {}, svgEl("filter", { id: "bcb-g" }, svgEl("feTurbulence", { type: "fractalNoise", baseFrequency: "0.75", numOctaves: "3", stitchTiles: "stitch" }))),
+      svgEl("rect", { width: "100%", height: "100%", filter: "url(#bcb-g)", opacity: "0.04" }),
+    );
+  }
+  const grads: Array<[string, number, number, number, number, string, string]> = [
+    ["a", 0, 0, 100, 100, "#141922", "#07090d"],
+    ["b", 100, 0, 0, 100, "#11161f", "#06070a"],
+    ["c", 0, 100, 100, 0, "#090b0f", "#161b24"],
+  ];
+  const polys: Array<[string, string, string]> = [
+    ["0,0 440,0 260,290 0,210", "a", "#0b0f16"],
+    ["440,0 600,0 600,380 350,450 260,290", "b", "#0c111a"],
+    ["0,210 260,290 190,620 0,540", "c", "#0a0e14"],
+    ["260,290 350,450 600,380 600,840 240,840 190,620", "a", "#0b0f16"],
+    ["0,540 190,620 240,840 0,840", "b", "#0c1119"],
+  ];
+  const conduits: Array<[string, string, string, string]> = [
+    ["0,142 136,142 204,210 472,210 534,148 600,148", "#3b9eff", "1.35", "0.62"],
+    ["448,0 448,128 340,236 340,468 418,546 600,546", "#3b9eff", "1.25", "0.52"],
+    ["0,492 148,492 224,568 224,732 296,804 600,804", "#5e8f76", "1.25", "0.48"],
+  ];
+  const nodes: Array<[number, number, string, string, string]> = [
+    [204, 210, "3.2", "#7cc0ff", "0.85"],
+    [340, 468, "3", "#7cc0ff", "0.8"],
+    [224, 568, "3", "#8bb59f", "0.8"],
+  ];
+  return svgEl(
+    "svg",
+    { viewBox: "0 0 600 840", preserveAspectRatio: "xMidYMid slice", "aria-hidden": "true" },
+    svgEl(
+      "defs",
+      {},
+      ...grads.map(([id, x1, y1, x2, y2, s0, s1]) =>
+        svgEl("linearGradient", { id: `bcb-f-${id}`, x1: `${x1}%`, y1: `${y1}%`, x2: `${x2}%`, y2: `${y2}%` }, svgEl("stop", { offset: "0%", "stop-color": s0 }), svgEl("stop", { offset: "100%", "stop-color": s1 })),
+      ),
+      svgEl("filter", { id: "bcb-gl", x: "-20%", y: "-20%", width: "140%", height: "140%" }, svgEl("feGaussianBlur", { stdDeviation: "3.6", result: "blur" }), svgEl("feMerge", {}, svgEl("feMergeNode", { in: "blur" }), svgEl("feMergeNode", { in: "SourceGraphic" }))),
+      svgEl("pattern", { id: "bcb-mg", width: "28", height: "28", patternUnits: "userSpaceOnUse" }, svgEl("path", { d: "M 28 0 L 0 0 0 28", fill: "none", stroke: "rgba(148,178,214,0.04)", "stroke-width": "1" })),
+    ),
+    svgEl("rect", { width: "600", height: "840", fill: "#040507" }),
+    ...polys.map(([points, f, stroke]) => svgEl("polygon", { points, fill: `url(#bcb-f-${f})`, stroke, "stroke-width": "1.2" })),
+    svgEl("rect", { width: "600", height: "840", fill: "url(#bcb-mg)" }),
+    svgEl(
+      "g",
+      { filter: "url(#bcb-gl)" },
+      ...conduits.map(([points, stroke, w, opacity]) => svgEl("polyline", { points, fill: "none", stroke, "stroke-width": w, opacity })),
+      ...nodes.map(([cx, cy, r, fill, opacity]) => svgEl("circle", { cx, cy, r, fill, opacity })),
+    ),
+  );
+}
+
+function renderQGauge(rawQ: number): HTMLElement {
+  const q = Math.max(0, Math.min(1, Number.isFinite(rawQ) ? rawQ : 0));
+  const r = 16;
+  const c = 2 * Math.PI * r;
+  const off = c * (1 - q);
+  return el(
+    "div",
+    { className: "bcb-q-gauge", title: `Oracle Q-Score ${q.toFixed(2)}` },
+    svgEl(
+      "svg",
+      { width: 40, height: 40, viewBox: "0 0 40 40", "aria-hidden": "true" },
+      svgEl("circle", { cx: 20, cy: 20, r, fill: "none", stroke: "var(--b1)", "stroke-width": 3 }),
+      svgEl("circle", {
+        cx: 20,
+        cy: 20,
+        r,
+        fill: "none",
+        stroke: "var(--ac)",
+        "stroke-width": 3,
+        "stroke-dasharray": c.toFixed(2),
+        "stroke-dashoffset": off.toFixed(2),
+        "stroke-linecap": "round",
+      }),
+    ),
+    el("span", { className: "bcb-q-gauge-val" }, q.toFixed(2)),
+  );
+}
+
 const fmtCmd = (a?: readonly string[]) =>
   Array.isArray(a) ? a.map((t) => (/[\s]/.test(t) ? JSON.stringify(t) : t)).join(" ") : "";
 
@@ -512,14 +595,23 @@ function renderFleetGridView(
     { id: "bcb-fleet-grid-wrap", className: "bcb-fleet-grid" },
     ...bots.map((bot) => {
       const statusUpper = (bot.status || "idle").toUpperCase();
-      const statusCls = statusUpper === "STUCK" || statusUpper === "ERROR" ? "bcb-badge-danger" : bot.enabled ? "bcb-badge-success" : "bcb-badge-neutral";
+      const isStuck = statusUpper === "STUCK" || statusUpper === "ERROR";
+      const statusCls = isStuck ? "bcb-badge-danger" : bot.enabled ? "bcb-badge-success" : "bcb-badge-neutral";
+      const cardMod = isStuck ? " bcb-fleet-card-stuck" : bot.enabled ? " bcb-fleet-card-active" : "";
+      const displayName = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
+      const modelBackend = [bot.model_tier, bot.llm_backend].filter(Boolean).join(" \u00b7 ");
       return el(
         "article",
-        { className: "bcb-fleet-card" },
+        { className: `bcb-fleet-card${cardMod}` },
         el(
           "div",
           { className: "bcb-fleet-top" },
-          el("span", { className: "bcb-bot-name bcb-mono" }, bot.bot_key),
+          el(
+            "div",
+            { className: "bcb-f bcb-fleet-id" },
+            el("span", { className: "bcb-bot-name bcb-mono", title: bot.bot_key }, displayName),
+            bot.role ? el("span", { className: "bcb-bot-role-sub bcb-mono" }, bot.role) : null,
+          ),
           el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, dataset: { focusKey: `toggle:${bot.bot_key}` }, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "Enabled" : "Paused"),
         ),
         el(
@@ -527,8 +619,11 @@ function renderFleetGridView(
           { className: "bcb-card-metrics" },
           el("span", { className: `bcb-badge ${statusCls}` }, statusUpper),
           bot.mode ? el("span", { className: "bcb-badge bcb-badge-neutral" }, bot.mode) : null,
+          modelBackend ? el("span", { className: "bcb-badge bcb-badge-info bcb-mono" }, modelBackend) : null,
           el("span", { className: "bcb-badge bcb-badge-neutral" }, `${bot.runs_today ?? 0} run${bot.runs_today === 1 ? "" : "s"} today`),
         ),
+        bot.goal ? el("p", { className: "bcb-bot-goal", title: bot.goal }, bot.goal) : null,
+        bot.blocked_reason ? el("span", { className: "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge" }, bot.blocked_reason) : null,
         renderStageTrack(bot),
         el(
           "div",
@@ -620,11 +715,36 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   });
   workshop.setHidden(document.hidden);
 
+  let lastBackdropTheme: ThemeMode | null = null;
+  const texHost =
+    (document.getElementById("bcb-tex-host") as HTMLElement | null) ||
+    el("div", { id: "bcb-tex-host", className: "bcb-tex", attrs: { "aria-hidden": "true" } });
+  if (!texHost.parentNode && document.body) {
+    document.body.insertBefore(texHost, document.body.firstChild);
+  }
+  function syncBackdrop(): void {
+    const mode = readThemeMode();
+    if (mode === lastBackdropTheme && texHost.firstChild) return;
+    lastBackdropTheme = mode;
+    texHost.replaceChildren(buildBackdropSvg(mode));
+  }
+  const themeObserver = new MutationObserver(() => {
+    if (!disposed) {
+      syncBackdrop();
+      workshop.setTheme(readThemeMode());
+    }
+  });
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+
   function disposeDashboard(): void {
     if (disposed) return;
     disposed = true;
     clearPollTimer();
     clearCountdown();
+    themeObserver.disconnect.call(themeObserver);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     rpc.flushPendingUiState();
     workshop.dispose();
@@ -758,12 +878,12 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       if (!payload.error) {
         applyDashboardPayload(payload, requestedRepo);
         if (normalizeTab(s.uiState.active_tab) === "workshop") {
-          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader());
+          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader(), renderKpiStrip());
           document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
           const exNode = renderExceptionsBanner();
           document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
         } else if (s.activeDrawer) {
-          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader());
+          document.getElementById("bcb-header-slot")?.replaceChildren(renderHeader(), renderKpiStrip());
           document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
           const exNode = renderExceptionsBanner();
           document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
@@ -1243,8 +1363,6 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function renderHeader(): HTMLElement {
     const repoLabel = s.repoPath ? basenameFromPath(s.repoPath) : "Workspace";
-    const stuckCount = s.exceptions.filter((e) => e.kind === "STUCK").length;
-    const otherExCount = s.exceptions.length - stuckCount;
     const roles = new Set<string>();
     for (const p of s.proposals) if (p.role) roles.add(p.role);
 
@@ -1304,17 +1422,118 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         { className: "bcb-header-left" },
         el("div", { className: "bcb-brand" }, el("span", { className: "bcb-brand-dot" }), "Better Call Bot"),
         el("span", { className: "bcb-repo-pill", title: s.repoPath || "Active repository" }, repoLabel),
-        el(
-          "div",
-          { className: "bcb-header-badges" },
-          el("span", { className: "bcb-badge bcb-badge-info" }, `${s.proposals.length} pending`),
-          stuckCount > 0 ? el("span", { className: "bcb-badge bcb-badge-danger" }, `${stuckCount} STUCK`) : null,
-          otherExCount > 0
-            ? el("span", { className: "bcb-badge bcb-badge-warning" }, `${otherExCount} exception${otherExCount === 1 ? "" : "s"}`)
-            : null,
-        ),
       ),
       el("div", { className: "bcb-header-controls" }, ...controls),
+    );
+  }
+
+  function renderKpiStrip(): HTMLElement {
+    const activeBots = s.bots.filter((b) => b.enabled).length;
+    const stuckCount = s.exceptions.filter((e) => e.kind === "STUCK").length;
+    const alertCount = s.exceptions.length;
+    const runsToday = s.bots.reduce((sum, b) => sum + Number(b.runs_today ?? 0), 0);
+    const avgQ = s.proposals.length > 0
+      ? s.proposals.reduce((sum, p) => sum + Number(p.q_score ?? 0), 0) / s.proposals.length
+      : 0;
+    const readyCount = s.proposals.filter(isVerifiedMergeReady).length;
+
+    return el(
+      "section",
+      { className: "bcb-kpi-grid", ariaLabel: "Workspace summary" },
+      el(
+        "button",
+        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("morning_review") },
+        el("span", { className: "bcb-kpi-lbl" }, "Ready"),
+        el(
+          "div",
+          { className: "bcb-kpi-main" },
+          el("span", { className: "bcb-kpi-num bcb-kpi-num-accent" }, String(s.proposals.length)),
+          renderQGauge(avgQ),
+        ),
+        el("span", { className: "bcb-kpi-sub" }, s.proposals.length > 0 ? `Avg Q ${avgQ.toFixed(2)} \u00b7 ${readyCount} Verified` : "Queue clear"),
+      ),
+      el(
+        "button",
+        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("fleet") },
+        el("span", { className: "bcb-kpi-lbl" }, "Fleet"),
+        el(
+          "div",
+          { className: "bcb-kpi-main" },
+          el("span", { className: `bcb-kpi-num ${activeBots > 0 ? "bcb-kpi-num-ok" : ""}` }, `${activeBots}/${s.bots.length}`),
+          el("span", { className: `bcb-badge ${activeBots > 0 ? "bcb-badge-success" : "bcb-badge-neutral"}` }, activeBots > 0 ? "Online" : "Paused"),
+        ),
+        el("span", { className: "bcb-kpi-sub" }, "Active Workers"),
+      ),
+      el(
+        "button",
+        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("fleet") },
+        el("span", { className: "bcb-kpi-lbl" }, "Alerts"),
+        el(
+          "div",
+          { className: "bcb-kpi-main" },
+          el("span", { className: `bcb-kpi-num ${alertCount > 0 ? "bcb-kpi-num-err" : "bcb-kpi-num-ok"}` }, String(alertCount)),
+          el("span", { className: `bcb-badge ${stuckCount > 0 ? "bcb-badge-danger" : alertCount > 0 ? "bcb-badge-warning" : "bcb-badge-success"}` }, stuckCount > 0 ? "STUCK" : alertCount > 0 ? "Review" : "OK"),
+        ),
+        el("span", { className: "bcb-kpi-sub" }, stuckCount > 0 ? `${stuckCount} worker blocked` : alertCount > 0 ? "Check exceptions" : "No blocks"),
+      ),
+      el(
+        "button",
+        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("history") },
+        el("span", { className: "bcb-kpi-lbl" }, "Runs"),
+        el(
+          "div",
+          { className: "bcb-kpi-main" },
+          el("span", { className: "bcb-kpi-num" }, String(runsToday)),
+          el("span", { className: "bcb-kpi-sub" }, "24h"),
+        ),
+        el("span", { className: "bcb-kpi-sub" }, "Executed Today"),
+      ),
+    );
+  }
+
+  function renderPulseBar(): HTMLElement | null {
+    if (s.loading || s.bots.length === 0) return null;
+    const priority = (b: BotFleetItem): number => {
+      const st = normalizeStage(b.stage, b.status);
+      if (ACTIVE_STAGES.has(st)) return 0;
+      if (st === "stuck") return 1;
+      if (st === "ready") return 2;
+      return b.enabled ? 3 : 4;
+    };
+    const stageLabels: Record<BotStage, string> = {
+      idle: "Idle",
+      pulling_inbox: "Inbox",
+      worktree: "Worktree",
+      running_tests: "Tests",
+      scoring: "Scoring",
+      ready: "Ready",
+      stuck: "Stuck",
+    };
+    const featured = [...s.bots].sort((a, b) => priority(a) - priority(b)).slice(0, 3);
+    return el(
+      "div",
+      { className: "bcb-pulse-bar", ariaLabel: "Live bot activity" },
+      el(
+        "div",
+        { className: "bcb-pulse-list" },
+        ...featured.map((bot) => {
+          const st = normalizeStage(bot.stage, bot.status);
+          const dotCls = st === "stuck"
+            ? "bcb-dot-err"
+            : ACTIVE_STAGES.has(st)
+              ? "bcb-dot-act"
+              : st === "ready" || bot.enabled
+                ? "bcb-dot-ok"
+                : "bcb-dot-idle";
+          const name = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
+          return el("span", { className: "bcb-pulse-node" }, el("span", { className: `bcb-dot ${dotCls}` }), el("strong", {}, name), stageLabels[st]);
+        }),
+      ),
+      el(
+        "button",
+        { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", onClick: () => switchTab("workshop") },
+        "Open Workshop \u2192",
+      ),
     );
   }
 
@@ -1556,6 +1775,8 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       },
     });
 
+    const isRebaseClean = ["CLEAN", "READY"].includes(String(proposal.rebase_status || "").toUpperCase());
+
     return el(
       "article",
       { className: `bcb-card ${verified ? "bcb-card-ready" : "bcb-card-unverified"}` },
@@ -1564,25 +1785,29 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         { className: "bcb-card-header" },
         el(
           "div",
-          { className: "bcb-card-title-group" },
+          { className: "bcb-card-left-grp" },
+          renderQGauge(Number(proposal.q_score ?? 0)),
           el(
             "div",
-            { className: "bcb-card-title-row" },
-            el("span", { className: "bcb-bot-name" }, proposal.bot_name),
-            el("span", { className: "bcb-badge bcb-badge-neutral" }, proposal.role),
-            verified
-              ? el("span", { className: "bcb-badge bcb-badge-success" }, "MERGE_READY")
-              : el("span", { className: "bcb-badge bcb-badge-warning" }, "UNVERIFIED_OR_MISMATCHED"),
+            { className: "bcb-card-title-group" },
+            el(
+              "div",
+              { className: "bcb-card-title-row" },
+              el("span", { className: "bcb-bot-name" }, proposal.bot_name),
+              el("span", { className: "bcb-badge bcb-badge-neutral" }, proposal.role),
+              verified
+                ? el("span", { className: "bcb-badge bcb-badge-success" }, "Verified")
+                : el("span", { className: "bcb-badge bcb-badge-warning" }, "Needs Check"),
+              el("span", { className: `bcb-badge ${proposal.s_test === 1 ? "bcb-badge-success" : "bcb-badge-danger"}` }, proposal.s_test === 1 ? "Tests Pass" : "Tests Fail"),
+            ),
+            el("p", { className: "bcb-summary" }, proposal.summary || "(No summary provided)"),
           ),
-          el("p", { className: "bcb-summary" }, proposal.summary || "(No summary provided)"),
         ),
         el(
           "div",
           { className: "bcb-card-metrics" },
-          el("span", { className: `bcb-badge ${(proposal.q_score ?? 0) >= 0.75 ? "bcb-badge-info" : "bcb-badge-neutral"}` }, `Q ${Number(proposal.q_score ?? 0).toFixed(2)}`),
-          el("span", { className: `bcb-badge ${proposal.s_test === 1 ? "bcb-badge-success" : "bcb-badge-danger"}` }, proposal.s_test === 1 ? "S_test=1" : `S_test=${proposal.s_test}`),
-          el("span", { className: `bcb-badge ${["CLEAN", "READY"].includes(String(proposal.rebase_status || "").toUpperCase()) ? "bcb-badge-neutral" : "bcb-badge-warning"}` }, `rebase: ${proposal.rebase_status}`),
           el("span", { className: "bcb-badge bcb-badge-neutral" }, `${proposal.blast_radius_loc} LOC`),
+          el("span", { className: `bcb-badge ${isRebaseClean ? "bcb-badge-neutral" : "bcb-badge-warning"}` }, isRebaseClean ? "Clean" : `Rebase: ${proposal.rebase_status}`),
         ),
       ),
       proposal.integrity_error
@@ -1711,7 +1936,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
             : "");
         return el(
           "article",
-          { className: "bcb-history-row" },
+          { className: `bcb-history-row ${isOk ? "bcb-history-ok" : "bcb-history-err"}` },
           el(
             "div",
             { className: "bcb-history-top" },
@@ -1733,6 +1958,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function render(): void {
     if (disposed) return;
+    syncBackdrop();
     const activeTab = normalizeTab(s.uiState.active_tab);
     const isWorkshop = activeTab === "workshop";
     workshop.setTheme(readThemeMode());
@@ -1746,9 +1972,11 @@ async function startDashboard(root: HTMLElement): Promise<void> {
             ? renderHistory()
             : renderMorningReview();
     const exBanner = renderExceptionsBanner();
+    const pulseBar = activeTab === "morning_review" || activeTab === "fleet" ? renderPulseBar() : null;
     const children: Array<HTMLElement | null> = [
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-header-slot" } }, renderHeader()),
+      el("div", { className: "bcb-slot", attrs: { id: "bcb-header-slot" } }, renderHeader(), renderKpiStrip()),
       el("div", { className: "bcb-slot", attrs: { id: "bcb-tabs-slot" } }, renderTabs()),
+      pulseBar,
       renderNoticeBanner(),
       el("div", { className: "bcb-slot", attrs: { id: "bcb-exceptions-slot" } }, ...(exBanner ? [exBanner] : [])),
       body,
@@ -1860,6 +2088,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   app.onhostcontextchanged = (ctx) => {
     applyHostContext(ctx);
+    syncBackdrop();
     workshop.setTheme(readThemeMode());
   };
 
@@ -1869,6 +2098,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     await app.connect();
     s.connected = true;
     applyHostContext(app.getHostContext());
+    syncBackdrop();
     workshop.setTheme(readThemeMode());
     s.capabilities = detectCapabilities(app);
     await loadDashboard(false);
