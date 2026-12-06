@@ -80,6 +80,7 @@ export interface SprintStateSummary {
   current_bot: string | null;
   shared_worktree: string | null;
   shared_branch: string | null;
+  proposal_id?: string | null;
   audit_loop: number;
   max_audit_loops: number;
   started_at: string;

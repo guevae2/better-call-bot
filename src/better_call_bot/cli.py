@@ -284,7 +284,11 @@ def _cmd_worktree(args: argparse.Namespace) -> int:
         raise ValueError(f"Bot '{bot_spec.name}' has enabled: false; enable it before provisioning a worktree.")
 
     verdict = _enforce_baseline_forbidden_paths(
-        evaluate_action_verdict(bot_spec, repo_config=repo_cfg)
+        evaluate_action_verdict(
+            bot_spec,
+            repo_config=repo_cfg,
+            allow_test_edit=bool(getattr(args, "allow_test_edit", False)),
+        )
     )
     if verdict.role == "project_researcher":
         raise ValueError(
@@ -327,6 +331,7 @@ def _cmd_worktree(args: argparse.Namespace) -> int:
         "bot": bot_spec.name,
         "bot_key": bot_key,
         "task_id": handle.task_id,
+        "worktree": str(handle.path),
         "worktree_path": str(handle.path),
         "branch_name": handle.branch_name,
         "base_sha": handle.base_sha,
@@ -488,7 +493,11 @@ def _cmd_submit(args: argparse.Namespace) -> int:
         raise ValueError(f"Bot '{bot_spec.name}' has enabled: false.")
 
     verdict = _enforce_baseline_forbidden_paths(
-        evaluate_action_verdict(bot_spec, repo_config=repo_cfg)
+        evaluate_action_verdict(
+            bot_spec,
+            repo_config=repo_cfg,
+            allow_test_edit=bool(getattr(args, "allow_test_edit", False)),
+        )
     )
     with locking.AtomicFileLock(bcb_dir / f".bot-{bot_spec.name}"):
         return _cmd_submit_locked(args, repo, bcb_dir, p_dir, wt_root_dir, repo_cfg, bot_spec, verdict)
@@ -695,8 +704,14 @@ def _cmd_submit_locked(
         print(json.dumps(err_out, indent=2) if args.json else f"Error: blocked path(s): {', '.join(bad_paths)}", file=sys.stderr)
         return 2
 
-    tests_ok, mutated_tests = oracle.verify_test_immutability(repo, wt_real)
-    if not tests_ok:
+    allow_test_edit = bool(verdict.allow_test_edit)
+    tests_ok, mutated_tests = oracle.verify_test_immutability(repo, wt_real, allow_test_edit=False)
+    if not tests_ok and not allow_test_edit:
+        g4_hint = (
+            "Existing test files are locked by G4. Add a net-new test file instead, "
+            "or if the repository owner explicitly approved migrating existing tests, "
+            "re-run with --allow-test-edit (audited in .bcb/audit.jsonl)."
+        )
         stop_policy.record_bot_stage(
             ledger_path,
             bot_key,
@@ -706,9 +721,37 @@ def _cmd_submit_locked(
         )
         if getattr(args, "cleanup_on_fail", False):
             worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
-        err_out = {"ok": False, "gate": "2A", "error": "test_immutability_violation", "mutated_tests": list(mutated_tests)}
-        print(json.dumps(err_out, indent=2) if args.json else f"Error: G4 test immutability violation: {', '.join(mutated_tests)}", file=sys.stderr)
+        err_out = {
+            "ok": False,
+            "gate": "2A",
+            "error": "test_immutability_violation",
+            "mutated_tests": list(mutated_tests),
+            "recovery_hint": g4_hint,
+        }
+        print(
+            json.dumps(err_out, indent=2)
+            if args.json
+            else f"Error: G4 test immutability violation: {', '.join(mutated_tests)}\nHint: {g4_hint}",
+            file=sys.stderr,
+        )
         return 2
+
+    def _audit_allow_test_edit(outcome: str, *, proposal_id: str | None = None) -> None:
+        if not allow_test_edit:
+            return
+        actions._append_audit_event(
+            repo,
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "action": "submit_allow_test_edit",
+                "outcome": outcome,
+                "bot_name": bot_spec.name,
+                "task_id": task_id,
+                "proposal_id": proposal_id,
+                "mutated_tests": list(mutated_tests),
+                "detail": "Owner-approved --allow-test-edit override used during bcb submit.",
+            },
+        )
 
     if uncommitted_paths:
         add_proc = locking.run_noninteractive_subprocess(
@@ -797,6 +840,7 @@ def _cmd_submit_locked(
         base_worktree_for_r2g=repo if reg_tests else None,
         regression_tests=reg_tests or None,
         base_root_for_immutability=repo,
+        allow_test_edit=allow_test_edit,
     )
     if not oracle_res.passed:
         raw_fail_sig = oracle_res.error_class or "|".join(oracle_res.failure_reasons) or "oracle_failed"
@@ -821,6 +865,7 @@ def _cmd_submit_locked(
         )
         if getattr(args, "cleanup_on_fail", False):
             worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
+        _audit_allow_test_edit("oracle_failed")
         err_payload = {"ok": False, "gate": "2A", "oracle": oracle_res.to_dict()}
         print(json.dumps(err_payload, indent=2) if args.json else f"Gate 2A failed: {', '.join(oracle_res.failure_reasons)}", file=sys.stderr)
         return 2
@@ -869,6 +914,7 @@ def _cmd_submit_locked(
         )
         if not keep_on_q:
             worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
+        _audit_allow_test_edit("quarantined")
         err_payload: dict[str, Any] = {
             "ok": False,
             "gate": "2B",
@@ -924,6 +970,7 @@ def _cmd_submit_locked(
         stage_note=f"Ready: {proposal_id} (Q={judge_res.q_score:.2f})",
     )
     worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=True)
+    _audit_allow_test_edit("bundled", proposal_id=proposal_id)
 
     result = {
         "ok": True,
@@ -3353,6 +3400,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Preserve worktree & branch when Gate 2B drops a proposal (exit 3).",
     )
+    p_sub.add_argument(
+        "--allow-test-edit",
+        action="store_true",
+        help="Explicit owner-approved override permitting edits to existing tests (audited in .bcb/audit.jsonl).",
+    )
     p_sub.add_argument("--json", action="store_true")
 
     p_sprint = sub.add_parser("sprint", help="Manage shared-worktree multi-bot sprint pipelines (.bcb/sprint.json).")
@@ -3365,6 +3417,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--owner", default="project-manager", help="Coordinator bot name.")
     sp_init.add_argument("--max-loops", type=int, default=sprint.DEFAULT_MAX_AUDIT_LOOPS, help="Max audit loops (1..5).")
     sp_init.add_argument("--force-abort", "--force-abort-existing", dest="force_abort_existing", action="store_true", help="Replace an existing active sprint.")
+    sp_init.add_argument("--auto-stage", action="store_true", help="Automatically update bot-ledger stages for the sprint owner.")
     sp_init.add_argument("--json", action="store_true")
 
     sp_att = sp_sub.add_parser("attach-worktree", help="Attach a .bcb/worktrees/<slug> directory to the active sprint.")
@@ -3373,6 +3426,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_att.add_argument("--worktree", required=True, help="Immediate directory inside .bcb/worktrees/.")
     sp_att.add_argument("--owner", default="builder", help="Owner bot name.")
     sp_att.add_argument("--note", default=None, help="Optional handoff note.")
+    sp_att.add_argument("--auto-stage", action="store_true", help="Automatically transition outgoing/incoming bot stages.")
     sp_att.add_argument("--json", action="store_true")
 
     sp_hand = sp_sub.add_parser("handoff", help="Advance or loop sprint phase ownership.")
@@ -3381,6 +3435,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hand.add_argument("--phase", required=True, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Target sprint phase.")
     sp_hand.add_argument("--to", required=True, dest="to_bot", help="Target bot name.")
     sp_hand.add_argument("--note", default=None, help="Optional handoff note.")
+    sp_hand.add_argument("--auto-stage", action="store_true", help="Automatically transition outgoing bot to ready and incoming bot to phase stage.")
     sp_hand.add_argument("--json", action="store_true")
 
     sp_stat = sp_sub.add_parser("status", help="Inspect current .bcb/sprint.json state.")
@@ -3390,13 +3445,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_comp = sp_sub.add_parser("complete", help="Mark the active sprint completed.")
     sp_comp.add_argument("sprint_id", help="Active sprint identifier.")
     sp_comp.add_argument("--repo", default=".", help="Target repository path.")
+    sp_comp.add_argument("--proposal-id", default=None, help="Verified Morning Review proposal ID produced by this sprint.")
     sp_comp.add_argument("--note", default=None, help="Optional completion note.")
+    sp_comp.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to ready.")
     sp_comp.add_argument("--json", action="store_true")
 
     sp_abort = sp_sub.add_parser("abort", help="Abort the active sprint.")
     sp_abort.add_argument("sprint_id", help="Active sprint identifier.")
     sp_abort.add_argument("--repo", default=".", help="Target repository path.")
     sp_abort.add_argument("--note", default=None, help="Optional abort reason.")
+    sp_abort.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to idle.")
     sp_abort.add_argument("--json", action="store_true")
 
     return parser
@@ -3404,8 +3462,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _cmd_sprint(args: argparse.Namespace) -> int:
     action = args.sprint_action
+    staged: dict[str, Any] | None = None
     try:
         repo = actions.resolve_safe_repo_path(args.repo)
+        prev_bot_box: dict[str, str | None] = {}
+
         if action == "init":
             if not repo.is_dir():
                 raise sprint.SprintError(f"Repository directory '{repo}' does not exist.", code="invalid_repo")
@@ -3416,7 +3477,18 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 owner=args.owner,
                 max_audit_loops=args.max_loops,
                 force_abort_existing=bool(args.force_abort_existing),
+                prev_bot_out=prev_bot_box,
             )
+            if getattr(args, "auto_stage", False):
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    prev_bot=prev_bot_box.get("prev_bot"),
+                    next_bot=state["current_bot"],
+                    outgoing_stage="idle",
+                    note=f"Initialized sprint: {state['goal']}",
+                )
         elif action == "attach-worktree":
             state = sprint.attach_sprint_worktree(
                 repo,
@@ -3424,7 +3496,17 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 args.worktree,
                 owner=args.owner,
                 note=args.note,
+                prev_bot_out=prev_bot_box,
             )
+            if getattr(args, "auto_stage", False):
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    prev_bot=prev_bot_box.get("prev_bot"),
+                    next_bot=state["current_bot"],
+                    note=args.note or f"Worktree attached ({Path(state['shared_worktree']).name})",
+                )
         elif action == "handoff":
             state = sprint.handoff_sprint(
                 repo,
@@ -3432,7 +3514,17 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 phase=args.phase,
                 to_bot=args.to_bot,
                 note=args.note,
+                prev_bot_out=prev_bot_box,
             )
+            if getattr(args, "auto_stage", False):
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    prev_bot=prev_bot_box.get("prev_bot"),
+                    next_bot=state["current_bot"],
+                    note=args.note or f"Sprint {state['sprint_id']} ({state['phase']})",
+                )
         elif action == "status":
             state = sprint.load_sprint_state(repo)
             if args.json:
@@ -3440,36 +3532,64 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             elif state is None:
                 print("No sprint state recorded.")
             else:
+                pid_sfx = f" proposal={state['proposal_id']}" if state.get("proposal_id") else ""
                 print(
                     f"Sprint {state['sprint_id']} [{state['status']}] phase={state['phase']} "
-                    f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}"
+                    f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}{pid_sfx}"
                 )
             return 0
         elif action in ("complete", "abort"):
+            term_status = "completed" if action == "complete" else "aborted"
             state = sprint.finish_sprint(
                 repo,
                 args.sprint_id,
-                status="completed" if action == "complete" else "aborted",
+                status=term_status,
+                proposal_id=getattr(args, "proposal_id", None) if action == "complete" else None,
                 note=args.note,
             )
+            if getattr(args, "auto_stage", False):
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    prev_bot=state.get("current_bot"),
+                    terminal_status=term_status,
+                    note=args.note or (f"Sprint completed ({state['proposal_id']})" if state.get("proposal_id") else f"Sprint {term_status}"),
+                )
         else:
             raise sprint.SprintError(f"Unsupported sprint action '{action}'.", code="invalid_action")
     except sprint.SprintError as exc:
         err = {"ok": False, "error": exc.code, "detail": str(exc)}
         print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
-        return 2 if exc.code in ("sprint_already_active", "max_audit_loops_exceeded", "worktree_escape", "worktree_depth", "symlink_rejected", "invalid_worktree") else 1
+        return (
+            2
+            if exc.code
+            in (
+                "sprint_already_active",
+                "max_audit_loops_exceeded",
+                "worktree_escape",
+                "worktree_depth",
+                "symlink_rejected",
+                "invalid_worktree",
+                "invalid_proposal_id",
+            )
+            else 1
+        )
     except (json.JSONDecodeError, locking.LockError, actions.ActionError, OSError, UnicodeDecodeError) as exc:
         err = {"ok": False, "error": "sprint_io_error", "detail": str(exc)}
         print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
         return 1
 
-    out = {"ok": True, "sprint_state": state}
+    out: dict[str, Any] = {"ok": True, "sprint_state": state}
+    if staged is not None:
+        out["auto_staged"] = staged
     if args.json:
         print(json.dumps(out, indent=2))
     else:
+        pid_sfx = f" proposal={state['proposal_id']}" if state.get("proposal_id") else ""
         print(
             f"Sprint {state['sprint_id']} [{state['status']}] -> phase={state['phase']} "
-            f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}"
+            f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}{pid_sfx}"
         )
     return 0
 

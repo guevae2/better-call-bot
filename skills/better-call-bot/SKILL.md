@@ -1,9 +1,10 @@
 ---
 name: better-call-bot
 description: >-
-  Author declarative .bots/*.md workers, enforce semi vs. auto safety rules,
-  and triage verified .bot-proposals bundles in the Better Call Bot Morning
-  Review workflow.
+  Trigger Better Call Bot (BCB) multi-bot sprints, run `.bots/*.md` workers in
+  isolated git worktrees, open the BCB Workshop / Morning Review dashboard,
+  enforce semi vs. auto safety rules, and triage verified `.bot-proposals`
+  bundles from any workspace window.
 ---
 
 # Better Call Bot (`BCB`)
@@ -231,3 +232,10 @@ proposal without mutating the primary branch.
     - `bcb sprint status --repo . --json` and `bcb sprint complete|abort <sprint-id> --repo . --json`
   - Pass `--keep-worktree-on-quarantine` to `bcb submit` when iterating interactively so Gate 2B `Q < threshold` (`exit 3`) preserves the worktree & branch alongside an actionable recovery hint.
   - `bcb status --repo . --json` merges `.bots/*.md` discovery cleanly with `.bcb/bot-ledger.json` and surfaces active `sprint_state`.
+
+## Sprint Ergonomics, Fair Gate Scoring & Audited Test Migration (`v1.7.0`)
+
+- **1-Command Sprint Handoffs (`--auto-stage`):** Pass `--auto-stage` to `bcb sprint init|attach-worktree|handoff|complete|abort` to update `.bcb/sprint.json` and `.bcb/bot-ledger.json` together (moving outgoing active bots to `ready`/`idle` without touching `STUCK`/`idle` bots, and moving the incoming bot to its phase-matched stage). Consecutive identical `(phase, bot)` transitions without an intervening audit coalesce cleanly without duplicate history entries.
+- **Linked Winning Proposals (`complete --proposal-id`):** Record the verified Morning Review bundle on sprint completion via `bcb sprint complete <sprint-id> --repo . --proposal-id <proposal_id> --auto-stage --json` (validated against `.bot-proposals/` or `.bot-proposals/applied/` and displayed in the Workshop Sprint Strip).
+- **Fair `S_blast` for Compiled Bundles & Worktree Key Alias:** Compiled/minified bundles (`*.bundle.js`, `*.min.js`, `*.min.css`, `*.js.map`, `*.css.map`) are excluded from `blast_radius_loc` and the `> 4 files` blast penalty while remaining fully scanned by `forbidden_paths`, secret redaction, and G4 (lockfiles stay protected at `+0.30`). `bcb worktree --json` emits both `worktree` and `worktree_path`.
+- **Audited Owner-Approved Test Migration:** G4 locks existing tests by default on `bcb submit` (printing an actionable `recovery_hint` on rejection). Only when the repository owner explicitly approves migrating existing tests may a submit pass `--allow-test-edit`, which is recorded in `.bcb/audit.jsonl`.

@@ -325,10 +325,4 @@ def _extract_patch_files(patch_text: str) -> tuple[str, ...]:
 
 
 def _count_patch_loc(patch_text: str) -> int:
-    count = 0
-    for line in patch_text.splitlines():
-        if line.startswith(("+++", "---", "@@ ")):
-            continue
-        if line.startswith(("+", "-")):
-            count += 1
-    return count
+    return judge.count_effective_patch_loc(patch_text)

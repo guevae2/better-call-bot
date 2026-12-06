@@ -20,6 +20,7 @@ from better_call_bot.gates.github_trigger import (
     parse_and_authorize_github_event,
 )
 from better_call_bot.gates.judge import (
+    GENERATED_BUNDLE_SUFFIXES,
     PROTECTED_BASENAMES,
     PROTECTED_PATH_PREFIXES,
     ROLE_CRITICALITY,
@@ -28,7 +29,9 @@ from better_call_bot.gates.judge import (
     compute_s_blast,
     compute_s_diff,
     compute_s_strength,
+    count_effective_patch_loc,
     is_cosmetic_only_diff,
+    is_generated_bundle_path,
     rank_proposals,
     score_proposal,
 )
@@ -53,6 +56,7 @@ from better_call_bot.gates.stop_policy import (
 __all__ = [
     "ALLOWED_AUTHOR_ASSOCIATIONS",
     "FailureTracker",
+    "GENERATED_BUNDLE_SUFFIXES",
     "Gate1Decision",
     "GitHubTriggerAuthError",
     "GitHubTriggerEvent",
@@ -76,10 +80,12 @@ __all__ = [
     "compute_s_diff",
     "compute_s_strength",
     "compute_trigger_hash",
+    "count_effective_patch_loc",
     "enforce_trigger_verdict_paths",
     "evaluate_gate1",
     "is_bot_originated_event",
     "is_cosmetic_only_diff",
+    "is_generated_bundle_path",
     "normalize_failure_output",
     "parse_and_authorize_github_event",
     "parse_pytest_output",

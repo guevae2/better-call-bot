@@ -705,7 +705,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.6\.0"/);
+  assert.match(appSrc, /version: "1\.7\.0"/);
   // Workshop onRunBot must NOT kick user to Fleet tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -766,4 +766,12 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
     const src = fs.readFileSync(path.resolve(__dirname, rel), "utf-8");
     assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(src), false, `Forbidden API in ${rel}`);
   }
+});
+
+test("FR-P12-03: Sprint Strip renders completed sprint proposal_id badge with narrow-pane wrap", () => {
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
+  const cssSrc = fs.readFileSync(path.resolve(__dirname, "./src/styles.css"), "utf-8");
+  assert.match(appSrc, /isCompletedWithProposal\s*=\s*sp\.status\s*===\s*"completed"\s*&&\s*Boolean\(sp\.proposal_id\)/);
+  assert.match(appSrc, /bcb-sprint-goal/);
+  assert.match(cssSrc, /\.bcb-sprint-goal\s*\{[^}]*overflow-wrap:\s*anywhere/);
 });

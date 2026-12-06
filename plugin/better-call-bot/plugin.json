@@ -1,7 +1,7 @@
 {
   "name": "better-call-bot",
   "displayName": "Better Call Bot",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Standalone $0-friendly repository worker engine with 3-gate governance and Morning Review UI.",
   "author": "Better Call Bot Contributors",
   "homepage": "https://github.com/guevae2/better-call-bot",

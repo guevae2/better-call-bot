@@ -996,7 +996,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 async function startDashboard(root: HTMLElement): Promise<void> {
-  const app = new App({ name: "Better Call Bot", version: "1.6.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Better Call Bot", version: "1.7.0" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
@@ -2846,21 +2846,31 @@ async function startDashboard(root: HTMLElement): Promise<void> {
 
   function renderSprintStrip(): HTMLElement | null {
     const sp = s.sprintState;
-    if (!sp || sp.status !== "active") return null;
+    if (!sp) return null;
+    const isCompletedWithProposal = sp.status === "completed" && Boolean(sp.proposal_id);
+    if (sp.status !== "active" && !isCompletedWithProposal) return null;
     const wtBase = sp.shared_worktree ? basenameFromPath(sp.shared_worktree) : null;
     return el(
       "div",
-      { className: "bcb-sprint-strip", ariaLabel: "Active sprint pipeline" },
+      {
+        className: `bcb-sprint-strip${isCompletedWithProposal ? " is-completed" : ""}`,
+        ariaLabel: isCompletedWithProposal ? "Completed sprint pipeline" : "Active sprint pipeline",
+      },
       el(
         "div",
         { className: "bcb-sprint-meta" },
-        el("span", { className: "bcb-badge bcb-badge-info" }, `Sprint: ${sp.sprint_id}`),
-        el("span", { className: "bcb-badge bcb-badge-neutral bcb-mono" }, sp.phase),
+        el("span", { className: `bcb-badge ${isCompletedWithProposal ? "bcb-badge-success" : "bcb-badge-info"}` }, `Sprint: ${sp.sprint_id}`),
+        el(
+          "span",
+          { className: `bcb-badge ${isCompletedWithProposal ? "bcb-badge-success" : "bcb-badge-neutral"} bcb-mono` },
+          isCompletedWithProposal ? "COMPLETED" : sp.phase,
+        ),
         sp.current_bot ? el("span", { className: "bcb-mono" }, `@${sp.current_bot}`) : null,
         el("span", { className: "bcb-confirm-detail" }, `Loop ${sp.audit_loop}/${sp.max_audit_loops}`),
         wtBase ? el("span", { className: "bcb-mono bcb-confirm-detail" }, wtBase) : null,
+        sp.proposal_id ? el("span", { className: "bcb-badge bcb-badge-success bcb-mono" }, sp.proposal_id) : null,
       ),
-      sp.goal ? el("span", { className: "bcb-confirm-detail" }, sp.goal) : null,
+      sp.goal ? el("span", { className: "bcb-confirm-detail bcb-sprint-goal" }, sp.goal) : null,
     );
   }
 

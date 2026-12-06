@@ -677,6 +677,157 @@ def transition_bot_stage_if_ready(
     return updated, bool(box["changed"])
 
 
+def transition_bot_stage_if_active(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    target_stage: str = "ready",
+    active_task_id: str | None = None,
+    stage_note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically transition a bot in an active work stage to `target_stage` without touching `STUCK`/`ERROR`/`idle`."""
+    if not isinstance(target_stage, str) or target_stage not in VALID_BOT_STAGES:
+        raise ValueError(f"Invalid target_stage '{target_stage}'.")
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+    target_path = Path(ledger_path)
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
+
+    log_note: str | None = None
+    if stage_note is not None:
+        if not isinstance(stage_note, str) or "\x00" in stage_note:
+            raise ValueError("stage_note must be a printable string without NUL bytes.")
+        single = " ".join(stage_note.splitlines()).strip()
+        redacted = redact_secrets(single)
+        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+
+    clean_task_id: str | None = None
+    if active_task_id is not None:
+        if not isinstance(active_task_id, str) or "\x00" in active_task_id:
+            raise ValueError("active_task_id must be a printable string without NUL bytes.")
+        single_tid = " ".join(active_task_id.splitlines()).strip()
+        red_tid = redact_secrets(single_tid)
+        clean_task_id = red_tid[:128] if red_tid else None
+
+    iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    box = {"changed": False}
+
+    def _updater(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            return {"version": 1, "bots": {}}
+        bots = state.get("bots")
+        if not isinstance(bots, dict):
+            return state
+        entry = bots.get(cleaned_key)
+        if not isinstance(entry, dict):
+            return state
+        cur_stage = str(entry.get("stage") or "").strip().lower()
+        cur_status = str(entry.get("status") or "").strip().upper()
+        if cur_stage not in ACTIVE_BOT_STAGES or cur_status in ("STUCK", "ERROR"):
+            return state
+        entry = dict(entry)
+        entry["stage"] = target_stage
+        entry["stage_updated_at"] = iso_now
+        entry["active_task_id"] = clean_task_id if target_stage != "idle" else None
+        entry["stage_note"] = log_note if target_stage != "idle" else None
+        _append_stage_log_entry(
+            entry,
+            ts=iso_now,
+            stage=target_stage,
+            note=log_note or f"Sprint transition -> {target_stage}",
+            task_id=entry["active_task_id"],
+        )
+        bots[cleaned_key] = entry
+        state["version"] = 1
+        box["changed"] = True
+        return state
+
+    updated = update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+    return updated, bool(box["changed"])
+
+
+def record_bot_stage_if_not_stuck(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    stage: str,
+    active_task_id: str | None = None,
+    stage_note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically record a bot's live stage only if the bot is NOT currently `STUCK` or `ERROR`."""
+    if not isinstance(stage, str) or stage not in VALID_BOT_STAGES:
+        raise ValueError(f"Invalid stage '{stage}'.")
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+    target_path = Path(ledger_path)
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
+
+    log_note: str | None = None
+    if stage_note is not None:
+        if not isinstance(stage_note, str) or "\x00" in stage_note:
+            raise ValueError("stage_note must be a printable string without NUL bytes.")
+        single = " ".join(stage_note.splitlines()).strip()
+        redacted = redact_secrets(single)
+        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+
+    clean_task_id: str | None = None
+    if active_task_id is not None:
+        if not isinstance(active_task_id, str) or "\x00" in active_task_id:
+            raise ValueError("active_task_id must be a printable string without NUL bytes.")
+        single_tid = " ".join(active_task_id.splitlines()).strip()
+        red_tid = redact_secrets(single_tid)
+        clean_task_id = red_tid[:128] if red_tid else None
+
+    iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    box = {"changed": False}
+
+    def _updater(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            state = {"version": 1, "bots": {}}
+        bots = state.setdefault("bots", {})
+        if not isinstance(bots, dict):
+            bots = {}
+            state["bots"] = bots
+        existing = bots.get(cleaned_key)
+        if isinstance(existing, dict):
+            cur_stage = str(existing.get("stage") or "").strip().lower()
+            cur_status = str(existing.get("status") or "").strip().upper()
+            if cur_stage == "stuck" or cur_status in ("STUCK", "ERROR"):
+                return state
+            entry = dict(existing)
+        else:
+            entry = {
+                "enabled": True,
+                "status": "idle",
+                "runs_today": 0,
+                "last_run_at": None,
+            }
+        entry["stage"] = stage
+        entry["stage_updated_at"] = iso_now
+        entry["active_task_id"] = clean_task_id if stage != "idle" else None
+        entry["stage_note"] = log_note if stage != "idle" else None
+        _append_stage_log_entry(
+            entry,
+            ts=iso_now,
+            stage=stage,
+            note=log_note or f"Stage: {stage}",
+            task_id=entry["active_task_id"],
+        )
+        bots[cleaned_key] = entry
+        state["version"] = 1
+        box["changed"] = True
+        return state
+
+    updated = update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+    return updated, bool(box["changed"])
+
+
 def clear_stuck_bot(
     ledger_path: str | Path,
     bot_key: str,

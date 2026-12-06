@@ -110,17 +110,17 @@ def _write_bot_manifest(
 def test_p8_bundle_cap_480k_500k_and_version_parity_and_spec_lint(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "1.6.0"
+    assert __version__ == "1.7.0"
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.6.0"
-    assert json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text())["version"] == "1.6.0"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.6.0"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.6.0"
+    assert pyproject["project"]["version"] == "1.7.0"
+    assert json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text())["version"] == "1.7.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.7.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.7.0"
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.6.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.7.0"
 
     assert STATIC_DASHBOARD.is_file()
     raw_html = STATIC_DASHBOARD.read_bytes()
