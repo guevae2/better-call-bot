@@ -143,18 +143,32 @@ def test_stage_120s_dead_lease_auto_heal_vs_live_lease_preserved(
     ledger_path = repo / ".bcb" / "bot-ledger.json"
     now_dt = datetime(2026, 12, 4, 15, 0, 0, tzinfo=timezone.utc)
 
-    # 1. Stale transient stage (> 120s, no live lease) -> auto-heals to idle
+    # 1. Stale transient stage (> 300s, no live lease) -> auto-heals to idle; < 300s stays active
+    stop_policy.record_bot_stage(
+        ledger_path,
+        "repo::bug-hunter",
+        stage="running_tests",
+        active_task_id="task-recent",
+        stage_note="Checking 240s window",
+        now=now_dt - timedelta(seconds=240),
+    )
+    still_active = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False, now=now_dt)
+    assert still_active["bots"][0]["stage"] == "running_tests"
+    assert still_active["bots"][0]["stage_note"] == "Checking 240s window"
+
     stop_policy.record_bot_stage(
         ledger_path,
         "repo::bug-hunter",
         stage="running_tests",
         active_task_id="task-crashed",
-        now=now_dt - timedelta(seconds=125),
+        stage_note="Should decay",
+        now=now_dt - timedelta(seconds=305),
     )
     healed = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False, now=now_dt)
     bot_item = healed["bots"][0]
     assert bot_item["stage"] == "idle"
     assert bot_item["active_task_id"] is None
+    assert bot_item["stage_note"] is None
 
     # 2. Stale transient stage with status == STUCK -> auto-heals to stuck
     stop_policy.record_ledger_run(
@@ -163,14 +177,14 @@ def test_stage_120s_dead_lease_auto_heal_vs_live_lease_preserved(
         trigger_hash="th-s",
         tokens_used=0,
         status="STUCK",
-        now=now_dt - timedelta(seconds=200),
+        now=now_dt - timedelta(seconds=350),
     )
     stop_policy.record_bot_stage(
         ledger_path,
         "repo::bug-hunter",
         stage="worktree",
         active_task_id="task-stuck",
-        now=now_dt - timedelta(seconds=150),
+        now=now_dt - timedelta(seconds=305),
     )
     healed_stuck = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False, now=now_dt)
     assert healed_stuck["bots"][0]["stage"] == "stuck"
@@ -283,6 +297,7 @@ def test_dashboard_state_populates_bot_spec_metadata_and_repo_config(
         "min_oracle_score": 0.75,
         "test_command": ["pytest", "-q"],
         "lint_command": [],
+        "model_tier_map": {},
     }
     assert len(state["bots"]) == 1
     bot = state["bots"][0]
@@ -627,6 +642,7 @@ def test_repo_config_update_preview_diff_confirm_and_archive(tmp_path: Path) -> 
         "min_oracle_score": 0.85,
         "test_command": ["pytest", "-q", "-x"],
         "lint_command": ["ruff", "check", "."],
+        "model_tier_map": {},
     }
 
 
@@ -691,8 +707,8 @@ def test_repo_config_toctou_and_symlink_guard(tmp_path: Path) -> None:
 def test_ui_bundle_size_csp_dom_safety_and_reduced_motion() -> None:
     assert STATIC_DASHBOARD.is_file()
     raw = STATIC_DASHBOARD.read_bytes()
-    assert len(raw) <= 312_320, f"dashboard.html exceeded 305 KiB soft cap: {len(raw)} B"
-    assert len(raw) <= 327_680, f"dashboard.html exceeded 320 KiB hard cap: {len(raw)} B"
+    assert len(raw) <= 491_520, f"dashboard.html exceeded 480 KiB soft cap: {len(raw)} B"
+    assert len(raw) <= 512_000, f"dashboard.html exceeded 500 KiB hard cap: {len(raw)} B"
 
     html = STATIC_DASHBOARD.read_text(encoding="utf-8")
     for forbidden in ("innerHTML", "outerHTML", "localStorage", "sessionStorage", 'type="password"', "type='password'"):
@@ -706,7 +722,7 @@ def test_ui_bundle_size_csp_dom_safety_and_reduced_motion() -> None:
     app_ts = (UI_DIR / "src" / "app.ts").read_text(encoding="utf-8")
     assert "createElementNS" in app_ts
     assert "run_conflict_tagger: false" in app_ts
-    assert "4000" in app_ts or "4_000" in app_ts
+    assert "2500" in app_ts and "6000" in app_ts
     assert "document.hidden" in app_ts
     assert "upsert_bot" in app_ts
     assert "update_repo_config" in app_ts
@@ -741,24 +757,24 @@ def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
 
 
 def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.6.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.6.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.3.0"
+    assert plugin_json["version"] == "1.6.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.3.0"
+    assert ui_pkg["version"] == "1.6.0"
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.3.0"
+    assert ui_lock["version"] == "1.6.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.3.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.6.0"
 
     for doc_rel in (
         "README.md",

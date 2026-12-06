@@ -155,6 +155,33 @@ html, body {
   white-space: nowrap;
 }
 
+.bcb-repo-select {
+  max-width: 195px;
+  font-family: var(--fm);
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+.bcb-stage-note {
+  font-size: 11px;
+  color: var(--t2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bcb-thread-chip {
+  font-family: var(--fm);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: var(--rt);
+  border: 1px solid var(--b2);
+  background: var(--w);
+  color: var(--t2);
+  cursor: pointer;
+}
+.bcb-thread-chip:hover { color: var(--t1); border-color: var(--ac); }
+
 .bcb-header-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
 /* Executive KPI Strip */
@@ -236,7 +263,14 @@ html, body {
 .bcb-btn:focus-visible,
 .bcb-tab:focus-visible,
 .bcb-kpi-card:focus-visible,
-.bcb-switch input:focus-visible { outline: 2px solid var(--rg); outline-offset: 1px; }
+.bcb-switch input:focus-visible,
+.bcb-workshop-callout-more:focus-visible,
+.bcb-workshop-theme-btn:focus-visible,
+.bcb-workshop-legend-chip:focus-visible,
+.bcb-stream-bot-chip:focus-visible,
+.bcb-workshop-worker-row:focus-visible,
+.bcb-thread-chip:focus-visible,
+.bcb-file-chip-btn:focus-visible { outline: 2px solid var(--rg); outline-offset: 1px; }
 
 .bcb-btn {
   display: inline-flex;
@@ -550,7 +584,7 @@ html, body {
 }
 
 .bcb-drawer { border-color: var(--ac); }
-.bcb-fg { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
+.bcb-fg { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px; }
 .bcb-f { display: flex; flex-direction: column; gap: 3px; }
 .bcb-ff { grid-column: 1 / -1; }
 .bcb-fl { font-size: 11px; font-weight: 500; color: var(--t2); }
@@ -569,14 +603,36 @@ html, body {
 .bcb-workshop-legend-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--rt); border: 1px solid var(--b1); background: var(--c); color: var(--t2); font-family: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
 .bcb-workshop-legend-chip:hover, .bcb-workshop-legend-chip.is-active { color: var(--t1); border-color: var(--ac); background: var(--w); }
 .bcb-workshop-stage-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 12px; align-items: start; }
-@media(max-width:960px) { .bcb-workshop-stage-wrap { grid-template-columns: 1fr; } }
+.bcb-workshop-stage-wrap.has-stream { grid-template-columns: 260px minmax(0, 1fr) 280px; }
+.bcb-workshop-stream { background: var(--c); border: 1px solid var(--b1); border-radius: var(--rc); padding: 10px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--sh); backdrop-filter: var(--bl); min-width: 0; max-height: 480px; overflow: hidden; }
+.bcb-workshop-stream:focus-visible { outline: 2px solid var(--rg); outline-offset: 1px; }
+.bcb-workshop-stream[hidden] { display: none !important; }
+.bcb-stream-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0; }
+.bcb-stream-bots { display: flex; flex-wrap: wrap; gap: 4px; max-height: 76px; overflow-y: auto; flex-shrink: 0; }
+.bcb-stream-bot-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 7px; border-radius: 999px; border: 1px solid var(--b2); background: var(--w); color: var(--t2); font-family: var(--fm); font-size: 11px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bcb-stream-bot-chip:hover, .bcb-stream-bot-chip.is-active { color: var(--t1); border-color: var(--ac); background: var(--h); }
+.bcb-stream-feed { display: flex; flex-direction: column; gap: 5px; overflow-y: auto; min-height: 80px; flex: 1 1 auto; padding-right: 2px; }
+.bcb-workshop-stream .bcb-actions-group { flex-shrink: 0; }
+@media(max-width:1080px) { .bcb-workshop-stage-wrap.has-stream { grid-template-columns: 240px minmax(0, 1fr); } .bcb-workshop-stage-wrap.has-stream .bcb-workshop-inspector { grid-column: 1 / -1; } }
+@media(max-width:960px) { .bcb-workshop-stage-wrap { grid-template-columns: minmax(0, 1fr); } }
+@media(max-width:639px) { .bcb-workshop-stage-wrap.has-stream { grid-template-columns: minmax(0, 1fr); } .bcb-workshop-stream { max-height: 220px; } .bcb-stream-bots { max-height: 48px; } .bcb-stream-feed { min-height: 0; } }
+.bcb-stream-row { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: var(--rt); background: var(--w); border: 1px solid var(--b2); font-size: 11px; line-height: 1.35; }
+.bcb-stream-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.bcb-stream-ts { font-family: var(--fm); font-size: 10px; color: var(--t2); }
+.bcb-stream-note { color: var(--t1); overflow-wrap: anywhere; }
+.bcb-sprint-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; background: var(--c); border: 1px solid var(--ac); border-radius: var(--rc); box-shadow: var(--sh); font-size: 12px; }
+.bcb-sprint-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .bcb-workshop-canvas-frame { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; background: var(--c); border: 1px solid var(--b1); border-radius: var(--rc); box-shadow: var(--sh); backdrop-filter: var(--bl); overflow: hidden; min-height: 200px; }
 .bcb-workshop-stage { position: relative; display: block; width: 100%; max-width: 960px; line-height: 0; border: 1px solid var(--b2); border-radius: calc(var(--rc) - 2px); overflow: hidden; }
 .bcb-workshop-canvas { display: block; border: 0; width: 100%; height: auto; aspect-ratio: 16 / 9; outline: none; }
 .bcb-workshop-canvas:focus-visible { outline: 2px solid var(--rg); outline-offset: 2px; }
 .bcb-workshop-callouts { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
-.bcb-workshop-callout { position: absolute; transform: translate(-50%, -100%); display: inline-flex; align-items: center; gap: 5px; max-width: 44%; padding: 3px 8px 3px 6px; border-radius: 999px; background: var(--w); color: var(--t1); border: 1px solid var(--b1); font-family: var(--fm); font-size: 11px; font-weight: 500; line-height: 1.25; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32); }
+.bcb-workshop-callout { position: absolute; transform: translate(-50%, -100%); display: inline-flex; align-items: center; gap: 4px; max-width: 148px; padding: 2px 7px 2px 5px; border-radius: 999px; background: var(--w); color: var(--t1); border: 1px solid var(--b1); font-family: var(--fm); font-size: 11px; font-weight: 500; line-height: 1.25; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32); }
 .bcb-workshop-callout span { overflow: hidden; text-overflow: ellipsis; }
+.bcb-workshop-callout-status { color: var(--t2); flex-shrink: 0; }
+.bcb-workshop-callout-more { position: absolute; top: 8px; right: 8px; z-index: 5; pointer-events: auto; cursor: pointer; padding: 3px 8px; border-radius: 999px; background: var(--w); border: 1px solid var(--ac); color: var(--t1); font-family: var(--fm); font-size: 10px; font-weight: 600; line-height: 1.3; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.3); }
+.bcb-workshop-callout-more[hidden] { display: none !important; }
+.bcb-workshop-callout-more:hover { background: var(--h); }
 .bcb-workshop-callout::after { content: ""; position: absolute; left: 50%; bottom: -4px; width: 6px; height: 6px; background: var(--w); border-right: 1px solid var(--b1); border-bottom: 1px solid var(--b1); transform: translateX(-50%) rotate(45deg); }
 .bcb-workshop-callout.is-alert { border-color: var(--er); box-shadow: 0 0 14px rgba(214, 90, 94, 0.35); }
 .bcb-workshop-callout.is-alert::after { border-right-color: var(--er); border-bottom-color: var(--er); }
@@ -588,7 +644,7 @@ html, body {
 .bcb-workshop-tooltip-detail { color: var(--t2); word-break: break-word; }
 .bcb-workshop-empty-cta { margin-top: 10px; padding: 10px 14px; border-radius: var(--rc); border: 1px dashed var(--b1); background: var(--w); display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
 .bcb-workshop-empty-cta[hidden], .bcb-workshop-tooltip[hidden] { display: none !important; }
-.bcb-workshop-inspector { background: var(--c); border: 1px solid var(--b1); border-radius: var(--rc); padding: 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--sh); backdrop-filter: var(--bl); }
+.bcb-workshop-inspector { background: var(--c); border: 1px solid var(--b1); border-radius: var(--rc); padding: 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--sh); backdrop-filter: var(--bl); min-width: 0; }
 .bcb-workshop-inspector strong { font-size: 13px; font-weight: 600; }
 .bcb-workshop-inspector-body { display: flex; flex-direction: column; gap: 8px; }
 .bcb-workshop-kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 5px 8px; font-size: 12px; align-items: baseline; }

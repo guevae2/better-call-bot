@@ -28,12 +28,20 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{20,}")),
     ("GitHub PAT (ghp_)", re.compile(r"\bghp_[A-Za-z0-9]{20,}")),
     ("GitHub OAuth token (gho_)", re.compile(r"\bgho_[A-Za-z0-9]{20,}")),
+    ("GitHub token (ghs_/ghu_/ghr_)", re.compile(r"\bgh[sur]_[A-Za-z0-9]{20,}")),
     ("GitHub fine-grained PAT (github_pat_)", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
-    ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{12,}")),
+    ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}")),
     ("Google API key (AIza)", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
     ("Google OAuth client secret (GOCSPX)", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}")),
     ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
     ("Bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}")),
+    (
+        "Basic auth header",
+        re.compile(
+            r"(?i:\bAuthorization\s*[:=]\s*['\"]?Basic\s+[A-Za-z0-9+/=]{12,})"
+            r"|\bBasic\s+(?=[A-Za-z0-9+/=]{12,}(?![A-Za-z0-9+/=_-]))(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z][A-Za-z0-9+/=]*[a-z][A-Z]))[A-Za-z0-9+/=]{12,}"
+        ),
+    ),
     ("URL userinfo credentials", re.compile(r"(?<=://)[^\s/@:]+:[^\s/@]+@")),
     (
         "Inline .env secret assignment",
@@ -41,7 +49,8 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?im)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]+_)?"
             r"(?:api_?key|api_?token|secret(?:_key|_access_key)?|client_secret|"
             r"(?:access|refresh|auth|bearer)_token|token|signing_key|"
-            r"private_key|password|passwd|pwd)\s*[:=]\s*['\"]?[^\s'\"]{8,}"
+            r"private_key|password|passwd|pwd)\s*[:=]\s*"
+            r"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|[^\s'\"#]{8,})"
         ),
     ),
     ("US SSN PII", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),

@@ -9,13 +9,26 @@ import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import ssl
+import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
-from better_call_bot.spec import BotSpec, _unwrap_ip, is_non_public_ip, validate_backend_config
+from better_call_bot.linter import redact_secrets
+from better_call_bot.spec import (
+    BotSpec,
+    BotSpecError,
+    RepoConfig,
+    _check_tos_and_oauth,
+    _normalize_idna_hostname,
+    _unwrap_ip,
+    is_non_public_ip,
+    resolve_model_id,
+    validate_backend_config,
+)
 
 MAX_RESPONSE_BYTES = 512 * 1024  # 512 KiB
 MAX_TIMEOUT_SECONDS = 60.0
@@ -124,7 +137,13 @@ def _resolve_pinned_ips(
     if parsed.scheme != require_scheme or not parsed.hostname:
         raise SecurityError(f"Endpoint requires {require_scheme}:// with a valid hostname (got '{url}').")
 
-    hostname = parsed.hostname.strip("[]")
+    hostname = _normalize_idna_hostname(parsed.hostname.strip("[]"))
+    if not hostname:
+        raise SecurityError(f"Endpoint requires a valid hostname (got '{url}').")
+    try:
+        _check_tos_and_oauth(f"{hostname}{re.sub(r'/+', '/', parsed.path or '')}")
+    except BotSpecError as exc:
+        raise SecurityError(str(exc)) from exc
     target_port = port or (443 if require_scheme == "https" else 80)
     host_header = parsed.netloc
 
@@ -157,11 +176,13 @@ def _resolve_pinned_ips(
         pinned_ips: list[str] = []
         for info in infos:
             resolved_ip = info[4][0]
-            pinned_ips.append(_check_addr(resolved_ip))
-        return cleaned, pinned_ips[0], target_port, host_header, hostname
+            checked = _check_addr(resolved_ip)
+            if checked not in pinned_ips:
+                pinned_ips.append(checked)
+        return cleaned, tuple(pinned_ips), target_port, host_header, hostname
 
     pinned = _check_addr(hostname)
-    return cleaned, pinned, target_port, host_header, hostname
+    return cleaned, (pinned,), target_port, host_header, hostname
 
 
 def validate_loopback_url(
@@ -174,6 +195,10 @@ def validate_loopback_url(
         url, require_scheme="http", policy="loopback", resolver=resolver
     )
     return cleaned
+
+
+class _ConnectFailoverError(OSError):
+    """Internal signal that socket connection failed before HTTP request bytes were sent."""
 
 
 def pinned_http_request(
@@ -190,9 +215,10 @@ def pinned_http_request(
     timeout_seconds: float,
     max_response_bytes: int,
 ) -> tuple[int, str | None, bytes]:
-    """Execute HTTP/HTTPS request directly against `pinned_ip` with zero redirects."""
-    req_headers = dict(headers)
-    req_headers.setdefault("Host", host_header)
+    """Execute HTTP/HTTPS request directly against `pinned_ip` with zero redirects & wall-clock deadline."""
+    req_headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+    req_headers["Host"] = host_header
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
     if scheme == "https":
         conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
             pinned_ip, server_hostname, port=port, timeout=timeout_seconds
@@ -200,18 +226,46 @@ def pinned_http_request(
     else:
         conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout_seconds)
     try:
+        try:
+            conn.connect()
+        except ssl.SSLError:
+            raise
+        except OSError as exc:
+            raise _ConnectFailoverError(str(exc)) from exc
         conn.request(method, path_and_query or "/", body=body, headers=req_headers)
         resp = conn.getresponse()
         location = resp.getheader("Location")
-        raw = resp.read(max_response_bytes + 1)
-        return int(resp.status), location, raw
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_response_bytes + 1
+        while total < limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"HTTP response exceeded total wall-clock timeout ({timeout_seconds}s).")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            chunk = resp.read(min(16384, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return int(resp.status), location, b"".join(chunks)
     finally:
         conn.close()
 
 
+def _sanitize_redirect_location(location: str | None) -> str:
+    if not location:
+        return "unknown"
+    cleaned = " ".join(location.splitlines()).strip()
+    parsed = urlparse(cleaned)
+    safe = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else parsed.path or cleaned
+    return redact_secrets(safe)[:160]
+
+
 def _default_http_post_pinned(
     url: str,
-    pinned_ip: str,
+    pinned_ips: str | Sequence[str],
     port: int,
     host_header: str,
     server_hostname: str,
@@ -224,29 +278,60 @@ def _default_http_post_pinned(
     path_q = parsed.path or "/"
     if parsed.query:
         path_q = f"{path_q}?{parsed.query}"
-    try:
-        status, location, raw = pinned_http_request(
-            scheme=parsed.scheme,
-            pinned_ip=pinned_ip,
-            port=port,
-            host_header=host_header,
-            server_hostname=server_hostname,
-            method="POST",
-            path_and_query=path_q,
-            body=payload,
-            headers=headers,
-            timeout_seconds=timeout_seconds,
-            max_response_bytes=max_response_bytes,
-        )
-    except (http.client.HTTPException, OSError) as exc:
-        raise LLMBridgeError(f"LLM HTTP transport failed: {exc}") from exc
+    ips = (pinned_ips,) if isinstance(pinned_ips, str) else tuple(pinned_ips)
+    overall_deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    last_exc: Exception | None = None
+    status = 0
+    location: str | None = None
+    raw = b""
+    for idx, ip in enumerate(ips):
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 0:
+            raise LLMBridgeError(f"LLM HTTP transport timed out after {timeout_seconds}s across pinned IPs.")
+        try:
+            status, location, raw = pinned_http_request(
+                scheme=parsed.scheme,
+                pinned_ip=ip,
+                port=port,
+                host_header=host_header,
+                server_hostname=server_hostname,
+                method="POST",
+                path_and_query=path_q,
+                body=payload,
+                headers=headers,
+                timeout_seconds=remaining,
+                max_response_bytes=max_response_bytes,
+            )
+            last_exc = None
+            break
+        except _ConnectFailoverError as exc:
+            last_exc = exc
+            if idx + 1 < len(ips):
+                continue
+            raise LLMBridgeError(f"LLM HTTP transport failed: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise LLMBridgeError(f"LLM HTTP transport failed: {exc}") from exc
+    if last_exc is not None:
+        raise LLMBridgeError(f"LLM HTTP transport failed: {last_exc}") from last_exc
     if status in (301, 302, 303, 307, 308):
-        raise SecurityError(f"HTTP redirect ({status} -> {location or 'unknown'}) is forbidden on LLM POST.")
+        raise SecurityError(
+            f"HTTP redirect ({status} -> {_sanitize_redirect_location(location)}) is forbidden on LLM POST."
+        )
     if status >= 400:
         raise LLMBridgeError(f"LLM endpoint returned HTTP {status}.")
     if len(raw) > max_response_bytes:
         raise BudgetExceededError(f"LLM response exceeded max cap of {max_response_bytes} bytes.")
     return raw
+
+
+def normalize_chat_completions_url(url: str) -> str:
+    """Normalize base `/v1` OpenAI-compatible URLs to `/v1/chat/completions` without altering custom endpoints."""
+    parsed = urlparse(url.strip())
+    norm_path = parsed.path.rstrip("/")
+    if norm_path == "/v1" or norm_path.endswith("/v1"):
+        next_path = f"{norm_path}/chat/completions"
+        return urlunparse((parsed.scheme, parsed.netloc, next_path, parsed.params, parsed.query, parsed.fragment))
+    return url.strip()
 
 
 def invoke_llm(
@@ -261,6 +346,8 @@ def invoke_llm(
     max_response_bytes: int = MAX_RESPONSE_BYTES,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
     http_post_fn: Callable[[str, bytes, Mapping[str, str], float, int], bytes] | None = None,
+    repo_config: RepoConfig | None = None,
+    model_tier_override: str | None = None,
 ) -> LLMResponse:
     """Execute bounded inference honoring `ActionVerdict`, loopback/ToS rules, and cost/size caps."""
     for fname, fval in (
@@ -286,6 +373,8 @@ def invoke_llm(
         messages, spec.resource_limits.max_tokens_per_execution
     )
 
+    resolved_model = resolve_model_id(spec, repo_config, tier_override=model_tier_override)
+
     if verdict.llm_backend == "ide":
         if verdict.resolved_mode != "semi":
             raise SecurityError("ide backend is strictly restricted to mode: semi.")
@@ -294,6 +383,7 @@ def invoke_llm(
             "bot_name": spec.name,
             "role": spec.role,
             "model_tier": spec.model_tier,
+            "model_name": resolved_model,
             "messages": clipped_msgs,
         }
         return LLMResponse(
@@ -310,14 +400,14 @@ def invoke_llm(
     completion_budget = max(1, spec.resource_limits.max_tokens_per_execution - prompt_tok_est)
     req_body = json.dumps(
         {
-            "model": spec.model_tier,
+            "model": resolved_model,
             "messages": clipped_msgs,
             "max_tokens": completion_budget,
         }
     ).encode("utf-8")
 
     if verdict.llm_backend == "local_http":
-        endpoint = spec.llm_endpoint or "http://127.0.0.1:8080/v1/chat/completions"
+        endpoint = normalize_chat_completions_url(spec.llm_endpoint or "http://127.0.0.1:8080/v1/chat/completions")
         safe_url, pinned_ip, port, host_hdr, server_host = _resolve_pinned_ips(
             endpoint, require_scheme="http", policy="loopback", resolver=resolver
         )
@@ -356,13 +446,28 @@ def invoke_llm(
             raise BudgetExceededError(
                 f"cost_cap_usd reached before call: {spent_cost_usd + min_prompt_cost:.4f} > {spec.resource_limits.cost_cap_usd:.4f}"
             )
+        if cost_per_1k_tokens_usd > 0:
+            rem_usd = max(0.0, spec.resource_limits.cost_cap_usd - spent_cost_usd - min_prompt_cost)
+            max_affordable_completion = max(1, int((rem_usd / cost_per_1k_tokens_usd) * 1000.0))
+            if max_affordable_completion < completion_budget:
+                completion_budget = max_affordable_completion
+                req_body = json.dumps(
+                    {
+                        "model": resolved_model,
+                        "messages": clipped_msgs,
+                        "max_tokens": completion_budget,
+                    }
+                ).encode("utf-8")
         resolved_key = api_key if api_key is not None else os.environ.get("BCB_API_KEY", "")
         if not resolved_key.strip():
             raise SecurityError("official_api requires BCB_API_KEY or explicit api_key.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in resolved_key):
+            raise SecurityError("official_api key must not contain control characters or newlines.")
         if not spec.llm_endpoint:
             raise SecurityError("official_api requires an explicit https:// llm_endpoint.")
-        safe_url, pinned_ip, port, host_hdr, server_host = _resolve_pinned_ips(
-            spec.llm_endpoint, require_scheme="https", policy="public", resolver=resolver
+        endpoint = normalize_chat_completions_url(spec.llm_endpoint)
+        safe_url, pinned_ips, port, host_hdr, server_host = _resolve_pinned_ips(
+            endpoint, require_scheme="https", policy="public", resolver=resolver
         )
         headers = {
             "Content-Type": "application/json",
@@ -372,7 +477,7 @@ def invoke_llm(
             raw = http_post_fn(safe_url, req_body, headers, capped_timeout, capped_bytes)
         else:
             raw = _default_http_post_pinned(
-                safe_url, pinned_ip, port, host_hdr, server_host, req_body, headers, capped_timeout, capped_bytes
+                safe_url, pinned_ips, port, host_hdr, server_host, req_body, headers, capped_timeout, capped_bytes
             )
         if len(raw) > capped_bytes:
             raise BudgetExceededError(f"official_api response exceeded {capped_bytes} bytes.")
@@ -425,6 +530,10 @@ def _parse_usage_tokens(
         raise LLMBridgeError("Invalid usage payload: expected JSON object.")
     p_tok = _parse_usage_token(raw_usage.get("prompt_tokens"), default_prompt, "prompt_tokens")
     c_tok = _parse_usage_token(raw_usage.get("completion_tokens"), default_completion, "completion_tokens")
+    if default_prompt > 0 and p_tok == 0:
+        p_tok = default_prompt
+    if default_completion > 0 and c_tok == 0:
+        c_tok = default_completion
     return p_tok, c_tok
 
 

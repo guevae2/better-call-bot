@@ -106,14 +106,18 @@ proposal without mutating the primary branch.
 
 - **Stage Progress & Auto-Heal:** Each Fleet card displays the 6-node
   lifecycle track (`pulling_inbox` -> `worktree` -> `running_tests` ->
-  `scoring` -> `ready`/`stuck`) with active-only `4 s` polling. Transient
-  stages without a live PID lease after `120 s` auto-heal to `idle` or `stuck`.
-- **Workshop Tab (`v1.3.0`):** Switch to **Workshop** (`tab="workshop"`) to view a
-  `320×180` 2:1 dimetric pixel-art canvas showing workers walking between
-  stations (`Inbox Bench`, `Work Terminal`, `Test Rig`, `Judge Desk`,
-  `Ready Shelf`, `Waiting Couch`) + a pulsing `stuck_alarm` beacon when any
-  worker is `STUCK`, with hover tooltips, worker inspector links,
-  Dark/Light palettes, and `Motion: Auto | Static` CPU gating (`0%` when paused).
+  `scoring` -> `ready`/`stuck`) with live `stage_note`, elapsed active timer,
+  and focus-safe `2.5 s` active / `6 s` idle polling on Fleet & Workshop.
+  Transient stages without a live PID lease after `300 s` auto-heal to
+  `idle` or `stuck`.
+- **Workshop Tab (`v1.6.0`):** Switch to **Workshop** (`tab="workshop"`) to view a
+  4-theme (`studio`, `skyship`, `island`, `cyber`) HiDPI 2.5D isometric canvas
+  showing workers walking between stations (`Inbox Bench`, `Work Terminal`,
+  `Test Rig`, `Judge Desk`, `Ready Shelf`, `Waiting Couch`) + a pulsing
+  `stuck_alarm` beacon when any worker is `STUCK`. Overhead pills show compact
+  `<name> · <1-word status>` (capped at 6 + clickable `+N more`); clicking any
+  worker or `Stream` opens the collapsible Left Live Stream Panel, with
+  `Motion: Auto | Static` CPU gating (`0%` when paused).
 - **Zero-Secret Bot & Config Authoring (`G13`):**
   - Use **+ Add Bot** or **Configure** in the Fleet tab (`upsert_bot`) and
     **Workspace Settings** (`update_repo_config`) via `app_preview_action` +
@@ -140,3 +144,90 @@ proposal without mutating the primary branch.
     `agent_permissions` with `0` wildcards, and never writes
     `<config_dir>/config.json` or `user_config.json`; inspect anytime with
     `bcb doctor --repo .` and `bcb status --repo . --json`).
+
+## Command Center Honesty & Antigravity Chat Swarm Bridge (`v1.4.0`)
+
+- **Model Selection & Endpoint Auto-Normalization:**
+  - Bots accept an optional structured `model_name` (validated strictly against
+    safe identifier characters) in `.bots/<name>.md` or via **Configure** in
+    Fleet. `.bcb/config.yaml` supports `model_tier_map` (`tier_1_local`,
+    `tier_2_balanced`, `tier_3_deep`) edited via **Workspace Settings**.
+  - Precedence: `bot.model_name` -> `repo_config.model_tier_map[model_tier]` ->
+    `model_tier` fallback. Trailing `/v1` or `/v1/` endpoints on
+    `local_http` / `official_api` automatically normalize to
+    `/v1/chat/completions` before SSRF/loopback resolution.
+- **Event Watchers (`watch_globs`) & Scheduled Truthfulness:**
+  - `trigger.type: event` requires non-empty POSIX `watch_globs` (no `..` or
+    leading `/`). Trigger matching event bots deterministically via:
+    `bcb run --on-event` (`--base-ref`, `--files`, `--include-working-tree`),
+    enforcing per-bot `AtomicFileLock`, cooldowns, and `TriggerHash` dedup.
+  - `bcb schedule` resolves `--cron` from the target bot's `trigger.cron` when
+    omitted; Fleet displays a read-only `Sched` badge powered by
+    `inspect_schedule_status`.
+- **On-Demand Dispatch (`Run` / `Summon`) & `Clear STUCK` Recovery:**
+  - **IDE bots (`llm_backend: ide`):** Click **Summon** in Fleet or Workshop
+    -> **Summon in New Chat** launches a fresh background chat thread directly
+    via `sendMessage(..., target: "new")` without a blocking
+    `updateModelContext` call (or copies the prompt / prints a
+    `bcb run <name> --repo "<path>"` fallback), tracks the thread ID chip,
+    and instructs the worker to drive the 3-step IDE Swarm Bridge CLI:
+    1. `bcb stage <bot> pulling_inbox --repo . --note "<activity>"`
+    2. `bcb worktree <bot> --repo . --json` (creates `.bcb/worktrees/<task_id>` + `bot/*` branch cleanly without touching `main`)
+    3. Edit ONLY inside `<worktree_path>` (never `main` or existing test files), then run:
+       `bcb submit <bot> --repo . --worktree "<worktree_path>" --summary "<summary>" [--regression-test <path>] --json`
+       (auto-commits isolated worktree changes, enforces Gate 2A Oracle including `node --test` / `pytest`, runs Gate 2B Judge, tags real 3-way conflicts, increments `runs_today`, sets `stage="ready"`, and cleans up temporary worktree).
+    For strictly read-only `project_researcher` workers, skip `bcb worktree` and submit via `bcb submit <bot> --repo . --digest-file <md> --summary "<summary>" --json`.
+  - **HTTP bots (`local_http` / `official_api`):** Click **Run** ->
+    `app_preview_action(action="queue_task")` -> `app_confirm_action` writes a
+    validated addressed task under `.bcb/inbox/` (standalone) or
+    `projects/<slug>/inbox/` (ecosystem) and can optionally spawn a detached
+    background worker (`bcb run <name> --from-inbox`).
+  - **STUCK recovery:** Use **Clear STUCK** on Fleet cards, Workshop Inspector,
+    or Exceptions (`clear_stuck` 2-step confirmation) to reset `STUCK` and
+    `consecutive_failures` back to `idle` with an audit log entry.
+
+## Workspace Switcher, 1-Click Repo Init & Node Oracle (`v1.5.0`)
+
+- **Global `bcb` CLI on `PATH`:** Plugin `bin/bcb` sits alongside `bin/bcb-mcp`
+  and resolves symlinks safely via `readlink`, so any project window or summoned
+  chat thread can execute `bcb ...` directly.
+- **Header Workspace Switcher:** Use the repository selector dropdown in the
+  dashboard header to switch between active, Ecosystem-registered, and recent
+  local repositories (or `Open path...` for any arbitrary local git repo).
+  Saved `selected_repo` is respected on cold boot without adding an 8th MCP tool.
+- **1-Click `init_repo` & Language Auto-Detection:** Switching to a git repo
+  with `0` configured bots surfaces **Initialize BCB in this repo** (`init_repo`
+  2-step preview/confirm), scaffolding `.bcb/config.yaml`, `.bcb/bot-ledger.json`,
+  `.bot-proposals/`, and non-existing starter `.bots/*.md` files without
+  overwriting existing manifests. Both `bcb init` and `init_repo` auto-detect
+  `["node", "--test"]` vs `["pytest", "-q"]`.
+- **Gate 2A Node / TAP Support:** `oracle.py` natively parses Node built-in
+  `node --test` (`ℹ pass N` / `ℹ fail M`) and TAP (`# pass N`) output,
+  including Red-to-Green verification, with the same G4 test-immutability lock.
+- **Smooth Enable & Apply Receipt:** Clicking `Paused` on a manifest-disabled
+  bot (`enabled: false` in `.bots/<name>.md`) opens **Configure** pre-checked
+  `enabled: true` for 1-click diff approval; applying a Morning Review proposal
+  reports the created short commit SHA and `git reset --hard HEAD~1` undo hint.
+- **Antigravity Project Chat Swarm Orchestration:**
+  - Treat the Antigravity chat window as coordinator: read `.bots/*.md` specs
+    to pick specialist personas, delegate isolated research/fixes to subagents
+    or dispatch `bcb run <name> --repo .` / `bcb run --on-event`, and route all
+    resulting patch bundles back through Morning Review.
+
+## Clean Workshop Stream, Lifecycle Honesty & Shared Sprint CLI (`v1.6.0`)
+
+- **Compact Overhead Tags & Collapsible Left Live Stream Panel:**
+  - Workshop overhead tags show only `<name> · <1-word status>` (`coding`, `auditing`, `testing`, `researching`, `planning`, `delegating`, `ready`, `stuck`) with idle bots quiet on the Waiting Couch (`<= 6` visible non-selected pills + `+N more`).
+  - Click any bot sprite or the **Stream** toolbar button to expand the collapsible left Live Stream panel (stacked automatically below `< 640px`), backed by a `25`-entry FIFO redacted `stage_log` ring buffer in `.bcb/bot-ledger.json`.
+- **Automatic Waiting Couch Return & Summon Single-Flight Lock:**
+  - Confirming **Apply**, **Draft PR**, **Ask to Revise**, or **Dismiss** automatically returns the owning bot from `ready` -> `idle` under lock once `0` pending proposals remain for that bot (without interrupting a bot already working on another task).
+  - Read-only pipeline bots (`researcher`, `planner`, `auditor`, `tester`) with `0` pending proposals decay cleanly from `ready` -> `idle` after `60 s` while preserving their `stage_log` stream history.
+  - Clicking **Run / Summon** from Workshop opens inline inside Workshop (no Fleet redirect), immediately activates optimistic `booting` (`Working...`) locking duplicate clicks for `90 s` or until server `stage_updated_at` advances, and offers **Copy Summon Prompt** in Global Sidebar views.
+- **Shared-Worktree Sprint Pipeline (`bcb sprint`) & Quarantine Recovery:**
+  - Coordinate multi-bot agile loops cleanly via `.bcb/sprint.json`:
+    - `bcb sprint init <sprint-id> --repo . --goal "<goal>" --max-loops 3 --json`
+    - `bcb sprint attach-worktree <sprint-id> --repo . --worktree "<wt>" --owner builder --json`
+    - `bcb sprint handoff <sprint-id> --repo . --phase AUDIT --to auditor --note "<msg>" --json`
+    - `bcb sprint status --repo . --json` and `bcb sprint complete|abort <sprint-id> --repo . --json`
+  - Pass `--keep-worktree-on-quarantine` to `bcb submit` when iterating interactively so Gate 2B `Q < threshold` (`exit 3`) preserves the worktree & branch alongside an actionable recovery hint.
+  - `bcb status --repo . --json` merges `.bots/*.md` discovery cleanly with `.bcb/bot-ledger.json` and surfaces active `sprint_state`.

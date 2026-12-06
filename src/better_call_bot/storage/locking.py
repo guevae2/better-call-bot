@@ -78,6 +78,8 @@ class AtomicFileLock:
                 f"Timed out after {self.timeout_seconds:.2f}s waiting for thread lock {self.lock_path}"
             )
         try:
+            if self.lock_path.parent.is_symlink():
+                raise LockError(f"Refusing to create lock inside symlinked directory '{self.lock_path.parent}'.")
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(self.lock_path, flags, 0o600)
@@ -220,7 +222,7 @@ def read_json_locked(
     """Read JSON from `path` under `AtomicFileLock`, returning `default` if missing."""
     target = Path(path)
     with AtomicFileLock(target, timeout_seconds=timeout_seconds):
-        if target.is_symlink():
+        if target.is_symlink() or target.parent.is_symlink():
             raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if not target.exists():
             return default() if callable(default) else default
@@ -243,7 +245,7 @@ def update_json_locked(
     """Atomically read-modify-write JSON state at `path` under `AtomicFileLock`."""
     target = Path(path)
     with AtomicFileLock(target, timeout_seconds=timeout_seconds):
-        if target.is_symlink():
+        if target.is_symlink() or target.parent.is_symlink():
             raise LockError(f"Refusing to follow symlink JSON path '{target}'.")
         if target.exists():
             try:

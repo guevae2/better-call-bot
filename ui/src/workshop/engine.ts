@@ -255,6 +255,7 @@ export class WorkshopEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.visible = false;
     this.stopLoop();
   }
 

@@ -6,6 +6,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -15,17 +16,38 @@ import tempfile
 import time
 import tomllib
 
-from better_call_bot.linter import LintError, validate_artifact
+from better_call_bot.linter import LintError, redact_secrets, validate_artifact
 from better_call_bot.storage.locking import noninteractive_env, run_noninteractive_subprocess
 
-_PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed\b")
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"^(?:=+.*\b(?:\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)).*=+|"
+    r"\d+\s+(?:passed|failed|errors?)(?:,\s*\d+\s+\w+)*\s+in\s+\d+(?:\.\d+)?s(?:\s*\([^)]+\))?)\s*$",
+    re.M,
+)
+_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
 _UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
-_PYTEST_FAILED_RE = re.compile(r"(\d+)\s+failed\b")
-_PYTEST_ERROR_RE = re.compile(r"(\d+)\s+errors?\b")
+_UNITTEST_FAILED_RE = re.compile(r"^FAILED\s*\(([^)]+)\)", re.M)
+_PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+failed\b")
+_PYTEST_ERROR_RE = re.compile(r"\b(\d+)\s+errors?\b")
 _PYTEST_FAILED_TEST_RE = re.compile(r"^(?:FAILED|ERROR)\s+([^\s]+)", re.M)
 _ERROR_CLASS_RE = re.compile(
     r"^E\s+([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure|Warning|Exit))\b",
     re.M,
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_NODE_PASS_RE = re.compile(r"^(?:ℹ|#)\s*pass\s+(\d+)\b", re.M)
+_NODE_FAIL_RE = re.compile(r"^(?:ℹ|#)\s*fail\s+(\d+)\b", re.M)
+_NODE_CANCELLED_RE = re.compile(r"^(?:ℹ|#)\s*cancelled\s+(\d+)\b", re.M)
+_NODE_FAILED_TEST_RE = re.compile(r"^\s*✖\s+([^\n(]+)", re.M)
+_TAP_NOT_OK_RE = re.compile(r"^not ok\s+\d+\s*-?\s*([^\n]+)", re.M)
+_NODE_ERR_CLASS_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))\s*(?:\[ERR_[A-Z0-9_]+\])?:",
+    re.M,
+)
+_JS_UNSAFE_TEST_RE = re.compile(
+    r"\b(?:process\.exit|process\.kill|process\.abort|child_process|eval\s*\(|new\s+Function\b|"
+    r"Object\.defineProperty\s*\(\s*process\b|assert\.\w+\s*=)",
+    re.I,
 )
 _BASE_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
@@ -82,36 +104,126 @@ def _last_match(pattern: re.Pattern[str], text: str) -> re.Match[str] | None:
 
 
 def parse_pytest_output(stdout: str, stderr: str = "") -> tuple[int, int, str | None, str | None]:
-    """Extract `(passed_count, failed_count, primary_test_id, error_class)` from pytest output."""
-    combined = f"{stdout}\n{stderr}"
-    passed_m = _last_match(_PYTEST_PASSED_RE, combined)
-    failed_m = _last_match(_PYTEST_FAILED_RE, combined)
-    err_m = _last_match(_PYTEST_ERROR_RE, combined)
-
-    passed_count = int(passed_m.group(1)) if passed_m else 0
-    failed_count = (int(failed_m.group(1)) if failed_m else 0) + (int(err_m.group(1)) if err_m else 0)
-    if passed_count == 0 and failed_count == 0:
-        unittest_m = _last_match(_UNITTEST_RAN_RE, combined)
-        if unittest_m and re.search(r"^OK\b", combined, re.M):
-            passed_count = int(unittest_m.group(1))
+    """Extract `(passed_count, failed_count, primary_test_id, error_class)` from pytest, unittest, or Node/TAP output."""
+    combined = _ANSI_ESCAPE_RE.sub("", f"{stdout}\n{stderr}")
+    pytest_summary_m = _last_match(_PYTEST_SUMMARY_LINE_RE, combined)
+    if pytest_summary_m:
+        summary_line = pytest_summary_m.group(0)
+        passed_m = _last_match(_PYTEST_PASSED_RE, summary_line)
+        failed_m = _last_match(_PYTEST_FAILED_RE, summary_line)
+        err_m = _last_match(_PYTEST_ERROR_RE, summary_line)
+        passed_count = int(passed_m.group(1)) if passed_m else 0
+        failed_count = (int(failed_m.group(1)) if failed_m else 0) + (int(err_m.group(1)) if err_m else 0)
+    else:
+        node_pass_m = _last_match(_NODE_PASS_RE, combined)
+        node_fail_m = _last_match(_NODE_FAIL_RE, combined)
+        node_cancel_m = _last_match(_NODE_CANCELLED_RE, combined)
+        if node_pass_m or node_fail_m or node_cancel_m:
+            passed_count = int(node_pass_m.group(1)) if node_pass_m else 0
+            failed_count = (
+                (int(node_fail_m.group(1)) if node_fail_m else 0)
+                + (int(node_cancel_m.group(1)) if node_cancel_m else 0)
+            )
+        else:
+            unittest_m = _last_match(_UNITTEST_RAN_RE, combined)
+            unittest_fail_m = _last_match(_UNITTEST_FAILED_RE, combined)
+            if unittest_m and unittest_fail_m:
+                detail = unittest_fail_m.group(1)
+                f_m = re.search(r"failures=(\d+)", detail)
+                e_m = re.search(r"errors=(\d+)", detail)
+                failed_count = (int(f_m.group(1)) if f_m else 0) + (int(e_m.group(1)) if e_m else 0)
+                passed_count = max(0, int(unittest_m.group(1)) - failed_count)
+            elif unittest_m and re.search(r"^OK\b", combined, re.M):
+                passed_count = int(unittest_m.group(1))
+                failed_count = 0
+            else:
+                passed_m = _last_match(_PYTEST_PASSED_RE, combined)
+                failed_m = _last_match(_PYTEST_FAILED_RE, combined)
+                err_m = _last_match(_PYTEST_ERROR_RE, combined)
+                passed_count = int(passed_m.group(1)) if passed_m else 0
+                failed_count = (int(failed_m.group(1)) if failed_m else 0) + (int(err_m.group(1)) if err_m else 0)
 
     test_id_m = _PYTEST_FAILED_TEST_RE.search(combined)
     primary_test_id = test_id_m.group(1) if test_id_m else None
+    if primary_test_id is None:
+        for node_m in _NODE_FAILED_TEST_RE.finditer(combined):
+            cand = node_m.group(1).strip().rstrip(":")
+            if cand and cand.lower() != "failing tests":
+                primary_test_id = cand
+                break
+    if primary_test_id is None:
+        tap_m = _TAP_NOT_OK_RE.search(combined)
+        if tap_m:
+            primary_test_id = tap_m.group(1).strip() or None
 
     err_class_m = _ERROR_CLASS_RE.search(combined)
     error_class = err_class_m.group(1) if err_class_m else None
     if error_class is None and re.search(r"^E\s+assert\b", combined, re.M):
         error_class = "AssertionError"
+    if error_class is None:
+        node_err_m = _NODE_ERR_CLASS_RE.search(combined)
+        if node_err_m:
+            error_class = node_err_m.group(1)
     return passed_count, failed_count, primary_test_id, error_class
 
 
 _TEST_EXTENSIONS = frozenset(
     {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".rb"}
 )
+_JS_TS_EXTENSIONS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
 _TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
 _TEST_CONFIG_NAMES = frozenset(
-    {"conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg"}
+    {
+        "conftest.py",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+        "setup.cfg",
+        "jest.config.js",
+        "jest.config.cjs",
+        "jest.config.mjs",
+        "jest.config.ts",
+        "jest.config.json",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "tsconfig.json",
+    }
 )
+
+
+_PACKAGE_JSON_TEST_KEYS = (
+    "scripts",
+    "jest",
+    "vitest",
+    "mocha",
+    "ava",
+    "tap",
+    "nyc",
+    "c8",
+    "type",
+    "imports",
+    "exports",
+)
+
+
+def _extract_package_json_scripts_hash(text: str) -> str:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    if not isinstance(parsed, dict):
+        return hashlib.sha256(json.dumps(parsed, sort_keys=True).encode("utf-8")).hexdigest()
+    subset = {k: parsed[k] for k in _PACKAGE_JSON_TEST_KEYS if k in parsed}
+    payload = json.dumps(subset, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_safe_new_js_test_file(text: str) -> bool:
+    return _JS_UNSAFE_TEST_RE.search(text) is None
 _IGNORED_TEST_SCAN_DIRS = frozenset(
     {"__pycache__", "node_modules", ".venv", "venv", "target", "dist", "build", ".git", ".bcb"}
 )
@@ -319,7 +431,7 @@ def _is_named_test_file(rel: PurePosixPath) -> bool:
 
 def _is_test_tree_file(rel: PurePosixPath) -> bool:
     name_lower = rel.name.lower()
-    if name_lower in _TEST_CONFIG_NAMES or name_lower == "pyproject.toml":
+    if name_lower in _TEST_CONFIG_NAMES or name_lower in ("pyproject.toml", "package.json"):
         return True
     if _is_named_test_file(rel):
         return True
@@ -563,6 +675,10 @@ def verify_test_immutability(
                 wt_text = wt_path.read_bytes().decode("utf-8", errors="replace")
                 if _extract_pyproject_pytest_hash(wt_text) != _extract_pyproject_pytest_hash(""):
                     mutations.append(f"added_test_config:{rel.as_posix()}")
+            elif rel.name.lower() == "package.json":
+                wt_text = wt_path.read_bytes().decode("utf-8", errors="replace")
+                if _extract_package_json_scripts_hash(wt_text) != _extract_package_json_scripts_hash("{}"):
+                    mutations.append(f"added_test_config:{rel.as_posix()}")
             elif rel.name.lower() in _TEST_CONFIG_NAMES:
                 mutations.append(f"added_test_config:{rel.as_posix()}")
             elif not _is_named_test_file(rel):
@@ -574,6 +690,14 @@ def verify_test_immutability(
                     mutations.append(f"unsafe_added_test_file:{rel.as_posix()}")
                     continue
                 if not _is_safe_new_python_test_file(wt_text):
+                    mutations.append(f"unsafe_added_test_file:{rel.as_posix()}")
+            elif rel.suffix.lower() in _JS_TS_EXTENSIONS:
+                try:
+                    wt_text = wt_path.read_bytes().decode("utf-8")
+                except UnicodeDecodeError:
+                    mutations.append(f"unsafe_added_test_file:{rel.as_posix()}")
+                    continue
+                if not _is_safe_new_js_test_file(wt_text):
                     mutations.append(f"unsafe_added_test_file:{rel.as_posix()}")
 
     for rel, base_file in sorted(base_files.items()):
@@ -599,6 +723,13 @@ def verify_test_immutability(
 
         if name_lower == "pyproject.toml":
             if _extract_pyproject_pytest_hash(base_bytes.decode("utf-8", errors="replace")) != _extract_pyproject_pytest_hash(
+                wt_bytes.decode("utf-8", errors="replace")
+            ):
+                mutations.append(f"modified_test_config:{rel.as_posix()}")
+            continue
+
+        if name_lower == "package.json":
+            if _extract_package_json_scripts_hash(base_bytes.decode("utf-8", errors="replace")) != _extract_package_json_scripts_hash(
                 wt_bytes.decode("utf-8", errors="replace")
             ):
                 mutations.append(f"modified_test_config:{rel.as_posix()}")
@@ -673,14 +804,7 @@ def verify_test_immutability(
                                         f"unsafe_added_test_fn:{rel.as_posix()}::{cls_name}.{item.name}"
                                     )
         elif _is_named_test_file(rel):
-            try:
-                base_lines = _normalized_non_py_lines(base_bytes.decode("utf-8"))
-                wt_lines = _normalized_non_py_lines(wt_bytes.decode("utf-8"))
-            except UnicodeDecodeError:
-                if hashlib.sha256(base_bytes).hexdigest() != hashlib.sha256(wt_bytes).hexdigest():
-                    mutations.append(f"modified_assertions:{rel.as_posix()}")
-                continue
-            if wt_lines[: len(base_lines)] != base_lines:
+            if hashlib.sha256(base_bytes).hexdigest() != hashlib.sha256(wt_bytes).hexdigest():
                 mutations.append(f"modified_assertions:{rel.as_posix()}")
         else:
             if hashlib.sha256(base_bytes).hexdigest() != hashlib.sha256(wt_bytes).hexdigest():
@@ -806,8 +930,28 @@ def _run_r2g_base_check(
             base_dir,
             tmp_base,
             symlinks=True,
-            ignore=shutil.ignore_patterns(".bcb", ".bot-proposals"),
+            ignore=shutil.ignore_patterns(
+                ".bcb",
+                ".bot-proposals",
+                ".git",
+                "node_modules",
+                ".venv",
+                "venv",
+                "target",
+                "dist",
+                "build",
+                "__pycache__",
+            ),
         )
+        # Zero-copy symlink dependency directories so JS/TS or venv R2G base checks do not false-fail on missing deps.
+        for dep_name in ("node_modules", ".venv", "venv"):
+            src_dep = base_dir / dep_name
+            dst_dep = tmp_base / dep_name
+            if src_dep.is_dir() and not src_dep.is_symlink() and not dst_dep.exists():
+                try:
+                    dst_dep.symlink_to(src_dep, target_is_directory=True)
+                except OSError:
+                    pass
         tmp_base_real = Path(os.path.realpath(tmp_base))
         for rel_file in overlay_files:
             if _has_symlink_ancestor_or_escape(tmp_base_real, rel_file):
@@ -886,9 +1030,13 @@ def verify_red_to_green(
         )
         if patched_proc.returncode != 0:
             return False
-        if any("pytest" in str(tok).lower() for tok in test_command):
-            passed_p, _, _, _ = parse_pytest_output(patched_proc.stdout, patched_proc.stderr)
-            if passed_p <= 0:
+        if any(
+            "pytest" in str(tok).lower()
+            or Path(str(tok)).name.lower() in ("node", "node.exe", "npm", "npx")
+            for tok in test_command
+        ):
+            passed_p, failed_p, _, _ = parse_pytest_output(patched_proc.stdout, patched_proc.stderr)
+            if passed_p <= 0 or failed_p > 0:
                 return False
         return True
     except (OSError, subprocess.TimeoutExpired):
@@ -975,6 +1123,30 @@ def run_oracle(
             error_class = error_class or "TestImmutabilityViolation"
             reasons.append(f"test_immutability_violation:{','.join(mutated_tests)}")
 
+    if not tests_immutable:
+        # Fail closed BEFORE running untrusted lint/test subprocesses inside a mutated test tree (G4).
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        return OracleResult(
+            s_test=0,
+            passed=False,
+            exit_code=1,
+            test_command=cmd_tuple,
+            passed_count=0,
+            failed_count=0,
+            duration_ms=duration_ms,
+            red_to_green_verified=False,
+            secret_scan_clean=secret_scan_clean,
+            deleted_files_count=deleted_count,
+            tests_immutable=False,
+            lint_clean=False,
+            failure_reasons=tuple(redact_secrets(r) for r in reasons),
+            mutated_tests=mutated_tests,
+            failed_step=failed_step or "test_immutability",
+            primary_test_id="suite",
+            error_class=error_class or "TestImmutabilityViolation",
+            stderr_excerpt=redact_secrets(f"G4 test immutability violation: {', '.join(mutated_tests)}")[:2000],
+        )
+
     if lint_command:
         try:
             lint_proc = subprocess.run(
@@ -995,7 +1167,7 @@ def run_oracle(
                 failed_step = failed_step or "lint_command"
                 error_class = error_class or "LintCommandFailed"
                 reasons.append(f"lint_command_exit_{lint_proc.returncode}")
-                stderr_excerpt = (lint_proc.stderr or lint_proc.stdout)[-2000:]
+                stderr_excerpt = redact_secrets((lint_proc.stderr or lint_proc.stdout)[-2000:])
         except subprocess.TimeoutExpired:
             lint_clean = False
             failed_step = failed_step or "lint_command"
@@ -1005,8 +1177,8 @@ def run_oracle(
             lint_clean = False
             failed_step = failed_step or "lint_command"
             error_class = error_class or type(exc).__name__
-            reasons.append(f"lint_command_os_error:{exc}")
-            stderr_excerpt = str(exc)[-2000:]
+            reasons.append(redact_secrets(f"lint_command_os_error:{exc}"))
+            stderr_excerpt = redact_secrets(str(exc)[-2000:])
 
     passed_count = 0
     failed_count = 0
@@ -1039,29 +1211,29 @@ def run_oracle(
             if exit_code != 0:
                 failed_step = failed_step or "test_command"
                 primary_test_id = parsed_test_id or "suite"
-                error_class = parsed_err_class or f"ExitCode{exit_code}"
+                error_class = error_class or parsed_err_class or f"ExitCode{exit_code}"
                 reasons.append(f"test_command_exit_{exit_code}")
-                stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
+                stderr_excerpt = redact_secrets(f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:])
             elif passed_count == 0:
                 failed_step = failed_step or "test_command"
                 primary_test_id = "suite"
                 error_class = error_class or "ZeroTestsPassed"
                 reasons.append("zero_tests_passed")
-                stderr_excerpt = f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:]
+                stderr_excerpt = redact_secrets(f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:])
         except subprocess.TimeoutExpired:
             exit_code = 124
             failed_step = failed_step or "test_command"
             primary_test_id = "suite"
-            error_class = "TimeoutExpired"
+            error_class = error_class or "TimeoutExpired"
             reasons.append("test_command_timeout")
             stderr_excerpt = "test_command_timeout"
         except OSError as exc:
             exit_code = 127
             failed_step = failed_step or "test_command"
             primary_test_id = "suite"
-            error_class = type(exc).__name__
-            reasons.append(f"test_command_os_error:{exc}")
-            stderr_excerpt = str(exc)[-2000:]
+            error_class = error_class or type(exc).__name__
+            reasons.append(redact_secrets(f"test_command_os_error:{exc}"))
+            stderr_excerpt = redact_secrets(str(exc)[-2000:])
 
     red_to_green_verified = False
     if base_worktree_for_r2g is not None and regression_tests:

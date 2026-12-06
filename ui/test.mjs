@@ -562,13 +562,22 @@ test("cycle1 ui guards: extractToolPayload isError, parseCmd, prototype keys, an
 });
 
 test("cycle2 ui guards: 16-slot geometry across all stations, workshop_theme isError fallback, and jitless order", async () => {
-  // 1. All 7 stations keep >= 6.5px screen separation for idx=0..15 and outer ring avoids island cove
+  // 1. All 7 stations keep >= 6.5px screen separation for idx=0..15, avoid island cove, and keep >= 1.05 tile clearance from every other station prop
   for (const st of STATIONS) {
     const pts = Array.from({ length: 16 }, (_, idx) => computeSlotPosition(st.id, idx, Math.floor(idx / 8)));
     let minDist = Infinity;
     for (let i = 0; i < 16; i++) {
       if (i >= 8) {
         assert.ok(!(pts[i].gx > 5.35 && pts[i].gy > 5.35), `${st.id} slot ${i} entered island water cove`);
+        for (const other of STATIONS) {
+          if (other.id === st.id) continue;
+          const op = getPropDrawCoords(other);
+          const distOther = Math.hypot(pts[i].gx - op.gx, pts[i].gy - op.gy);
+          assert.ok(
+            distOther >= 1.05,
+            `${st.id} slot ${i} drifted onto ${other.id} prop (dist=${distOther.toFixed(2)})`,
+          );
+        }
       }
       const a = gridToScreen(pts[i].gx, pts[i].gy);
       for (let j = i + 1; j < 16; j++) {
@@ -646,4 +655,115 @@ test("cycle2 ui guards: 16-slot geometry across all stations, workshop_theme isE
   ]);
   assert.equal(eng.currentRafId, null);
   assert.equal(scheduledAfterDispose, 1);
+});
+
+test("FR-P9-06..11: IDE swarm polling, header focus guard, workspace switcher, init_repo, and toggle redirect", () => {
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
+  const ctrlSrc = fs.readFileSync(path.resolve(__dirname, "./src/workshop/controller.ts"), "utf-8");
+
+  assert.match(appSrc, /const POLL_ACTIVE_MS = 2500;/);
+  assert.match(appSrc, /const POLL_IDLE_MS = 6000;/);
+  assert.match(appSrc, /bootFollowedSavedRepo/);
+  assert.match(appSrc, /header:repo-switcher/);
+  assert.match(appSrc, /__open_path__/);
+  assert.match(appSrc, /headerBar\.contains\(document\.activeElement\)/);
+  assert.match(appSrc, /bot\.manifest_enabled === false/);
+  assert.match(appSrc, /handlePreviewInitRepo/);
+  assert.match(appSrc, /bcb stage/);
+  assert.match(appSrc, /bcb worktree/);
+  assert.match(appSrc, /bcb submit/);
+  assert.match(appSrc, /summonedThreads/);
+  assert.match(ctrlSrc, /stage_note/);
+
+  const workshopDir = path.resolve(__dirname, "./src/workshop");
+  for (const name of fs.readdirSync(workshopDir)) {
+    const content = fs.readFileSync(path.join(workshopDir, name), "utf-8");
+    assert.ok(!/https?:\/\//i.test(content), `Forbidden URL in workshop/${name}`);
+  }
+});
+
+test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream panel, inline Workshop Summon, and sprint strip", async () => {
+  const { formatCompactBotStatus, MAX_VISIBLE_CALLOUTS } = await import("./src/workshop/controller.ts");
+  assert.equal(MAX_VISIBLE_CALLOUTS, 6);
+  assert.equal(formatCompactBotStatus("worktree", "custom", "idle", "builder", false), "coding");
+  assert.equal(formatCompactBotStatus("pulling_inbox", "project_researcher", "idle", "researcher", false), "researching");
+  assert.equal(formatCompactBotStatus("pulling_inbox", "custom", "idle", "planner", false), "planning");
+  assert.equal(formatCompactBotStatus("running_tests", "custom", "idle", "auditor", false), "auditing");
+  assert.equal(formatCompactBotStatus("running_tests", "custom", "idle", "tester", false), "testing");
+  assert.equal(formatCompactBotStatus("pulling_inbox", "custom", "idle", "project-manager", false), "delegating");
+  assert.equal(formatCompactBotStatus("idle", "bug_hunter", "idle", "bug-hunter", true), "booting");
+  assert.equal(formatCompactBotStatus("idle", "bug_hunter", "STUCK", "bug-hunter", false), "stuck");
+  assert.equal(formatCompactBotStatus("idle", "bug_hunter", "idle", "bug-hunter", false), "idle");
+
+  // Verify Phase 11 markers & security compliance in app.ts + controller.ts + styles.css
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
+  const ctrlSrc = fs.readFileSync(path.resolve(__dirname, "./src/workshop/controller.ts"), "utf-8");
+  const cssSrc = fs.readFileSync(path.resolve(__dirname, "./src/styles.css"), "utf-8");
+
+  assert.match(appSrc, /OPTIMISTIC_BOOT_TTL_MS/);
+  assert.match(appSrc, /applyOptimisticSummonOverlay/);
+  assert.match(appSrc, /Copy Summon Prompt/);
+  assert.match(appSrc, /renderSprintStrip/);
+  assert.match(appSrc, /bcb-sprint-slot/);
+  assert.match(appSrc, /version: "1\.6\.0"/);
+  // Workshop onRunBot must NOT kick user to Fleet tab
+  const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
+  assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
+
+  assert.match(ctrlSrc, /bcb-workshop-stream/);
+  assert.match(ctrlSrc, /bcb-workshop-callout-more/);
+  assert.match(ctrlSrc, /setStreamPanelOpen/);
+  assert.match(appSrc, /bcb-notice-slot/);
+  assert.match(cssSrc, /max-width:\s*148px/);
+  assert.match(cssSrc, /@media\(max-width:639px\)/);
+  assert.ok(
+    cssSrc.indexOf("@media(max-width:639px)") > cssSrc.indexOf(".bcb-workshop-stream {"),
+    "@media(max-width:639px) must come AFTER .bcb-workshop-stream base rule",
+  );
+
+  // Direct runtime test of applyOptimisticSummonOverlay (ready retention, stage_updated_at advance, 90s expiry)
+  const { applyOptimisticSummonOverlay, OPTIMISTIC_BOOT_TTL_MS } = await import("./src/optimistic.ts");
+  assert.equal(OPTIMISTIC_BOOT_TTL_MS, 90_000);
+  const t0 = 1_700_000_000_000;
+  const readyBot = {
+    bot_key: "demo::builder",
+    name: "builder",
+    role: "custom",
+    mode: "semi",
+    enabled: true,
+    status: "ok",
+    stage: "ready",
+    stage_updated_at: "2026-12-06T07:00:00Z",
+    runs_today: 1,
+    proposals_today: 1,
+    last_run_at: "2026-12-06T07:00:00Z",
+    last_proposal_id: "p1",
+    consecutive_failures: 0,
+  };
+  const bootMap = {
+    "demo::builder": { startedAtMs: t0, prevStageUpdatedAt: "2026-12-06T07:00:00Z", prevStage: "ready" },
+  };
+  // Summoning a ready bot holds booting overlay until backend updates stage_updated_at or enters active stage
+  const r1 = applyOptimisticSummonOverlay([readyBot], bootMap, t0 + 5_000);
+  assert.equal(r1.activeBootKeys.has("demo::builder"), true);
+  assert.equal(r1.bots[0].stage, "pulling_inbox");
+  assert.equal(r1.expiredKeys.length, 0);
+  // Once stage_updated_at advances, overlay clears
+  const r2 = applyOptimisticSummonOverlay(
+    [{ ...readyBot, stage: "worktree", stage_updated_at: "2026-12-06T07:00:10Z" }],
+    bootMap,
+    t0 + 10_000,
+  );
+  assert.equal(r2.activeBootKeys.has("demo::builder"), false);
+  assert.equal(r2.bots[0].stage, "worktree");
+  // After 90s with no backend advance, expiredKeys fires
+  const r3 = applyOptimisticSummonOverlay([readyBot], bootMap, t0 + OPTIMISTIC_BOOT_TTL_MS + 1);
+  assert.equal(r3.activeBootKeys.has("demo::builder"), false);
+  assert.deepEqual(r3.expiredKeys, ["demo::builder"]);
+
+  // Zero forbidden DOM APIs
+  for (const rel of ["./src/app.ts", "./src/optimistic.ts", "./src/workshop/controller.ts", "./src/types.ts"]) {
+    const src = fs.readFileSync(path.resolve(__dirname, rel), "utf-8");
+    assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(src), false, `Forbidden API in ${rel}`);
+  }
 });

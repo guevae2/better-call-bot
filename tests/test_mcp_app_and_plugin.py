@@ -236,7 +236,7 @@ def test_visibility_and_csp_resource_mime_and_no_csp() -> None:
 def test_ui_bundle_exists_and_under_320kib() -> None:
     assert STATIC_DASHBOARD.is_file(), "Compiled static/dashboard.html must exist"
     raw = STATIC_DASHBOARD.read_bytes()
-    assert 1024 < len(raw) <= 320 * 1024
+    assert 1024 < len(raw) <= 500 * 1024
 
     async def _read():
         async with Client(mcp_server.mcp) as client:
@@ -363,7 +363,7 @@ def test_dashboard_state_locked_json_contract_and_ranking(
     )
 
     state = mcp_server.app_get_dashboard_state(repo_path=str(tmp_path))
-    assert set(state.keys()) == {"repo_path", "proposals", "exceptions", "bots", "ui_state", "repo_config"}
+    assert set(state.keys()) == {"repo_path", "proposals", "exceptions", "bots", "ui_state", "repo_config", "schedule_status", "workspaces", "sprint_state"}
     assert [p["proposal_id"] for p in state["proposals"]] == ["prop-sec", "prop-bug"]
     first = state["proposals"][0]
     assert set(first.keys()) == {

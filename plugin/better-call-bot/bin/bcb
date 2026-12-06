@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_real() {
+  local target="$1"
+  local dir=""
+  while [[ -L "${target}" ]]; do
+    dir="$(cd -P "$(dirname -- "${target}")" 2>/dev/null && pwd || true)"
+    [[ -z "${dir}" ]] && break
+    target="$(readlink "${target}")"
+    [[ "${target}" != /* ]] && target="${dir}/${target}"
+  done
+  dir="$(cd -P "$(dirname -- "${target}")" 2>/dev/null && pwd || true)"
+  if [[ -n "${dir}" ]]; then
+    printf '%s/%s\n' "${dir}" "$(basename -- "${target}")"
+  else
+    printf '%s\n' "${target}"
+  fi
+}
+
+SELF_REAL="$(resolve_real "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname -- "${SELF_REAL}")"
+PLUGIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd -P "${PLUGIN_DIR}/../.." && pwd)"
+
+if [[ -x "${REPO_ROOT}/.venv/bin/bcb" ]]; then
+  exec "${REPO_ROOT}/.venv/bin/bcb" "$@"
+fi
+
+if [[ -f "${REPO_ROOT}/pyproject.toml" ]] && grep -Eq '^name[[:space:]]*=[[:space:]]*"better-call-bot"' "${REPO_ROOT}/pyproject.toml" && command -v uv >/dev/null 2>&1; then
+  exec uv run --project "${REPO_ROOT}" bcb "$@"
+fi
+
+if [[ -z "${_BCB_WRAPPER_GUARD:-}" ]]; then
+  while IFS= read -r CAND; do
+    [[ -z "${CAND}" ]] && continue
+    CAND_REAL="$(resolve_real "${CAND}")"
+    if [[ "${CAND_REAL}" != "${SELF_REAL}" ]] && [[ -x "${CAND}" ]]; then
+      export _BCB_WRAPPER_GUARD=1
+      exec "${CAND}" "$@"
+    fi
+  done < <(type -aP bcb 2>/dev/null || true)
+fi
+
+exec python3 -m better_call_bot.cli "$@"

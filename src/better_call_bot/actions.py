@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from datetime import datetime, timedelta, timezone
 import difflib
@@ -14,11 +15,21 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 from typing import Any, Literal
 import yaml
 
-from better_call_bot import scheduler
+from better_call_bot import dispatcher, scheduler, sprint
+from better_call_bot.action_gate import (
+    ActionVerdict,
+    ActionVerdictError,
+    _compute_verdict_hmac,
+    compute_verdict_sha256,
+    evaluate_action_verdict,
+)
+from better_call_bot.adapters import resolve_adapter
 from better_call_bot.gates import stop_policy
 from better_call_bot.gates.judge import ROLE_CRITICALITY
 from better_call_bot.linter import (
@@ -42,16 +53,29 @@ from better_call_bot.spec import (
     GateThresholds,
     RepoConfig,
     ResourceLimits,
+    detect_default_test_command,
     load_bot_spec,
     load_repo_config,
     validate_backend_config,
+    validate_model_id,
+    validate_watch_glob,
 )
 from better_call_bot.storage import bundler, locking, worktree
 
 APPROVAL_TTL_SECONDS = 300
 MAX_NOTE_BYTES = 8192
 VALID_ACTIONS = frozenset(
-    {"apply", "draft_pr", "revise", "dismiss", "upsert_bot", "update_repo_config"}
+    {
+        "apply",
+        "draft_pr",
+        "revise",
+        "dismiss",
+        "upsert_bot",
+        "update_repo_config",
+        "queue_task",
+        "clear_stuck",
+        "init_repo",
+    }
 )
 VALID_TABS = frozenset({"morning_review", "fleet", "workshop", "history"})
 VALID_WORKSHOP_THEMES = frozenset({"studio", "skyship", "island", "cyber"})
@@ -63,17 +87,55 @@ ALLOWED_UPSERT_BOT_KEYS = frozenset(
         "llm_backend",
         "llm_endpoint",
         "model_tier",
+        "model_name",
         "goal",
         "instructions",
         "trigger_type",
         "cron",
+        "watch_globs",
         "cooldown_seconds",
         "enabled",
         "create_only",
     }
 )
 ALLOWED_REPO_CONFIG_KEYS = frozenset(
-    {"default_mode", "min_oracle_score", "test_command", "lint_command"}
+    {"default_mode", "min_oracle_score", "test_command", "lint_command", "model_tier_map"}
+)
+ALLOWED_QUEUE_TASK_KEYS = frozenset({"bot_name", "goal", "body", "target_files", "run_now"})
+ALLOWED_CLEAR_STUCK_KEYS = frozenset({"bot_key"})
+ALLOWED_INIT_REPO_KEYS = frozenset({"include_starter_bots", "test_command"})
+MAX_RECENT_REPOS = 20
+_STAGE_FRESHNESS_SECONDS = 300.0
+_READONLY_READY_TTL_SECONDS = 60.0
+_STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
+    {
+        "name": "bug-hunter",
+        "role": "bug_hunter",
+        "model_tier": "tier_2_balanced",
+        "goal": "Investigate failing tests or reproducible crashes and stage minimal verified fix proposals without altering tests.",
+        "instructions": "Work only inside an isolated BCB worktree, never modify existing test files or main directly, and prove fixes with the Gate 2A oracle.",
+    },
+    {
+        "name": "security-hunter",
+        "role": "security_hunter",
+        "model_tier": "tier_3_deep",
+        "goal": "Audit code paths and dependency manifests for security vulnerabilities, XSS, secret exposure, or unsafe deserialization.",
+        "instructions": "Inspect input/output boundaries carefully, keep patches minimal and strictly verified inside an isolated worktree.",
+    },
+    {
+        "name": "improver",
+        "role": "recursive_improver",
+        "model_tier": "tier_1_local",
+        "goal": "Identify measurable performance or code-quality improvements while skipping cosmetic-only diffs.",
+        "instructions": "Target real algorithmic, allocation, or maintainability bottlenecks and stage verified minimal worktree patches.",
+    },
+    {
+        "name": "researcher",
+        "role": "project_researcher",
+        "model_tier": "tier_2_balanced",
+        "goal": "Synthesize read-only technical digests and architecture notes for Morning Review without modifying repository files.",
+        "instructions": "Operate strictly read-only. Never mutate repository files; publish concise verified digests for Morning Review.",
+    },
 )
 _CMD_SHELL_META_RE = re.compile(r"[;|&$`<>()!\n\r\t\x00\u0085\u2028\u2029]")
 _DEFAULT_READONLY_TOOLS = (
@@ -375,8 +437,14 @@ def load_ui_state(*, ui_state_path: str | Path | None = None) -> dict[str, Any]:
     if not isinstance(active_tab, str) or active_tab not in VALID_TABS:
         active_tab = "morning_review"
     selected_repo = raw.get("selected_repo")
-    if selected_repo is not None and (not isinstance(selected_repo, str) or not selected_repo.strip()):
-        selected_repo = None
+    if selected_repo is not None:
+        if not isinstance(selected_repo, str) or not selected_repo.strip():
+            selected_repo = None
+        else:
+            try:
+                selected_repo = str(resolve_safe_repo_path(selected_repo))
+            except ActionError:
+                selected_repo = None
     expanded_id = raw.get("expanded_id")
     if expanded_id is not None and (not isinstance(expanded_id, str) or not expanded_id.strip()):
         expanded_id = None
@@ -411,10 +479,11 @@ def save_ui_state(
         raise ActionError(
             f"Invalid workshop_theme '{workshop_theme}'; expected one of {sorted(VALID_WORKSHOP_THEMES)}."
         )
+    selected_repo_real: str | None = None
     if selected_repo is not None:
         if not isinstance(selected_repo, str) or not selected_repo.strip():
             raise ActionError("Invalid selected_repo: must be a non-empty path or None.")
-        resolve_safe_repo_path(selected_repo)
+        selected_repo_real = str(resolve_safe_repo_path(selected_repo))
     if expanded_id is not None:
         if not isinstance(expanded_id, str) or not expanded_id.strip():
             raise ActionError("Invalid expanded_id: must be a non-empty proposal_id or None.")
@@ -425,7 +494,7 @@ def save_ui_state(
     if path.is_symlink():
         raise ActionError(f"Invalid ui_state_path '{path}': symlink is forbidden.")
     payload = {
-        "selected_repo": selected_repo,
+        "selected_repo": selected_repo_real if selected_repo_real is not None else selected_repo,
         "active_tab": active_tab,
         "expanded_id": expanded_id,
         "filter_role": cleaned_role,
@@ -433,7 +502,136 @@ def save_ui_state(
     }
     with locking.AtomicFileLock(path):
         locking.atomic_write_json(path, payload)
+    if selected_repo_real is not None and _is_git_repo(Path(selected_repo_real)):
+        try:
+            record_recent_repo(selected_repo_real, ui_state_path=ui_state_path)
+        except (ActionError, OSError, locking.LockError):
+            pass
     return {"saved": True}
+
+
+def _get_recent_repos_path(ui_state_path: str | Path | None = None) -> Path:
+    return _get_ui_state_path(ui_state_path).parent / "recent_repos.json"
+
+
+def load_recent_repos(*, ui_state_path: str | Path | None = None) -> list[str]:
+    """Load validated local repository paths from sibling `recent_repos.json` safely."""
+    try:
+        path = _get_recent_repos_path(ui_state_path)
+    except ActionError:
+        return []
+    if path.is_symlink() or not path.exists():
+        return []
+    try:
+        raw = locking.read_json_locked(path, default=lambda: {"version": 1, "repos": []})
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, locking.LockError):
+        return []
+    if not isinstance(raw, dict) or not isinstance(raw.get("repos"), list):
+        return []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw["repos"]:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            resolved = resolve_safe_repo_path(item)
+        except ActionError:
+            continue
+        real_str = str(resolved)
+        if real_str in seen or not (resolved.is_dir() and (resolved / ".git").exists()):
+            continue
+        seen.add(real_str)
+        cleaned.append(real_str)
+        if len(cleaned) >= MAX_RECENT_REPOS:
+            break
+    return cleaned
+
+
+def record_recent_repo(repo_path: str | Path, *, ui_state_path: str | Path | None = None) -> None:
+    """Atomically prepend `repo_path` into `recent_repos.json`, capped at `MAX_RECENT_REPOS`."""
+    resolved = resolve_safe_repo_path(repo_path)
+    if not _is_git_repo(resolved):
+        return
+    real_str = str(resolved)
+    path = _get_recent_repos_path(ui_state_path)
+    if path.is_symlink():
+        raise ActionError(f"Invalid recent_repos path '{path}': symlink is forbidden.")
+
+    def _updater(state: Any) -> dict[str, Any]:
+        existing = state.get("repos") if isinstance(state, dict) and isinstance(state.get("repos"), list) else []
+        merged: list[str] = [real_str]
+        seen = {real_str}
+        for item in existing:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            try:
+                cand_str = str(resolve_safe_repo_path(item))
+            except ActionError:
+                continue
+            if cand_str in seen or not Path(cand_str).is_dir():
+                continue
+            seen.add(cand_str)
+            merged.append(cand_str)
+            if len(merged) >= MAX_RECENT_REPOS:
+                break
+        return {"version": 1, "repos": merged}
+
+    locking.update_json_locked(path, _updater, default_factory=lambda: {"version": 1, "repos": []})
+
+
+def discover_dashboard_workspaces(
+    repo_root: Path,
+    *,
+    ui_state_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return deduplicated local git/BCB workspace entries for header switching."""
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path, source: str) -> None:
+        try:
+            real_path = resolve_safe_repo_path(candidate) if source != "active" else Path(os.path.realpath(candidate))
+        except (ActionError, OSError):
+            return
+        real_str = str(real_path)
+        if real_str in seen:
+            return
+        if source != "active" and not real_path.is_dir():
+            return
+        seen.add(real_str)
+        bots_dir = real_path / ".bots"
+        try:
+            has_bots = (
+                bots_dir.is_dir()
+                and not bots_dir.is_symlink()
+                and any(p.is_file() and not p.is_symlink() for p in bots_dir.glob("*.md"))
+            )
+        except OSError:
+            has_bots = False
+        entries.append(
+            {
+                "repo_path": real_str,
+                "name": real_path.name or real_str,
+                "source": source,
+                "has_bots": has_bots,
+            }
+        )
+
+    _add(repo_root, "active")
+
+    try:
+        from better_call_bot.adapters.base import resolve_adapter
+
+        adapter = resolve_adapter(repo_root)
+        for target in adapter.discover_workspaces():
+            _add(target.repo_path, "registered")
+    except Exception:
+        pass
+
+    for recent_path in load_recent_repos(ui_state_path=ui_state_path):
+        _add(Path(recent_path), "recent")
+
+    return entries
 
 
 def _read_contained_text(bundle_dir: Path, filename: str) -> str:
@@ -696,28 +894,36 @@ def _scan_bots_and_exceptions(
                         if isinstance(raw_task_id, str) and raw_task_id.strip()
                         else None
                     )
+                    raw_stage_note = entry.get("stage_note")
+                    stage_note: str | None = None
+                    if isinstance(raw_stage_note, str) and raw_stage_note.strip():
+                        stage_note = _redact_and_truncate(raw_stage_note, 140)
 
                     if stage in stop_policy.ACTIVE_BOT_STAGES:
                         stale_by_age = True
                         if stage_updated_at is not None:
                             try:
                                 updated_dt = stop_policy._parse_iso(stage_updated_at)
-                                stale_by_age = (now_dt - updated_dt).total_seconds() > 120.0
+                                stale_by_age = (now_dt - updated_dt).total_seconds() > _STAGE_FRESHNESS_SECONDS
                             except ValueError:
                                 stale_by_age = True
                         if not _has_active_live_lease() and stale_by_age:
                             stage = "stuck" if status == "STUCK" else "idle"
                             active_task_id = None
+                            stage_note = None
 
                     bots_by_key[str(key)] = {
                         "bot_key": str(key),
                         "enabled": enabled,
+                        "manifest_enabled": True,
                         "status": status,
                         "runs_today": runs_today,
                         "last_run_at": str(last_run) if isinstance(last_run, str) else None,
                         "stage": stage,
                         "stage_updated_at": stage_updated_at,
                         "active_task_id": active_task_id,
+                        "stage_note": stage_note,
+                        "stage_log": stop_policy.sanitize_stage_log(entry.get("stage_log")),
                     }
                     raw_sig = entry.get("last_failure_sig")
                     failure_sig_by_key[str(key)] = (
@@ -775,26 +981,34 @@ def _scan_bots_and_exceptions(
                 bots_by_key[target_key] = {
                     "bot_key": target_key,
                     "enabled": bool(spec.enabled),
+                    "manifest_enabled": bool(spec.enabled),
                     "status": "idle",
                     "runs_today": 0,
                     "last_run_at": None,
                     "stage": "idle",
                     "stage_updated_at": None,
                     "active_task_id": None,
+                    "stage_note": None,
+                    "stage_log": [],
+                    "model_name": None,
+                    "watch_globs": [],
                 }
             bots_by_key[target_key].update(
                 {
                     "enabled": bool(bots_by_key[target_key]["enabled"] and spec.enabled),
+                    "manifest_enabled": bool(spec.enabled),
                     "name": spec.name,
                     "role": spec.role,
                     "mode": spec.mode,
                     "llm_backend": spec.llm_backend,
                     "llm_endpoint": spec.llm_endpoint,
                     "model_tier": spec.model_tier,
+                    "model_name": spec.model_name,
                     "goal": spec.goal,
                     "instructions": spec.instructions,
                     "trigger_type": spec.trigger.type,
                     "cron": spec.trigger.cron,
+                    "watch_globs": list(spec.trigger.watch_globs),
                     "cooldown_seconds": spec.trigger.cooldown_seconds,
                 }
             )
@@ -877,6 +1091,20 @@ def _scan_bots_and_exceptions(
         newest_prop = matched[1] if matched is not None else None
         prop_created_dt = matched[2] if matched is not None else None
 
+        if bot.get("stage") == "ready" and matched is None:
+            stale_ready = True
+            raw_ready_ts = bot.get("stage_updated_at")
+            if isinstance(raw_ready_ts, str) and raw_ready_ts.strip():
+                try:
+                    ready_dt = stop_policy._parse_iso(raw_ready_ts)
+                    stale_ready = (now_dt - ready_dt).total_seconds() > _READONLY_READY_TTL_SECONDS
+                except ValueError:
+                    stale_ready = True
+            if stale_ready:
+                bot["stage"] = "idle"
+                bot["active_task_id"] = None
+                bot["stage_note"] = None
+
         ts_candidates: list[datetime] = []
         for raw_ts in (bot.get("stage_updated_at"), bot.get("last_run_at")):
             parsed = _parse_iso_optional(raw_ts)
@@ -924,6 +1152,7 @@ def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
         "min_oracle_score": cfg.min_oracle_score,
         "test_command": list(cfg.test_command),
         "lint_command": list(cfg.lint_command),
+        "model_tier_map": dict(cfg.model_tier_map),
     }
 
 
@@ -933,11 +1162,13 @@ def get_dashboard_state(
     run_conflict_tagger: bool = True,
     ui_state_path: str | Path | None = None,
     now: datetime | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Return full Morning Review dashboard state matching the locked backend/UI JSON contract."""
     repo_root = resolve_safe_repo_path(repo_path)
     ui_state = load_ui_state(ui_state_path=ui_state_path)
     exceptions: list[dict[str, str]] = []
+    schedule_status = scheduler.inspect_schedule_status(repo_root, config_dir=config_dir)
 
     if not repo_root.is_dir():
         exceptions.append(
@@ -954,13 +1185,30 @@ def get_dashboard_state(
             "bots": [],
             "ui_state": ui_state,
             "repo_config": _repo_config_summary(RepoConfig()),
+            "schedule_status": schedule_status,
+            "sprint_state": None,
+            "workspaces": discover_dashboard_workspaces(repo_root, ui_state_path=ui_state_path),
         }
 
-    bcb_dir = _bcb_dir(repo_root)
-    p_dir = _proposals_dir(repo_root)
+    bcb_dir_ok = True
+    try:
+        bcb_dir = _bcb_dir(repo_root)
+    except ActionError as exc:
+        bcb_dir = repo_root / ".bcb"
+        bcb_dir_ok = False
+        exceptions.append({"kind": "source_unavailable", "source": ".bcb", "detail": str(exc)})
+    p_dir_ok = True
+    try:
+        p_dir = _proposals_dir(repo_root)
+    except ActionError as exc:
+        p_dir = repo_root / ".bot-proposals"
+        p_dir_ok = False
+        exceptions.append({"kind": "source_unavailable", "source": ".bot-proposals", "detail": str(exc)})
 
     cfg_path = bcb_dir / "config.yaml"
-    if cfg_path.is_symlink():
+    if not bcb_dir_ok:
+        repo_cfg = RepoConfig()
+    elif cfg_path.is_symlink():
         exceptions.append(
             {
                 "kind": "source_unavailable",
@@ -991,23 +1239,38 @@ def get_dashboard_state(
                 "detail": "Directory is not a git repository worktree.",
             }
         )
-    elif run_conflict_tagger and p_dir.is_dir() and _has_git_head(repo_root):
-        has_symlink_entry = any(entry.is_symlink() for entry in p_dir.iterdir())
-        if not has_symlink_entry:
-            try:
+    elif run_conflict_tagger and p_dir_ok and p_dir.is_dir() and _has_git_head(repo_root):
+        try:
+            has_symlink_entry = any(entry.is_symlink() for entry in p_dir.iterdir())
+            if not has_symlink_entry:
                 worktree.tag_proposal_conflicts(repo_root, p_dir)
-            except (worktree.WorktreeError, OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-                exceptions.append(
-                    {
-                        "kind": "source_unavailable",
-                        "source": "conflict_tagger",
-                        "detail": str(exc),
-                    }
-                )
+        except (worktree.WorktreeError, OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            exceptions.append(
+                {
+                    "kind": "source_unavailable",
+                    "source": "conflict_tagger",
+                    "detail": str(exc),
+                }
+            )
 
-    proposals = _scan_proposals(repo_root, p_dir, exceptions)
-    bots = _scan_bots_and_exceptions(
-        repo_root, bcb_dir, exceptions, proposals=proposals, now=now
+    sprint_state: dict[str, Any] | None = None
+    if bcb_dir_ok:
+        try:
+            sprint_state = sprint.load_sprint_state(repo_root)
+        except (sprint.SprintError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+            exceptions.append(
+                {
+                    "kind": "source_unavailable",
+                    "source": "sprint.json",
+                    "detail": str(exc),
+                }
+            )
+
+    proposals = _scan_proposals(repo_root, p_dir, exceptions) if p_dir_ok else []
+    bots = (
+        _scan_bots_and_exceptions(repo_root, bcb_dir, exceptions, proposals=proposals, now=now)
+        if bcb_dir_ok
+        else []
     )
 
     return {
@@ -1017,6 +1280,9 @@ def get_dashboard_state(
         "bots": bots,
         "ui_state": ui_state,
         "repo_config": _repo_config_summary(repo_cfg),
+        "schedule_status": schedule_status,
+        "sprint_state": sprint_state,
+        "workspaces": discover_dashboard_workspaces(repo_root, ui_state_path=ui_state_path),
     }
 
 
@@ -1198,6 +1464,11 @@ def _validate_cmd_argv(raw_cmd: Any, *, field_name: str, allow_empty: bool) -> l
                 f"Element {item!r} in '{field_name}' contains forbidden control or shell metacharacters."
             )
         cleaned.append(item)
+    if cleaned:
+        from better_call_bot.spec import is_forbidden_oracle_shell
+
+        if is_forbidden_oracle_shell(cleaned[0]):
+            raise ActionError(f"Field '{field_name}' must not invoke shell wrapper '{cleaned[0]}'.")
     return cleaned
 
 
@@ -1209,6 +1480,7 @@ def _render_canonical_bot_manifest(
     enabled: bool,
     version: str,
     model_tier: str,
+    model_name: str | None = None,
     llm_backend: str,
     llm_endpoint: str | None,
     goal: str,
@@ -1238,8 +1510,10 @@ def _render_canonical_bot_manifest(
         "enabled": enabled,
         "version": version,
         "model_tier": model_tier,
-        "llm_backend": llm_backend,
     }
+    if model_name is not None:
+        fm["model_name"] = model_name
+    fm["llm_backend"] = llm_backend
     if llm_endpoint is not None:
         fm["llm_endpoint"] = llm_endpoint
     fm["goal"] = goal
@@ -1342,6 +1616,17 @@ def preview_upsert_bot(
         if not isinstance(model_tier, str) or model_tier not in VALID_TIERS:
             raise ActionError(f"Field 'model_tier' must be one of {sorted(VALID_TIERS)}.")
 
+        if "model_name" in payload:
+            raw_mn = payload["model_name"]
+            if raw_mn is None or (isinstance(raw_mn, str) and not raw_mn.strip()):
+                model_name: str | None = None
+            else:
+                model_name = validate_model_id(raw_mn, field_name="model_name")
+        elif existing_spec is not None:
+            model_name = existing_spec.model_name
+        else:
+            model_name = None
+
         raw_goal = payload["goal"] if "goal" in payload else (existing_spec.goal if existing_spec else None)
         goal = _validate_single_line_text(raw_goal, field_name="goal", max_bytes=1024)
 
@@ -1406,6 +1691,22 @@ def preview_upsert_bot(
         if trigger_type == "schedule" and not cron:
             raise ActionError("Field 'cron' is required when trigger_type is 'schedule'.")
 
+        if "watch_globs" in payload:
+            raw_globs = payload["watch_globs"]
+            if raw_globs is None:
+                watch_globs: tuple[str, ...] = ()
+            elif isinstance(raw_globs, list):
+                watch_globs = tuple(validate_watch_glob(g) for g in raw_globs)
+            else:
+                raise ActionError("Field 'watch_globs' must be a list of glob strings or null.")
+        elif existing_spec is not None:
+            watch_globs = existing_spec.trigger.watch_globs
+        else:
+            watch_globs = ()
+
+        if trigger_type == "event" and not watch_globs:
+            raise ActionError("Field 'watch_globs' is required when trigger_type is 'event'.")
+
         if "cooldown_seconds" in payload and payload["cooldown_seconds"] is not None:
             raw_cd = payload["cooldown_seconds"]
             if type(raw_cd) is not int:
@@ -1447,12 +1748,13 @@ def preview_upsert_bot(
             enabled=enabled,
             version=existing_spec.version if existing_spec else "1.1.0",
             model_tier=model_tier,
+            model_name=model_name,
             llm_backend=llm_backend,
             llm_endpoint=llm_endpoint,
             goal=goal,
             trigger_type=trigger_type,
             cron=cron,
-            watch_globs=existing_spec.trigger.watch_globs if existing_spec else (),
+            watch_globs=watch_globs,
             cooldown_seconds=cooldown_seconds,
             allowed_tools=tuple(base_tools),
             forbidden_paths=existing_spec.forbidden_paths if existing_spec else _DEFAULT_FORBIDDEN_PATHS,
@@ -1460,7 +1762,7 @@ def preview_upsert_bot(
             resource_limits=existing_spec.resource_limits if existing_spec else ResourceLimits(),
             instructions=instructions,
         )
-        validate_markdown_note(rendered_manifest, check_banned_prose=True, field_name="bot manifest")
+        validate_markdown_note(rendered_manifest, check_banned_prose=False, field_name="bot manifest")
         with tempfile.TemporaryDirectory(prefix="bcb-spec-check-") as tmp_dir:
             tmp_root = Path(tmp_dir)
             tmp_md = tmp_root / f"{name}.md"
@@ -1577,11 +1879,32 @@ def preview_update_repo_config(
         else:
             lint_cmd = list(existing_cfg.lint_command)
 
+        if "model_tier_map" in payload:
+            raw_tmap = payload["model_tier_map"]
+            if raw_tmap is None:
+                tier_map: dict[str, str] = {}
+            elif isinstance(raw_tmap, Mapping):
+                tier_map = {}
+                for tk, tv in raw_tmap.items():
+                    if not isinstance(tk, str) or tk not in VALID_TIERS:
+                        raise ActionError(f"model_tier_map key '{tk}' must be one of {sorted(VALID_TIERS)}.")
+                    if tv is None or (isinstance(tv, str) and not tv.strip()):
+                        continue
+                    tier_map[tk] = validate_model_id(tv, field_name=f"model_tier_map.{tk}")
+            else:
+                raise ActionError("Field 'model_tier_map' must be a mapping or null.")
+        else:
+            tier_map = dict(existing_cfg.model_tier_map)
+
         updated_cfg = dict(existing_raw)
         updated_cfg["version"] = existing_cfg.version
         updated_cfg["default_mode"] = dm
         if "worker_overrides" not in updated_cfg or updated_cfg["worker_overrides"] is None:
             updated_cfg["worker_overrides"] = dict(existing_cfg.worker_overrides)
+        if tier_map:
+            updated_cfg["model_tier_map"] = tier_map
+        else:
+            updated_cfg.pop("model_tier_map", None)
 
         oracle_sec = (
             dict(updated_cfg["oracle"]) if isinstance(updated_cfg.get("oracle"), dict) else {}
@@ -1639,6 +1962,550 @@ def preview_update_repo_config(
     }
 
 
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    """Return True if resolved `child` is inside or equal to resolved `parent`."""
+    try:
+        Path(os.path.realpath(child)).relative_to(Path(os.path.realpath(parent)))
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_queue_inbox_dir(repo_root: Path, bcb_dir: Path) -> tuple[Path, Path]:
+    """Resolve safe `(inbox_dir, container_anchor)` matching `repo_root` without falling back to unrelated repos."""
+    adapter = resolve_adapter(repo_root)
+    repo_real = os.path.realpath(repo_root)
+    targets = adapter.discover_workspaces()
+    matched_target = next(
+        (t for t in targets if os.path.realpath(t.repo_path) == repo_real),
+        None,
+    )
+    if matched_target is None:
+        local_eco_fn = getattr(adapter, "_discover_from_local_ecosystem_json", None)
+        if callable(local_eco_fn):
+            matched_target = next(
+                (t for t in local_eco_fn() if os.path.realpath(t.repo_path) == repo_real),
+                None,
+            )
+    if matched_target is not None:
+        inbox_dir = adapter.resolve_inbox_dir(matched_target)
+        raw_hub = getattr(matched_target, "hub_dir", None)
+        if _is_within_dir(inbox_dir, repo_root):
+            anchor = repo_root
+        elif raw_hub:
+            anchor = Path(raw_hub)
+        else:
+            anchor = repo_root
+    else:
+        inbox_dir = bcb_dir / "inbox"
+        anchor = repo_root
+
+    cur = inbox_dir
+    anchor_real = os.path.realpath(anchor)
+    while True:
+        if cur.is_symlink():
+            raise ActionError(f"Inbox path component must not be a symlink: {cur}")
+        if os.path.realpath(cur) == anchor_real or cur.parent == cur:
+            break
+        cur = cur.parent
+    return inbox_dir, anchor
+
+
+def _build_queue_verdict(spec_obj: BotSpec, repo_cfg: RepoConfig) -> ActionVerdict:
+    verdict = evaluate_action_verdict(spec_obj, repo_config=repo_cfg)
+    merged_forbidden = tuple(dict.fromkeys([*verdict.forbidden_paths, *dispatcher.ALWAYS_FORBIDDEN_TASK_PATHS]))
+    if merged_forbidden == verdict.forbidden_paths:
+        return verdict
+    from dataclasses import replace
+
+    new_sha = compute_verdict_sha256(
+        bot_name=verdict.bot_name,
+        role=verdict.role,
+        resolved_mode=verdict.resolved_mode,
+        mode_source=verdict.mode_source,
+        llm_backend=verdict.llm_backend,
+        allowed_tools=verdict.allowed_tools,
+        forbidden_paths=merged_forbidden,
+        requires_pre_approval=verdict.requires_pre_approval,
+        delivery=verdict.delivery,
+        allow_test_edit=verdict.allow_test_edit,
+    )
+    new_hmac = _compute_verdict_hmac(
+        bot_name=verdict.bot_name,
+        role=verdict.role,
+        resolved_mode=verdict.resolved_mode,
+        mode_source=verdict.mode_source,
+        llm_backend=verdict.llm_backend,
+        allowed_tools=verdict.allowed_tools,
+        forbidden_paths=merged_forbidden,
+        requires_pre_approval=verdict.requires_pre_approval,
+        delivery=verdict.delivery,
+        allow_test_edit=verdict.allow_test_edit,
+    )
+    return replace(
+        verdict,
+        forbidden_paths=merged_forbidden,
+        verdict_sha256=new_sha,
+        verdict_hmac=new_hmac,
+    )
+
+
+def preview_queue_task(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate an on-demand task dispatch payload against verdict & guards and mint a 300s `approval_id`."""
+    if not isinstance(payload, Mapping):
+        return {"error": "queue_task requires a payload mapping."}
+    extra_keys = sorted(set(payload.keys()) - ALLOWED_QUEUE_TASK_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in queue_task: {', '.join(extra_keys)}"}
+
+    raw_bot = payload.get("bot_name")
+    if not isinstance(raw_bot, str) or not BOT_NAME_RE.match(raw_bot.strip()):
+        return {"error": "Field 'bot_name' must match ^[a-z0-9][a-z0-9-]{0,63}$."}
+    bot_name = raw_bot.strip()
+
+    raw_run_now = payload.get("run_now", True)
+    if type(raw_run_now) is not bool:
+        return {"error": "Field 'run_now' must be a boolean."}
+    run_now = raw_run_now
+
+    bots_dir = repo_root / ".bots"
+    try:
+        _assert_inside_dir(bots_dir, repo_root, label=".bots")
+        spec_path = _resolve_manifest_by_name(bots_dir, bot_name)
+        if spec_path is None:
+            return {"error": f"Bot manifest not found at .bots/{bot_name}.md."}
+        _assert_inside_dir(spec_path, bots_dir, label=f".bots/{spec_path.name}")
+        spec = load_bot_spec(spec_path, bots_dir)
+        cfg_path = bcb_dir / "config.yaml"
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        repo_cfg = load_repo_config(cfg_path, repo_root=repo_root)
+    except (ActionError, BotSpecError, OSError) as exc:
+        return {"error": str(exc)}
+
+    try:
+        raw_goal = payload.get("goal")
+        goal = _validate_single_line_text(raw_goal, field_name="goal", max_bytes=dispatcher.MAX_TASK_GOAL_BYTES)
+
+        raw_body = payload.get("body", "")
+        if raw_body is None:
+            raw_body = ""
+        if not isinstance(raw_body, str) or "\x00" in raw_body:
+            raise ActionError("Field 'body' must be a string without null bytes.")
+        body_text = normalize_line_breaks(raw_body).strip() or goal
+
+        raw_files = payload.get("target_files") or []
+        if not isinstance(raw_files, list) or not all(isinstance(f, str) for f in raw_files):
+            raise ActionError("Field 'target_files' must be a list of relative file path strings.")
+        target_files = [f.strip() for f in raw_files if f.strip()]
+
+        verdict = _build_queue_verdict(spec, repo_cfg)
+
+        ledger_path = bcb_dir / "bot-ledger.json"
+        if ledger_path.exists() or ledger_path.is_symlink():
+            _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+        ledger = (
+            locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+            if ledger_path.exists()
+            else {"version": 1, "bots": {}}
+        )
+        bot_key = _resolve_ledger_bot_key(repo_root, ledger, spec.name)
+        pre_dec = stop_policy.check_pre_run_guards(bot_key, spec, ledger, now=now)
+        if not pre_dec.allowed:
+            raise ActionError(f"Bot '{spec.name}' cannot run right now ({pre_dec.status}: {pre_dec.reason}).")
+
+        inbox_dir, _anchor = _resolve_queue_inbox_dir(repo_root, bcb_dir)
+
+        now_dt = _utc_now(now)
+        rand_hex = secrets.token_hex(2)
+        stamp = now_dt.strftime("%Y%m%d-%H%M")
+        filename = f"{bot_name[:58].rstrip('-')}-{rand_hex}-{stamp}.md"
+        task_id = f"task-{bot_name[:40].rstrip('-')}-{rand_hex}-{stamp}"
+
+        fm: dict[str, Any] = {
+            "task_id": task_id,
+            "target_bot": bot_name,
+            "status": "approved",
+            "goal": goal,
+            "signal": "manual_task",
+        }
+        if target_files:
+            fm["target_files"] = target_files
+        fm_yaml = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip()
+        rendered_task = f"---\n{fm_yaml}\n---\n\n{body_text}\n"
+        validate_markdown_note(rendered_task, check_banned_prose=True, field_name="inbox task")
+
+        with tempfile.TemporaryDirectory(prefix="bcb-task-check-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_task = tmp_root / filename
+            tmp_task.write_text(rendered_task, encoding="utf-8")
+            parsed = dispatcher.parse_addressed_task(tmp_task, tmp_root)
+            if parsed is None:
+                raise ActionError(f"Generated task filename '{filename}' is invalid.")
+            dispatcher.validate_task_against_verdict(parsed, verdict, repo_root)
+    except (ActionError, ActionVerdictError, BotSpecError, dispatcher.TaskValidationError, LintError, ValueError) as exc:
+        return {"error": str(exc)}
+
+    task_sha256 = hashlib.sha256(rendered_task.encode("utf-8")).hexdigest()
+    diff_detail = _unified_diff("", rendered_task, f"inbox/{filename}")
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "queue_task",
+        "repo_path": str(repo_root),
+        "note": note,
+        "bot_name": bot_name,
+        "inbox_dir": str(inbox_dir),
+        "filename": filename,
+        "task_id": task_id,
+        "rendered_task": rendered_task,
+        "task_sha256": task_sha256,
+        "manifest_sha256": spec.manifest_sha256,
+        "verdict_sha256": verdict.verdict_sha256,
+        "run_now": run_now,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "queue_task",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": diff_detail,
+        },
+    }
+
+
+def preview_clear_stuck(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate clearing a `STUCK` bot lock in `.bcb/bot-ledger.json` and mint a 300s `approval_id`."""
+    if not isinstance(payload, Mapping):
+        return {"error": "clear_stuck requires a payload mapping."}
+    extra_keys = sorted(set(payload.keys()) - ALLOWED_CLEAR_STUCK_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in clear_stuck: {', '.join(extra_keys)}"}
+    try:
+        cleaned_key = _validate_bot_key(payload.get("bot_key"))  # type: ignore[arg-type]
+    except ActionError as exc:
+        return {"error": str(exc)}
+
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if not ledger_path.exists():
+        return {"error": f"No bot ledger found at {ledger_path}."}
+    try:
+        _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+        ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": str(exc)}
+
+    bots = ledger.get("bots") if isinstance(ledger, Mapping) else None
+    entry = bots.get(cleaned_key) if isinstance(bots, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return {"error": f"Bot '{cleaned_key}' was not found in .bcb/bot-ledger.json."}
+    if str(entry.get("status") or "").upper() != "STUCK" and entry.get("stage") != "stuck":
+        return {"error": f"Bot '{cleaned_key}' is not currently STUCK."}
+
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "clear_stuck",
+        "repo_path": str(repo_root),
+        "note": note,
+        "bot_key": cleaned_key,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "clear_stuck",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": f"Reset STUCK lock and consecutive_failures counter for '{cleaned_key}' to idle.",
+        },
+    }
+
+
+def preview_init_repo(
+    repo_path: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Dry-run initialization of `.bcb/`, `.bot-proposals/`, and non-existing starter `.bots/*.md` files."""
+    if payload is None:
+        raw_payload: Mapping[str, Any] = {}
+    elif isinstance(payload, Mapping):
+        raw_payload = payload
+    else:
+        return {"error": "init_repo payload must be a mapping or null."}
+
+    extra_keys = sorted(set(raw_payload.keys()) - ALLOWED_INIT_REPO_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in init_repo: {', '.join(extra_keys)}"}
+
+    if not _is_git_repo(repo_path):
+        return {"error": f"Cannot initialize BCB: '{repo_path}' is not a git repository worktree."}
+
+    include_starter = raw_payload.get("include_starter_bots", True)
+    if type(include_starter) is not bool:
+        return {"error": "Field 'include_starter_bots' must be a boolean."}
+
+    raw_test_cmd = raw_payload.get("test_command")
+    try:
+        if raw_test_cmd is not None:
+            test_cmd = _validate_cmd_argv(raw_test_cmd, field_name="test_command", allow_empty=False)
+        else:
+            test_cmd = detect_default_test_command(repo_path)
+
+        bots_dir = repo_path / ".bots"
+        p_dir = _proposals_dir(repo_path)
+        for label, d_path in ((".bcb", bcb_dir), (".bots", bots_dir), (".bot-proposals", p_dir)):
+            if d_path.exists() or d_path.is_symlink():
+                _assert_inside_dir(d_path, repo_path, label=label)
+                if not d_path.is_dir():
+                    raise ActionError(f"Invalid {label}: expected a directory.")
+
+        cfg_path = bcb_dir / "config.yaml"
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        ledger_path = bcb_dir / "bot-ledger.json"
+        if ledger_path.exists() or ledger_path.is_symlink():
+            _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+
+        existing_bot_names: set[str] = set()
+        if bots_dir.is_dir():
+            for md in sorted(bots_dir.glob("*.md")):
+                if md.is_symlink():
+                    raise ActionError(f"Invalid bot manifest '{md.name}': symlink is forbidden.")
+                try:
+                    existing_bot_names.add(load_bot_spec(md, bots_dir).name)
+                except (BotSpecError, OSError):
+                    existing_bot_names.add(md.stem)
+
+        cfg_obj: dict[str, Any] = {
+            "version": 1,
+            "default_mode": "semi",
+            "worker_overrides": {},
+            "oracle": {
+                "test_command": test_cmd,
+                "lint_command": [],
+            },
+            "judge": {
+                "min_oracle_score": 0.75,
+                "borderline_critique_enabled": False,
+            },
+        }
+        rendered_config = yaml.safe_dump(cfg_obj, sort_keys=False, allow_unicode=True)
+        check_no_secrets(rendered_config, field_name="config.yaml")
+
+        starter_files: dict[str, str] = {}
+        planned_paths: list[str] = []
+        if not cfg_path.exists():
+            planned_paths.append(f"+ .bcb/config.yaml (test_command={json.dumps(test_cmd)})")
+        if not ledger_path.exists():
+            planned_paths.append("+ .bcb/bot-ledger.json")
+        if not p_dir.exists():
+            planned_paths.append("+ .bot-proposals/")
+
+        if include_starter:
+            for item in _STARTER_BOT_DEFS:
+                b_name = item["name"]
+                dest_md = bots_dir / f"{b_name}.md"
+                if dest_md.exists() or dest_md.is_symlink() or b_name in existing_bot_names:
+                    if dest_md.exists() or dest_md.is_symlink():
+                        _assert_inside_dir(dest_md, bots_dir, label=f".bots/{b_name}.md")
+                    continue
+                rendered_md = _render_canonical_bot_manifest(
+                    name=b_name,
+                    role=item["role"],
+                    mode="semi",
+                    enabled=True,
+                    version="1.1.0",
+                    model_tier=item["model_tier"],
+                    model_name=None,
+                    llm_backend="ide",
+                    llm_endpoint=None,
+                    goal=item["goal"],
+                    trigger_type="manual",
+                    cron=None,
+                    watch_globs=(),
+                    cooldown_seconds=300,
+                    allowed_tools=_DEFAULT_READONLY_TOOLS,
+                    forbidden_paths=_DEFAULT_FORBIDDEN_PATHS,
+                    gate_thresholds=GateThresholds(),
+                    resource_limits=ResourceLimits(),
+                    instructions=item["instructions"],
+                )
+                validate_markdown_note(rendered_md, check_banned_prose=False, field_name="bot manifest")
+                starter_files[b_name] = rendered_md
+                planned_paths.append(f"+ .bots/{b_name}.md ({item['role']}, semi/ide, enabled)")
+    except (ActionError, LintError, ValueError, OSError, yaml.YAMLError) as exc:
+        return {"error": str(exc)}
+
+    if not planned_paths:
+        return {"error": "Repository already has .bcb/config.yaml, bot-ledger.json, and all starter bots."}
+
+    now_dt = _utc_now(now)
+    spec_payload = {
+        "include_starter_bots": include_starter,
+        "test_command": test_cmd,
+        "rendered_config": rendered_config,
+        "starter_files": starter_files,
+    }
+    init_sha256 = hashlib.sha256(
+        json.dumps(spec_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "init_repo",
+        "repo_path": str(repo_path),
+        "note": note,
+        "init_sha256": init_sha256,
+        **spec_payload,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": f"Failed to update approval store: {exc}"}
+
+    detail_lines = [
+        f"Initialize BCB workspace in {repo_path}",
+        f"Detected test_command: {json.dumps(test_cmd)}",
+        "",
+        *planned_paths,
+    ]
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "init_repo",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": "\n".join(detail_lines),
+        },
+    }
+
+
+def _confirm_init_repo(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+) -> tuple[str, str | None, str]:
+    if not _is_git_repo(repo_root):
+        raise ActionError(f"Cannot initialize BCB: '{repo_root}' is not a git repository worktree.")
+    include_starter = bool(token.get("include_starter_bots", True))
+    test_cmd = token.get("test_command")
+    rendered_config = token.get("rendered_config")
+    starter_files = token.get("starter_files")
+    expected_sha = token.get("init_sha256")
+    if (
+        not isinstance(test_cmd, list)
+        or not isinstance(rendered_config, str)
+        or not isinstance(starter_files, dict)
+        or not isinstance(expected_sha, str)
+    ):
+        raise ActionError("Approval token is missing init_repo payload.")
+    actual_sha = hashlib.sha256(
+        json.dumps(
+            {
+                "include_starter_bots": include_starter,
+                "test_command": test_cmd,
+                "rendered_config": rendered_config,
+                "starter_files": starter_files,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    if actual_sha != expected_sha:
+        raise ActionError("Approval token init_repo digest mismatch.")
+
+    bots_dir = repo_root / ".bots"
+    p_dir = _proposals_dir(repo_root)
+    for label, d_path in ((".bcb", bcb_dir), (".bots", bots_dir), (".bot-proposals", p_dir)):
+        if d_path.exists() or d_path.is_symlink():
+            _assert_inside_dir(d_path, repo_root, label=label)
+        d_path.mkdir(parents=True, exist_ok=True)
+        _assert_inside_dir(d_path, repo_root, label=label)
+
+    created: list[str] = []
+    cfg_path = bcb_dir / "config.yaml"
+    with locking.AtomicFileLock(cfg_path):
+        if cfg_path.is_symlink():
+            raise ActionError("Invalid config.yaml: symlink is forbidden.")
+        if not cfg_path.exists():
+            check_no_secrets(rendered_config, field_name="config.yaml")
+            bundler._atomic_write_text(cfg_path, rendered_config)
+            created.append(".bcb/config.yaml")
+
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if ledger_path.is_symlink():
+        raise ActionError("Invalid bot-ledger.json: symlink is forbidden.")
+    if not ledger_path.exists():
+        locking.update_json_locked(
+            ledger_path,
+            lambda st: st if isinstance(st, dict) and isinstance(st.get("bots"), dict) else {"version": 1, "bots": {}},
+            default_factory=lambda: {"version": 1, "bots": {}},
+        )
+        created.append(".bcb/bot-ledger.json")
+
+    if include_starter:
+        existing_names_live: set[str] = set()
+        for md in sorted(bots_dir.glob("*.md")):
+            if md.is_symlink():
+                continue
+            try:
+                existing_names_live.add(load_bot_spec(md, bots_dir).name)
+            except (BotSpecError, OSError):
+                existing_names_live.add(md.stem)
+        for raw_name, raw_md in sorted(starter_files.items()):
+            name = str(raw_name).strip()
+            if not BOT_NAME_RE.match(name) or not isinstance(raw_md, str):
+                raise ActionError(f"Invalid starter bot '{raw_name}' in approval token.")
+            dest_md = bots_dir / f"{name}.md"
+            with locking.AtomicFileLock(bcb_dir / f".bot-config-{name}"):
+                if dest_md.is_symlink():
+                    raise ActionError(f"Invalid .bots/{name}.md: symlink is forbidden.")
+                if dest_md.exists() or name in existing_names_live:
+                    continue
+                validate_markdown_note(raw_md, check_banned_prose=False, field_name="bot manifest")
+                bundler._atomic_write_text(dest_md, raw_md)
+                _sync_bot_enabled_ledger(bcb_dir, repo_root, name, True)
+                created.append(f".bots/{name}.md")
+
+    summary = ", ".join(created) if created else "directories ensured (no existing files overwritten)"
+    return "ok", str(repo_root), f"Initialized BCB in {repo_root.name}: {summary}."
+
+
 def preview_action(
     proposal_id: str = "",
     action: str = "apply",
@@ -1667,12 +2534,18 @@ def preview_action(
     except ActionError as exc:
         return {"error": str(exc)}
 
-    if action in ("upsert_bot", "update_repo_config"):
+    if action in ("upsert_bot", "update_repo_config", "queue_task", "clear_stuck", "init_repo"):
         if not isinstance(proposal_id, str) or proposal_id.strip():
             return {"error": f"Action '{action}' requires an empty proposal_id."}
         if action == "upsert_bot":
             return preview_upsert_bot(repo_root, bcb_dir, payload, note=note_str, now=now)
-        return preview_update_repo_config(repo_root, bcb_dir, payload, note=note_str, now=now)
+        if action == "update_repo_config":
+            return preview_update_repo_config(repo_root, bcb_dir, payload, note=note_str, now=now)
+        if action == "queue_task":
+            return preview_queue_task(repo_root, bcb_dir, payload, note=note_str, now=now)
+        if action == "init_repo":
+            return preview_init_repo(repo_root, bcb_dir, payload, note=note_str, now=now)
+        return preview_clear_stuck(repo_root, bcb_dir, payload, note=note_str, now=now)
 
     try:
         p_dir = _proposals_dir(repo_root)
@@ -2028,7 +2901,7 @@ def _confirm_upsert_bot(
         _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
     spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
 
-    validate_markdown_note(rendered_manifest, check_banned_prose=True, field_name="bot manifest")
+    validate_markdown_note(rendered_manifest, check_banned_prose=False, field_name="bot manifest")
     with tempfile.TemporaryDirectory(prefix="bcb-spec-confirm-") as tmp_dir:
         tmp_root = Path(tmp_dir)
         tmp_md = tmp_root / f"{bot_name}.md"
@@ -2116,6 +2989,157 @@ def _confirm_update_repo_config(
     return "ok", str(cfg_path), "Updated workspace configuration at .bcb/config.yaml."
 
 
+def _resolve_manifest_by_name(bots_dir: Path, bot_name: str) -> Path | None:
+    direct = bots_dir / f"{bot_name}.md"
+    if direct.exists() and not direct.is_symlink() and direct.is_file():
+        return direct
+    if not bots_dir.is_dir() or bots_dir.is_symlink():
+        return None
+    for md in sorted(bots_dir.glob("*.md")):
+        if md.is_symlink() or not md.is_file():
+            continue
+        try:
+            spec_obj = load_bot_spec(md, bots_dir)
+        except (BotSpecError, OSError):
+            continue
+        if spec_obj.name == bot_name:
+            return md
+    return None
+
+
+def _resolve_ledger_bot_key(repo_root: Path, ledger: Mapping[str, Any], bot_name: str) -> str:
+    scoped = f"{repo_root.name}::{bot_name}"
+    bots_map = ledger.get("bots") if isinstance(ledger, Mapping) else None
+    if isinstance(bots_map, Mapping):
+        if scoped in bots_map:
+            return scoped
+        if bot_name in bots_map:
+            return bot_name
+    return scoped
+
+
+def _spawn_detached_inbox_worker(repo_root: Path, bot_name: str) -> None:
+    """Spawn non-interactive `bcb run <bot> --from-inbox` detached so `bcb-mcp` never blocks or leaks zombies."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "better_call_bot.cli", "run", bot_name, "--from-inbox", "--repo", str(repo_root)],
+        cwd=str(repo_root),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        shell=False,
+    )
+    threading.Thread(target=proc.wait, daemon=True).start()
+
+
+def _confirm_queue_task(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+    *,
+    now_dt: datetime | None = None,
+) -> tuple[str, str | None, str]:
+    bot_name = str(token.get("bot_name") or "").strip()
+    if not BOT_NAME_RE.match(bot_name):
+        raise ActionError(f"Invalid bot_name '{bot_name}' in approval token.")
+    rendered_task = token.get("rendered_task")
+    expected_task_sha = token.get("task_sha256")
+    expected_manifest_sha = token.get("manifest_sha256")
+    expected_verdict_sha = token.get("verdict_sha256")
+    inbox_dir_raw = token.get("inbox_dir")
+    filename = token.get("filename")
+    task_id = str(token.get("task_id") or "")
+    run_now = bool(token.get("run_now", False))
+    if (
+        not isinstance(rendered_task, str)
+        or not isinstance(expected_task_sha, str)
+        or not isinstance(expected_manifest_sha, str)
+        or not isinstance(expected_verdict_sha, str)
+        or not isinstance(inbox_dir_raw, str)
+        or not isinstance(filename, str)
+    ):
+        raise ActionError("Approval token is missing queue_task fields.")
+    if hashlib.sha256(rendered_task.encode("utf-8")).hexdigest() != expected_task_sha:
+        raise ActionError("Approval token task digest mismatch.")
+    if not dispatcher.TASK_FILENAME_RE.match(filename):
+        raise ActionError(f"Invalid task filename '{filename}' in approval token.")
+
+    bots_dir = repo_root / ".bots"
+    _assert_inside_dir(bots_dir, repo_root, label=".bots")
+    spec_path = _resolve_manifest_by_name(bots_dir, bot_name)
+    if spec_path is None or spec_path.is_symlink():
+        raise ActionError(f"Bot manifest '.bots/{bot_name}.md' missing or invalid (TOCTOU rejected).")
+    _assert_inside_dir(spec_path, bots_dir, label=f".bots/{spec_path.name}")
+    if not spec_path.is_file():
+        raise ActionError(f"Bot manifest '.bots/{bot_name}.md' missing since preview (TOCTOU rejected).")
+    spec_obj = load_bot_spec(spec_path, bots_dir)
+    if spec_obj.manifest_sha256 != expected_manifest_sha:
+        raise ActionError(f"Bot manifest '.bots/{bot_name}.md' changed since preview (TOCTOU rejected).")
+
+    cfg_path = bcb_dir / "config.yaml"
+    if cfg_path.exists() or cfg_path.is_symlink():
+        _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+    repo_cfg = load_repo_config(cfg_path, repo_root=repo_root)
+    verdict = _build_queue_verdict(spec_obj, repo_cfg)
+    if verdict.verdict_sha256 != expected_verdict_sha:
+        raise ActionError("Workspace config or ActionVerdict changed since preview (TOCTOU rejected).")
+
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if ledger_path.exists() or ledger_path.is_symlink():
+        _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+    ledger = (
+        locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        if ledger_path.exists()
+        else {"version": 1, "bots": {}}
+    )
+    bot_key = _resolve_ledger_bot_key(repo_root, ledger, spec_obj.name)
+    pre_dec = stop_policy.check_pre_run_guards(bot_key, spec_obj, ledger, now=now_dt)
+    if not pre_dec.allowed:
+        raise ActionError(f"Bot '{spec_obj.name}' cannot run right now ({pre_dec.status}: {pre_dec.reason}).")
+
+    inbox_dir, anchor = _resolve_queue_inbox_dir(repo_root, bcb_dir)
+    if os.path.realpath(inbox_dir) != os.path.realpath(inbox_dir_raw) or str(inbox_dir) != inbox_dir_raw:
+        raise ActionError("Inbox path changed since preview (TOCTOU rejected).")
+    validate_markdown_note(rendered_task, check_banned_prose=True, field_name="inbox task")
+
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    _assert_inside_dir(inbox_dir, anchor, label="inbox")
+    target_path = inbox_dir / filename
+    if target_path.exists() or target_path.is_symlink():
+        raise ActionError(f"Task file already exists or is a symlink: {target_path}")
+    _assert_inside_dir(target_path, inbox_dir, label=f"inbox/{filename}")
+    bundler._atomic_write_text(target_path, rendered_task)
+
+    spawned = False
+    if run_now and _is_git_repo(repo_root):
+        try:
+            _spawn_detached_inbox_worker(repo_root, bot_name)
+            spawned = True
+        except OSError:
+            spawned = False
+
+    suffix = " and started background worker" if spawned else ""
+    return "ok", str(target_path), f"Queued inbox task '{task_id}' for '{bot_name}'{suffix}."
+
+
+def _confirm_clear_stuck(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+    *,
+    now_dt: datetime,
+) -> tuple[str, str | None, str]:
+    bot_key = _validate_bot_key(token.get("bot_key"))  # type: ignore[arg-type]
+    ledger_path = bcb_dir / "bot-ledger.json"
+    if not ledger_path.exists():
+        raise ActionError(f"No bot ledger found at {ledger_path}.")
+    _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
+    _, cleared = stop_policy.clear_stuck_bot(ledger_path, bot_key, now=now_dt)
+    if not cleared:
+        raise ActionError(f"Bot '{bot_key}' is not STUCK in ledger.")
+    return "ok", str(ledger_path), f"Cleared STUCK lock for '{bot_key}'."
+
+
 def confirm_action(
     approval_id: str,
     repo_path: str | Path | None = None,
@@ -2166,7 +3190,28 @@ def confirm_action(
             outcome, result_path, detail = _confirm_update_repo_config(
                 repo_root, bcb_dir, token, now_dt=now_dt
             )
+        elif action == "queue_task":
+            outcome, result_path, detail = _confirm_queue_task(repo_root, bcb_dir, token, now_dt=now_dt)
+        elif action == "clear_stuck":
+            outcome, result_path, detail = _confirm_clear_stuck(repo_root, bcb_dir, token, now_dt=now_dt)
+        elif action == "init_repo":
+            outcome, result_path, detail = _confirm_init_repo(repo_root, bcb_dir, token)
         else:
+            source_bot_name: str | None = None
+            try:
+                _, b_dir_pre = bundler._resolve_contained_bundle_dir(
+                    p_dir, proposal_id, label="proposal_id", must_exist=True
+                )
+                pkt_pre = b_dir_pre / "state-packet.v1.json"
+                if pkt_pre.is_file() and not pkt_pre.is_symlink():
+                    raw_pkt = json.loads(pkt_pre.read_bytes().decode("utf-8"))
+                    if isinstance(raw_pkt, Mapping):
+                        raw_bn = raw_pkt.get("bot_name")
+                        if isinstance(raw_bn, str) and raw_bn.strip():
+                            source_bot_name = raw_bn.strip()
+            except (bundler.BundleError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+                source_bot_name = None
+
             expected_patch_sha: str | None = None
             expected_verdict_sha: str | None = None
             expected_branch_name: str | None = None
@@ -2206,9 +3251,18 @@ def confirm_action(
                         expected_patch_sha256=expected_patch_sha,
                         expected_verdict_sha256=expected_verdict_sha,
                     )
+                    head_proc = locking.run_noninteractive_subprocess(
+                        ["git", "rev-parse", "--short", "HEAD"],
+                        cwd=repo_root,
+                        timeout=10.0,
+                    )
+                    short_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
                     outcome = "ok"
                     result_path = str(dest)
-                    detail = f"Applied '{proposal_id}' via git am --3way and archived to {dest}."
+                    if short_sha:
+                        detail = f"Applied '{proposal_id}' as commit {short_sha} (undo: git reset --hard HEAD~1) and archived to {dest}."
+                    else:
+                        detail = f"Applied '{proposal_id}' via git am --3way and archived to {dest}."
                 except bundler.BundleApplyError as exc:
                     _root_b, bundle_dir = bundler._resolve_contained_bundle_dir(
                         p_dir, proposal_id, label="proposal_id", must_exist=True
@@ -2250,6 +3304,47 @@ def confirm_action(
             else:
                 outcome = "error"
                 detail = f"Unsupported action '{action}'."
+
+            if outcome == "ok" and action in ("apply", "draft_pr", "revise", "dismiss") and source_bot_name:
+                try:
+                    ledger_path = bcb_dir / "bot-ledger.json"
+                    if (
+                        ledger_path.exists()
+                        and not ledger_path.is_symlink()
+                        and not bcb_dir.is_symlink()
+                        and not p_dir.is_symlink()
+                    ):
+                        lock_root = Path(os.path.realpath(p_dir)) if p_dir.exists() else p_dir
+                        with locking.AtomicFileLock(lock_root / ".proposals"):
+                            remaining_for_bot = [
+                                p
+                                for p in bundler.list_proposals(p_dir)
+                                if isinstance(p, Mapping)
+                                and str(p.get("bot_name") or "").strip() == source_bot_name
+                                and (action != "draft_pr" or str(p.get("proposal_id") or "").strip() != proposal_id)
+                            ]
+                            if not remaining_for_bot:
+                                for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
+                                    stop_policy.transition_bot_stage_if_ready(
+                                        ledger_path,
+                                        candidate_key,
+                                        target_stage="idle",
+                                        stage_note=f"Returned to couch ({action})",
+                                        now=now_dt,
+                                    )
+                            else:
+                                next_pid = str(remaining_for_bot[0].get("proposal_id") or "").strip() or None
+                                for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
+                                    stop_policy.transition_bot_stage_if_ready(
+                                        ledger_path,
+                                        candidate_key,
+                                        target_stage="ready",
+                                        active_task_id=next_pid,
+                                        stage_note=f"Ready: {next_pid}" if next_pid else "Ready for review",
+                                        now=now_dt,
+                                    )
+                except (OSError, ValueError, locking.LockError, bundler.BundleError):
+                    pass
     except (
         bundler.BundleError,
         BotSpecError,
@@ -2277,8 +3372,10 @@ def confirm_action(
         "detail": detail,
         "note": note,
     }
-    if action == "upsert_bot" and token.get("bot_name"):
+    if action in ("upsert_bot", "queue_task") and token.get("bot_name"):
         audit_record["bot_name"] = str(token["bot_name"])
+    if action == "clear_stuck" and token.get("bot_key"):
+        audit_record["bot_key"] = str(token["bot_key"])
     try:
         _append_audit_event(repo_root, audit_record)
     except (ActionError, OSError, locking.LockError):
@@ -2417,21 +3514,22 @@ def get_audit_log(
         return {"entries": []}
     _assert_inside_dir(audit_path, bcb_dir, label="audit.jsonl")
 
-    entries: list[dict[str, Any]] = []
+    entries: deque[dict[str, Any]] = deque(maxlen=clamped)
     with locking.AtomicFileLock(audit_path):
         if audit_path.is_file():
-            for line in audit_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    item = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(item, dict):
-                    entries.append(item)
+            with audit_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        item = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict):
+                        entries.append(item)
 
-    return {"entries": list(reversed(entries[-clamped:]))}
+    return {"entries": list(reversed(entries))}
 
 
 def _select_workspace_target(

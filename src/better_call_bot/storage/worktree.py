@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -131,12 +132,20 @@ def provision_worktree(
     used_ports: set[int] | None = None,
 ) -> WorktreeHandle:
     """Provision and lock an isolated `.bcb/worktrees/<task-id>` sandbox with cache & port isolation."""
+    raw_state = Path(state_dir)
+    if raw_state.is_symlink():
+        raise WorktreeError(f"Invalid state directory '{raw_state}': symlink is forbidden.")
     root = Path(os.path.realpath(repo_root))
-    state = Path(os.path.realpath(state_dir))
+    state = Path(os.path.realpath(raw_state))
     safe_task_id = _validate_segment(task_id, "task_id")
     safe_base_ref = _validate_git_ref(base_ref, "base_ref")
 
     worktrees_root = state / "worktrees"
+    if worktrees_root.is_symlink():
+        raise WorktreeError(f"Invalid worktrees directory '{worktrees_root}': symlink is forbidden.")
+    caches_root = state / "caches"
+    if caches_root.is_symlink():
+        raise WorktreeError(f"Invalid caches directory '{caches_root}': symlink is forbidden.")
     worktrees_root.mkdir(parents=True, exist_ok=True)
     wt_path = worktrees_root / safe_task_id
     _assert_inside(wt_path, worktrees_root)
@@ -176,12 +185,17 @@ def provision_worktree(
 
     try:
         _run_git(root, ["worktree", "lock", "--reason", f"BCB_WORKER_ACTIVE: {safe_task_id}", "--", str(wt_path)])
-        cache_dir = state / "caches" / safe_task_id
+        cache_dir = caches_root / safe_task_id
+        if cache_dir.is_symlink():
+            raise WorktreeError(f"Invalid cache directory '{cache_dir}': symlink is forbidden.")
         for sub in ("tmp", "pytest", "ruff", "cargo", "node_cov"):
             (cache_dir / sub).mkdir(parents=True, exist_ok=True)
         port = derive_ephemeral_port(safe_task_id, probe_bind=probe_bind, used_ports=used_ports)
-    except Exception:
-        teardown_worktree(root, wt_path, state_dir=state, branch_name=branch_name, keep_branch=False)
+    except BaseException:
+        try:
+            teardown_worktree(root, wt_path, state_dir=state, branch_name=branch_name, keep_branch=False)
+        except Exception:
+            pass
         raise
     env = dict(os.environ)
     env.update(
@@ -218,10 +232,20 @@ def teardown_worktree(
     keep_branch: bool = False,
 ) -> None:
     """Unlock, remove, and prune a temporary worktree safely."""
+    raw_wt = Path(worktree_path)
+    if raw_wt.is_symlink():
+        raise WorktreeError(f"Refusing to remove symlinked worktree '{raw_wt}'.")
     root = Path(os.path.realpath(repo_root))
-    wt = Path(os.path.realpath(worktree_path))
+    wt = Path(os.path.realpath(raw_wt))
+    state_real: Path | None = None
     if state_dir is not None:
-        wt_root = Path(os.path.realpath(state_dir)) / "worktrees"
+        raw_state = Path(state_dir)
+        if raw_state.is_symlink():
+            raise WorktreeError(f"Refusing to operate on symlinked state_dir '{raw_state}'.")
+        state_real = Path(os.path.realpath(raw_state))
+        wt_root = state_real / "worktrees"
+        if wt_root.is_symlink():
+            raise WorktreeError(f"Refusing to operate on symlinked worktrees root '{wt_root}'.")
         _assert_inside(wt, wt_root)
 
     _run_git(root, ["worktree", "unlock", "--", str(wt)], check=False)
@@ -230,19 +254,20 @@ def teardown_worktree(
 
     rmtree_exc: OSError | None = None
     try:
-        if wt.exists() and state_dir is not None:
-            wt_root = Path(os.path.realpath(state_dir)) / "worktrees"
+        if wt.exists() and not wt.is_symlink() and state_real is not None:
+            wt_root = state_real / "worktrees"
             _assert_inside(wt, wt_root)
             shutil.rmtree(wt, ignore_errors=False)
     except OSError as exc:
         rmtree_exc = exc
     finally:
-        if state_dir is not None:
-            cache_root = Path(os.path.realpath(state_dir)) / "caches"
-            task_cache = cache_root / wt.name
-            if task_cache.exists():
-                _assert_inside(task_cache, cache_root)
-                shutil.rmtree(task_cache, ignore_errors=True)
+        if state_real is not None:
+            cache_root = state_real / "caches"
+            if not cache_root.is_symlink():
+                task_cache = cache_root / wt.name
+                if task_cache.exists() and not task_cache.is_symlink():
+                    _assert_inside(task_cache, cache_root)
+                    shutil.rmtree(task_cache, ignore_errors=True)
 
         if branch_name and not keep_branch:
             safe_branch = _validate_git_ref(branch_name, "branch_name")
@@ -303,6 +328,44 @@ def managed_worktree(
         )
 
 
+def _active_sprint_worktree_name(state_dir: Path) -> str | None:
+    sprint_path = state_dir / "sprint.json"
+    if not sprint_path.is_file() or sprint_path.is_symlink():
+        return None
+    try:
+        data = json.loads(sprint_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "active":
+        return None
+    shared = data.get("shared_worktree")
+    if isinstance(shared, str) and shared.strip():
+        return Path(shared.strip()).name
+    return None
+
+
+def resolve_git_common_dir(repo_or_wt: Path) -> Path | None:
+    """Resolve canonical `--git-common-dir` safely (works for both standard repos and linked worktrees)."""
+    common_proc = run_noninteractive_subprocess(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--git-common-dir"],
+        cwd=repo_or_wt,
+        timeout=15.0,
+    )
+    if common_proc.returncode != 0 or not common_proc.stdout.strip():
+        return None
+    raw_common = Path(common_proc.stdout.strip())
+    return Path(os.path.realpath(raw_common if raw_common.is_absolute() else (repo_or_wt / raw_common)))
+
+
+def _is_repo_worktree(repo_root: Path, candidate: Path) -> bool:
+    git_ptr = candidate / ".git"
+    if git_ptr.is_symlink() or not git_ptr.is_file():
+        return False
+    common_real = resolve_git_common_dir(candidate)
+    repo_common_real = resolve_git_common_dir(repo_root)
+    return common_real is not None and repo_common_real is not None and common_real == repo_common_real
+
+
 def reconcile_worktrees(
     repo_root: str | Path,
     state_dir: str | Path,
@@ -310,17 +373,22 @@ def reconcile_worktrees(
     *,
     now: float | None = None,
 ) -> list[str]:
-    """Reclaim dead-PID leases and prune orphan `.bcb/worktrees/*` while preserving `.bot-proposals/`."""
+    """Reclaim dead-PID leases and prune orphan `.bcb/worktrees/*` while preserving `.bot-proposals/` & active sprints."""
+    raw_state = Path(state_dir)
+    if raw_state.is_symlink():
+        raise WorktreeError(f"Refusing to reconcile symlinked state_dir '{raw_state}'.")
     root = Path(os.path.realpath(repo_root))
-    state = Path(os.path.realpath(state_dir))
+    state = Path(os.path.realpath(raw_state))
     reclaimed: list[str] = []
     worktrees_root = state / "worktrees"
 
+    # Snapshot orphan candidates under the lease lock, then release before git/rmtree subprocesses.
+    orphan_entries: list[Path] = []
     try:
         with lease_registry.locked():
             lease_registry.reclaim_stale(now=now)
             active_ids = {rec.lease_id for rec in lease_registry.list_active()}
-
+            sprint_wt_name = _active_sprint_worktree_name(state)
             if worktrees_root.is_dir() and not worktrees_root.is_symlink():
                 for entry in sorted(worktrees_root.iterdir()):
                     if entry.is_symlink() or not entry.is_dir():
@@ -330,22 +398,27 @@ def reconcile_worktrees(
                     except WorktreeError:
                         continue
                     task_id = entry.name
-                    if task_id in active_ids:
+                    if task_id in active_ids or (sprint_wt_name and task_id == sprint_wt_name):
                         continue
-                    # Detect branch name from worktree HEAD before removal so orphan bot/* branch cleans up too.
-                    branch_proc = run_noninteractive_subprocess(
-                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                        cwd=entry,
-                        timeout=15.0,
-                    )
-                    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
-                    if branch == "HEAD" or not (branch and branch.startswith("bot/")):
-                        branch = None
-                    try:
-                        teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
-                        reclaimed.append(task_id)
-                    except (OSError, WorktreeError):
-                        continue
+                    orphan_entries.append(entry)
+
+        for entry in orphan_entries:
+            task_id = entry.name
+            branch: str | None = None
+            if _is_repo_worktree(root, entry):
+                branch_proc = run_noninteractive_subprocess(
+                    ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=entry,
+                    timeout=15.0,
+                )
+                cand_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+                if cand_branch and cand_branch != "HEAD" and cand_branch.startswith("bot/"):
+                    branch = cand_branch
+            try:
+                teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
+                reclaimed.append(task_id)
+            except (OSError, WorktreeError):
+                continue
     finally:
         _run_git(root, ["worktree", "prune"], check=False)
     return reclaimed
@@ -359,7 +432,12 @@ def _write_rebase_status_locked(p_dir: Path, bundle_dir: Path, status: str) -> b
     """Persist `rebase_status` ONLY if `bundle_dir` and `state-packet.v1.json` still exist under lock."""
     with AtomicFileLock(p_dir / ".proposals"):
         packet_path = bundle_dir / "state-packet.v1.json"
-        if not bundle_dir.is_dir() or not packet_path.is_file() or packet_path.is_symlink():
+        if (
+            bundle_dir.is_symlink()
+            or not bundle_dir.is_dir()
+            or not packet_path.is_file()
+            or packet_path.is_symlink()
+        ):
             return False
         try:
             fresh = _load_json(packet_path)
@@ -416,11 +494,15 @@ def tag_proposal_conflicts(
                 judge_data = _load_json(judge_path) if judge_path.is_file() else {}
                 if not isinstance(packet, dict) or not isinstance(judge_data, dict):
                     continue
+                q_raw = float(judge_data.get("q_score", 0.0))
+                s_raw = float(judge_data.get("s_blast", 0.0))
+                if not (math.isfinite(q_raw) and math.isfinite(s_raw)):
+                    continue
                 sort_key = (
-                    -float(judge_data.get("q_score", 0.0)),
+                    -q_raw,
                     ROLE_CRITICALITY.get(str(packet.get("role", "custom")), 99),
                     int(judge_data.get("upstream_dep_order", 0)),
-                    float(judge_data.get("s_blast", 0.0)),
+                    s_raw,
                     str(packet.get("proposal_id", bundle_dir.name)),
                 )
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
@@ -440,7 +522,7 @@ def tag_proposal_conflicts(
         try:
             for _sort_key, bundle_dir, packet, patch_path in candidates:
                 proposal_id = str(packet.get("proposal_id", bundle_dir.name))
-                if not bundle_dir.is_dir() or not patch_path.is_file():
+                if bundle_dir.is_symlink() or not bundle_dir.is_dir() or not patch_path.is_file():
                     continue
                 if patch_path.is_symlink():
                     status = "NEEDS_REBASE"
@@ -491,10 +573,20 @@ def tag_proposal_conflicts(
                                 cwd=probe_wt,
                                 timeout=15.0,
                             )
+                            run_noninteractive_subprocess(
+                                ["git", "-c", "core.hooksPath=/dev/null", "clean", "-fd"],
+                                cwd=probe_wt,
+                                timeout=15.0,
+                            )
                     else:
                         status = "NEEDS_REBASE"
                         run_noninteractive_subprocess(
                             ["git", "-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD"],
+                            cwd=probe_wt,
+                            timeout=15.0,
+                        )
+                        run_noninteractive_subprocess(
+                            ["git", "-c", "core.hooksPath=/dev/null", "clean", "-fd"],
                             cwd=probe_wt,
                             timeout=15.0,
                         )

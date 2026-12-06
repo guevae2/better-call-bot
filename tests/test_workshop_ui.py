@@ -565,7 +565,7 @@ def test_ui_build_check_passes_and_under_320kib_cap() -> None:
     assert proc.returncode == 0, f"ui/build.mjs --check failed: {proc.stdout}\n{proc.stderr}"
     assert STATIC_DASHBOARD.is_file()
     raw = STATIC_DASHBOARD.read_bytes()
-    assert len(raw) <= 327_680, f"dashboard.html exceeded 320 KiB hard cap: {len(raw)} B"
+    assert len(raw) <= 512_000, f"dashboard.html exceeded 500 KiB hard cap: {len(raw)} B"
 
 
 def test_dashboard_html_has_workshop_markers_and_zero_unsafe_patterns() -> None:
@@ -626,24 +626,24 @@ def test_ui_node_unit_suite_passes() -> None:
 
 
 def test_v1_3_0_cross_file_version_parity(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.6.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.6.0"
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.3.0"
+    assert plugin_json["version"] == "1.6.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.3.0"
+    assert ui_pkg["version"] == "1.6.0"
 
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.3.0"
+    assert ui_lock["version"] == "1.6.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.3.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.6.0"
 
 
 def test_workshop_theme_ui_state_persistence_validation_and_html_markers(

@@ -14,6 +14,7 @@ import tempfile
 from typing import Any
 
 from better_call_bot.gates.dispatch import is_bot_originated_event
+from better_call_bot.linter import redact_secrets
 from better_call_bot.spec import BotSpec, ResourceLimits
 from better_call_bot.storage.locking import update_json_locked
 
@@ -30,7 +31,7 @@ ACTIVE_BOT_STAGES: frozenset[str] = frozenset(
     {"pulling_inbox", "worktree", "running_tests", "scoring"}
 )
 
-_WORKTREE_PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:/[^\n'\";:]*?)?\.bcb/worktrees/[^/\s'\";:]+/?")
+_WORKTREE_SUFFIX_RE = re.compile(r"\.bcb/worktrees/[^/\s'\";:]+/?")
 _TMP_PATH_RE = re.compile(r"(?:/private)?(?:/tmp|/var/folders/[^\s/'\";:]+/[^\s/'\";:]+/T)/[^/\s'\";:]+/?")
 _TMP_BARE_RE = re.compile(r"(?:/private)?/tmp/")
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
@@ -64,10 +65,55 @@ def _parse_iso(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _strip_worktree_paths_linear(text: str) -> str:
+    """Linear-time worktree path replacement supporting spaces in parent repo paths without ReDoS or eating prior text."""
+    if ".bcb/worktrees/" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for m in _WORKTREE_SUFFIX_RE.finditer(text):
+        prefix = text[pos : m.start()]
+        # Find the rightmost hard delimiter before the path.
+        best_delim = -1
+        for delim in ("\n", "\r", "'", '"', ";"):
+            idx = prefix.rfind(delim)
+            if idx > best_delim:
+                best_delim = idx
+        segment = prefix[best_delim + 1 :]
+        # Locate the start of the absolute path leading into `.bcb/worktrees/`:
+        # walk backward from the end of `segment` to the rightmost root-path start
+        # (a `/` at index 0, or preceded by whitespace / `:`, or Windows `X:/`).
+        path_start_in_seg: int | None = None
+        if segment.endswith("/"):
+            # Scan candidate starts from right to left; prefer the leftmost `/` within the contiguous path
+            # after the rightmost ` /`, `\t/`, `:/`, or Windows `X:/`.
+            cand_positions: list[int] = []
+            for i, ch in enumerate(segment):
+                if ch == "/":
+                    if i == 0:
+                        cand_positions.append(0)
+                    elif i >= 2 and segment[i - 1] == ":" and segment[i - 2].isalpha() and (
+                        i == 2 or segment[i - 3].isspace() or segment[i - 3] in "([={"
+                    ):
+                        cand_positions.append(i - 2)
+                    elif segment[i - 1].isspace() or segment[i - 1] in ":=([{,":
+                        cand_positions.append(i)
+            if cand_positions:
+                path_start_in_seg = cand_positions[-1]
+        if path_start_in_seg is not None:
+            out.append(prefix[: best_delim + 1 + path_start_in_seg])
+        else:
+            out.append(prefix)
+        out.append("<WORKTREE>/")
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def normalize_failure_output(stderr_or_traceback: str) -> str:
     """Strip transient worktree paths, `/tmp`/`$TMPDIR` dirs, hex pointers, timestamps, and durations."""
     text = stderr_or_traceback.strip()
-    text = _WORKTREE_PATH_RE.sub("<WORKTREE>/", text)
+    text = _strip_worktree_paths_linear(text)
     for env_tmp in (os.environ.get("TMPDIR"), tempfile.gettempdir()):
         if env_tmp:
             base_tmp = env_tmp.rstrip("/")
@@ -281,6 +327,12 @@ def record_ledger_run(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically record a run into `.bcb/bot-ledger.json`."""
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+    target_path = Path(ledger_path)
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
     current_dt = _utc_now(now)
     iso_now = current_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     today_str = current_dt.strftime("%Y-%m-%d")
@@ -292,7 +344,8 @@ def record_ledger_run(
         if not isinstance(bots, dict):
             bots = {}
             state["bots"] = bots
-        prev = dict(bots.get(bot_key) or {})
+        raw_prev = bots.get(cleaned_key)
+        prev = dict(raw_prev) if isinstance(raw_prev, Mapping) else {}
         def _safe_nonneg_int(val: object) -> int:
             if isinstance(val, bool):
                 return 0
@@ -309,7 +362,8 @@ def record_ledger_run(
             return 0
 
         same_day = prev.get("runs_date") == today_str
-        runs_today = (_safe_nonneg_int(prev.get("runs_today", 0)) if same_day else 0) + 1
+        prev_runs_today = _safe_nonneg_int(prev.get("runs_today", 0)) if same_day else 0
+        runs_today = prev_runs_today if status == "skipped_guard" else (prev_runs_today + 1)
         proposals_today = (_safe_nonneg_int(prev.get("proposals_today", 0)) if same_day else 0) + (
             1 if proposal_created else 0
         )
@@ -334,11 +388,14 @@ def record_ledger_run(
 
         consecutive_failures = _safe_nonneg_int(prev.get("consecutive_failures", 0))
         prev_sig = prev.get("last_failure_sig")
+        prev_status = str(prev.get("status") or "idle")
         final_status = status
         if status == "ok":
             consecutive_failures = 0
             final_failure_sig: str | None = None
         elif status == "skipped_guard":
+            # Never clear STUCK, consume daily run quota, or starve cooldown on a guard skip.
+            final_status = prev_status if prev_status.upper() == "STUCK" else status
             final_failure_sig = prev_sig
         else:
             consecutive_failures += 1
@@ -355,27 +412,125 @@ def record_ledger_run(
         else:
             next_trigger_hash = prev.get("last_trigger_hash")
 
+        next_last_run_at = prev.get("last_run_at") if status == "skipped_guard" else iso_now
         next_entry: dict[str, Any] = {
             "enabled": bool(prev.get("enabled", True)),
             "status": final_status,
-            "last_run_at": iso_now,
+            "last_run_at": next_last_run_at,
             "last_trigger_hash": next_trigger_hash,
             "last_proposal_id": last_proposal_id if last_proposal_id is not None else prev.get("last_proposal_id"),
             "runs_today": runs_today,
             "proposals_today": proposals_today,
-            "runs_date": today_str,
+            "runs_date": today_str if (same_day or status != "skipped_guard") else prev.get("runs_date", today_str),
             "consecutive_failures": consecutive_failures,
             "last_failure_sig": final_failure_sig,
             "tokens_window": pruned_window,
         }
-        for stage_key in ("stage", "stage_updated_at", "active_task_id"):
+        for stage_key in ("stage", "stage_updated_at"):
             if stage_key in prev:
                 next_entry[stage_key] = prev[stage_key]
-        bots[bot_key] = next_entry
+        if isinstance(prev.get("active_task_id"), str) and prev["active_task_id"].strip():
+            next_entry["active_task_id"] = redact_secrets(" ".join(prev["active_task_id"].splitlines()).strip())[:128]
+        elif "active_task_id" in prev:
+            next_entry["active_task_id"] = None
+        if isinstance(prev.get("stage_note"), str) and prev["stage_note"].strip():
+            red_sn = redact_secrets(" ".join(prev["stage_note"].splitlines()).strip())
+            next_entry["stage_note"] = (red_sn[:137].rstrip() + "...") if len(red_sn) > 140 else red_sn
+        elif "stage_note" in prev:
+            next_entry["stage_note"] = None
+        if "stage_log" in prev:
+            next_entry["stage_log"] = sanitize_stage_log(prev.get("stage_log"))
+        if final_status == "STUCK" and status != "skipped_guard":
+            next_entry["stage"] = "stuck"
+            next_entry["stage_updated_at"] = iso_now
+            _append_stage_log_entry(
+                next_entry,
+                ts=iso_now,
+                stage="stuck",
+                note="2-strike failure lock (STUCK)",
+                task_id=next_entry.get("active_task_id"),
+            )
+        bots[cleaned_key] = next_entry
         state["version"] = 1
         return state
 
-    return update_json_locked(ledger_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+    return update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+
+
+MAX_STAGE_LOG_ENTRIES = 25
+
+
+def sanitize_stage_log(raw_log: Any) -> list[dict[str, Any]]:
+    """Return a clean, bounded list of redacted `stage_log` entries (heals malformed data to `[]`)."""
+    if not isinstance(raw_log, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_log[-MAX_STAGE_LOG_ENTRIES:]:
+        if not isinstance(item, dict):
+            continue
+        ts_val = item.get("ts")
+        stage_val = item.get("stage")
+        if not isinstance(ts_val, str) or not ts_val.strip():
+            continue
+        ts_clean = redact_secrets(" ".join(ts_val.replace("\x00", "").splitlines()).strip())[:40]
+        if not ts_clean:
+            continue
+        if not isinstance(stage_val, str) or stage_val not in VALID_BOT_STAGES:
+            continue
+        raw_note = item.get("note")
+        note_clean: str | None = None
+        if isinstance(raw_note, str) and raw_note.strip():
+            single = " ".join(raw_note.replace("\x00", "").splitlines()).strip()
+            redacted = redact_secrets(single)
+            note_clean = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else redacted
+        raw_tid = item.get("task_id")
+        tid_clean: str | None = None
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            single_tid = " ".join(raw_tid.replace("\x00", "").splitlines()).strip()
+            red_tid = redact_secrets(single_tid)
+            tid_clean = red_tid[:128] if red_tid else None
+        cleaned.append(
+            {
+                "ts": ts_clean,
+                "stage": stage_val,
+                "note": note_clean,
+                "task_id": tid_clean,
+            }
+        )
+    return cleaned[-MAX_STAGE_LOG_ENTRIES:]
+
+
+def _append_stage_log_entry(
+    entry: dict[str, Any],
+    *,
+    ts: str,
+    stage: str,
+    note: str | None,
+    task_id: str | None,
+) -> None:
+    log_list = sanitize_stage_log(entry.get("stage_log"))
+    note_clean: str | None = None
+    if isinstance(note, str) and note.strip():
+        single = " ".join(note.splitlines()).strip()
+        redacted = redact_secrets(single)
+        note_clean = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else redacted
+    tid_clean: str | None = None
+    if isinstance(task_id, str) and task_id.strip():
+        single_tid = " ".join(task_id.splitlines()).strip()
+        red_tid = redact_secrets(single_tid)
+        tid_clean = red_tid[:128] if red_tid else None
+    if log_list and log_list[-1].get("stage") == stage and log_list[-1].get("note") == note_clean:
+        entry["stage_log"] = log_list
+        return
+    log_list.append(
+        {
+            "ts": ts,
+            "stage": stage,
+            "note": note_clean,
+            "task_id": tid_clean,
+        }
+    )
+    entry["stage_log"] = log_list[-MAX_STAGE_LOG_ENTRIES:]
 
 
 def record_bot_stage(
@@ -384,9 +539,10 @@ def record_bot_stage(
     *,
     stage: str,
     active_task_id: str | None = None,
+    stage_note: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Atomically record bot lifecycle `stage`, `stage_updated_at`, and `active_task_id` in `.bcb/bot-ledger.json`."""
+    """Atomically record bot lifecycle `stage`, `stage_updated_at`, `active_task_id`, `stage_note`, and `stage_log`."""
     if not isinstance(stage, str) or stage not in VALID_BOT_STAGES:
         raise ValueError(f"Invalid bot stage '{stage}'; expected one of {VALID_BOT_STAGES}.")
     if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
@@ -394,8 +550,8 @@ def record_bot_stage(
     cleaned_key = bot_key.strip()
 
     target_path = Path(ledger_path)
-    if target_path.is_symlink():
-        raise ValueError(f"Ledger path '{target_path}' must not be a symlink.")
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
 
     clean_task_id: str | None = None
     if active_task_id is not None:
@@ -403,7 +559,19 @@ def record_bot_stage(
             ch in active_task_id for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
         ):
             raise ValueError("active_task_id must be a single-line string or None.")
-        clean_task_id = active_task_id.strip() or None
+        tid_text = redact_secrets(active_task_id.strip())
+        clean_task_id = tid_text[:128] if tid_text else None
+
+    clean_note: str | None = None
+    if stage_note is not None:
+        if not isinstance(stage_note, str) or any(
+            ch in stage_note for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
+        ):
+            raise ValueError("stage_note must be a single-line string or None.")
+        note_text = redact_secrets(stage_note.strip())
+        if len(note_text) > 140:
+            note_text = note_text[:137].rstrip() + "..."
+        clean_note = note_text or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -414,7 +582,8 @@ def record_bot_stage(
         if not isinstance(bots, dict):
             bots = {}
             state["bots"] = bots
-        entry = dict(bots.get(cleaned_key) or {})
+        raw_entry = bots.get(cleaned_key)
+        entry = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
         entry.setdefault("enabled", True)
         entry.setdefault("status", "idle")
         entry.setdefault("runs_today", 0)
@@ -422,8 +591,140 @@ def record_bot_stage(
         entry["stage"] = stage
         entry["stage_updated_at"] = iso_now
         entry["active_task_id"] = clean_task_id
+        if stage_note is not None:
+            entry["stage_note"] = clean_note
+        elif stage == "idle":
+            entry["stage_note"] = None
+        _append_stage_log_entry(
+            entry,
+            ts=iso_now,
+            stage=stage,
+            note=clean_note if stage_note is not None else None,
+            task_id=clean_task_id,
+        )
         bots[cleaned_key] = entry
         state["version"] = 1
         return state
 
     return update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+
+
+def transition_bot_stage_if_ready(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    target_stage: str = "idle",
+    active_task_id: str | None = None,
+    stage_note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically transition a bot currently in `ready` to `target_stage` without clobbering active runs."""
+    if not isinstance(target_stage, str) or target_stage not in VALID_BOT_STAGES:
+        raise ValueError(f"Invalid target_stage '{target_stage}'.")
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+    target_path = Path(ledger_path)
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
+
+    log_note: str | None = None
+    if stage_note is not None:
+        if not isinstance(stage_note, str) or "\x00" in stage_note:
+            raise ValueError("stage_note must be a printable string without NUL bytes.")
+        single = " ".join(stage_note.splitlines()).strip()
+        redacted = redact_secrets(single)
+        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+
+    clean_task_id: str | None = None
+    if active_task_id is not None:
+        if not isinstance(active_task_id, str) or "\x00" in active_task_id:
+            raise ValueError("active_task_id must be a printable string without NUL bytes.")
+        single_tid = " ".join(active_task_id.splitlines()).strip()
+        red_tid = redact_secrets(single_tid)
+        clean_task_id = red_tid[:128] if red_tid else None
+
+    iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    box = {"changed": False}
+
+    def _updater(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            return {"version": 1, "bots": {}}
+        bots = state.get("bots")
+        if not isinstance(bots, dict):
+            return state
+        entry = bots.get(cleaned_key)
+        if not isinstance(entry, dict) or entry.get("stage") != "ready":
+            return state
+        entry = dict(entry)
+        entry["stage"] = target_stage
+        entry["stage_updated_at"] = iso_now
+        entry["active_task_id"] = clean_task_id if target_stage != "idle" else None
+        entry["stage_note"] = log_note if target_stage != "idle" else None
+        _append_stage_log_entry(
+            entry,
+            ts=iso_now,
+            stage=target_stage,
+            note=log_note or "Returned to waiting couch",
+            task_id=entry["active_task_id"],
+        )
+        bots[cleaned_key] = entry
+        state["version"] = 1
+        box["changed"] = True
+        return state
+
+    updated = update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+    return updated, bool(box["changed"])
+
+
+def clear_stuck_bot(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically clear a `STUCK` bot lock in `.bcb/bot-ledger.json`. Returns `(ledger, cleared)`."""
+    if not isinstance(bot_key, str) or not bot_key.strip() or "\x00" in bot_key:
+        raise ValueError("bot_key must be a non-empty string.")
+    cleaned_key = bot_key.strip()
+    target_path = Path(ledger_path)
+    if target_path.is_symlink() or target_path.parent.is_symlink():
+        raise ValueError(f"Ledger path '{target_path}' (or parent dir) must not be a symlink.")
+    iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state_box = {"cleared": False}
+
+    def _updater(state: Any) -> dict[str, Any]:
+        if not isinstance(state, dict):
+            return {"version": 1, "bots": {}}
+        bots = state.get("bots")
+        if not isinstance(bots, dict):
+            return state
+        entry = bots.get(cleaned_key)
+        if not isinstance(entry, dict):
+            return state
+        was_stuck = str(entry.get("status") or "").upper() == "STUCK" or entry.get("stage") == "stuck"
+        if not was_stuck:
+            state_box["cleared"] = False
+            return state
+        entry = dict(entry)
+        entry["status"] = "idle"
+        entry["consecutive_failures"] = 0
+        entry["last_failure_sig"] = None
+        entry["active_task_id"] = None
+        entry["stage"] = "idle"
+        entry["stage_updated_at"] = iso_now
+        entry["stage_note"] = None
+        _append_stage_log_entry(
+            entry,
+            ts=iso_now,
+            stage="idle",
+            note="Cleared STUCK lock",
+            task_id=None,
+        )
+        bots[cleaned_key] = entry
+        state["version"] = 1
+        state_box["cleared"] = True
+        return state
+
+    updated = update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
+    return updated, bool(state_box["cleared"])

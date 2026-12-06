@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
@@ -13,9 +13,18 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import yaml
 
-from better_call_bot.linter import LintError, normalize_line_breaks, validate_markdown_note
+from better_call_bot.linter import (
+    LintError,
+    check_no_banned_prose,
+    check_no_secrets,
+    normalize_line_breaks,
+    validate_markdown_note,
+)
 
 BOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+MAX_MODEL_ID_LEN = 128
+MAX_WATCH_GLOB_LEN = 256
 
 VALID_ROLES = frozenset(
     {
@@ -56,9 +65,9 @@ FORBIDDEN_NOTEBOOK_HOST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\.colab\.googleusercontent\.com\b", re.I),
     re.compile(r"kaggle\.com/+(?:kernels|code)\b", re.I),
     re.compile(r"lightning\.ai/+studio\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*ngrok(?:-free)?\.(?:io|app|dev|pro)\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*trycloudflare\.com\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*cfargotunnel\.com\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])ngrok(?:-free)?\.(?:io|app|dev|pro)\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])trycloudflare\.com\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])cfargotunnel\.com\b", re.I),
 )
 
 FORBIDDEN_OAUTH_SCRAPE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -129,6 +138,7 @@ class RepoConfig:
     min_oracle_score: float = 0.75
     borderline_critique_enabled: bool = False
     github_allow_member: bool = False
+    model_tier_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,6 +160,7 @@ class BotSpec:
     instructions: str
     manifest_sha256: str
     source_path: Path
+    model_name: str | None = None
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -208,12 +219,51 @@ def _is_strict_loopback_host(hostname: str) -> bool:
         return False
 
 
+_NON_CANONICAL_IPV4_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.I)
+_FORBIDDEN_ORACLE_SHELLS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh"}
+)
+
+
+def is_forbidden_oracle_shell(executable: str) -> bool:
+    """Return True if `executable` resolves to a forbidden Unix or Windows shell wrapper."""
+    base = Path(executable.replace("\\", "/")).name.lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return base in _FORBIDDEN_ORACLE_SHELLS
+MAX_REPO_CONFIG_BYTES = 256 * 1024
+
+
+def _normalize_idna_hostname(hostname: str) -> str:
+    raw = unquote(hostname).strip().strip("[]").rstrip(".")
+    if not raw:
+        return ""
+    try:
+        ipaddress.ip_address(raw)
+        return raw.lower()
+    except ValueError:
+        pass
+    try:
+        return raw.encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError:
+        return raw.rstrip(".").lower()
+
+
 def _is_non_public_ip_literal(hostname: str) -> bool:
-    host = hostname.strip().lower().strip("[]").rstrip(".")
+    host = _normalize_idna_hostname(hostname)
     if not host:
         return True
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
+    parts = host.split(".")
+    if 1 <= len(parts) <= 4 and all(_NON_CANONICAL_IPV4_LABEL_RE.match(p) for p in parts):
+        # Reject integer/hex/octal/shortened IPv4 literals (e.g. 2130706433, 0x7f000001, 127.1, 0177.0.0.1)
+        if len(parts) != 4 or any(
+            p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts
+        ):
+            return True
     try:
         return is_non_public_ip(host)
     except ValueError:
@@ -315,8 +365,9 @@ def validate_backend_config(
                 path=path,
             )
         if parsed.hostname:
+            norm_host = _normalize_idna_hostname(unquote(parsed.hostname))
             norm_path = re.sub(r"/+", "/", unquote(parsed.path or ""))
-            _check_tos_and_oauth(f"{unquote(parsed.hostname)}{norm_path}", line=line, path=path)
+            _check_tos_and_oauth(f"{norm_host}{norm_path}", line=line, path=path)
 
         if llm_backend == "local_http":
             if parsed.scheme != "http" or not parsed.hostname or not _is_strict_loopback_host(parsed.hostname):
@@ -341,9 +392,32 @@ def validate_backend_config(
             )
 
 
+def _validate_oracle_command(cmd: Any, field_name: str, p: Path, *, allow_empty: bool) -> list[str]:
+    if not isinstance(cmd, list) or (not allow_empty and not cmd) or not all(isinstance(x, str) and x for x in cmd):
+        req = "a list" if allow_empty else "a non-empty list"
+        raise BotSpecError(f"config.oracle.{field_name} must be {req} of strings.", line=1, path=p)
+    for tok in cmd:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+            raise BotSpecError(
+                f"config.oracle.{field_name} must not contain control characters or newlines.",
+                line=1,
+                path=p,
+            )
+    if cmd:
+        if is_forbidden_oracle_shell(cmd[0]):
+            raise BotSpecError(
+                f"config.oracle.{field_name} must not invoke shell wrapper '{cmd[0]}'.",
+                line=1,
+                path=p,
+            )
+    return list(cmd)
+
+
 def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = None) -> RepoConfig:
     """Load optional `.bcb/config.yaml` repository configuration."""
     p = Path(config_path)
+    if p.is_symlink() or p.parent.is_symlink():
+        raise BotSpecError(f"Repo config path '{p}' (or parent dir) must not be a symlink.", line=1, path=p)
     if repo_root is not None:
         root_real = Path(os.path.realpath(repo_root))
         p_real = Path(os.path.realpath(p))
@@ -353,7 +427,14 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
             raise BotSpecError(f"Repo config path '{p}' escapes '{root_real}'.", line=1, path=p) from exc
     if not p.exists():
         return RepoConfig()
-    raw = normalize_line_breaks(p.read_text(encoding="utf-8"))
+    if not p.is_file():
+        raise BotSpecError(f"Repo config path '{p}' must be a regular file.", line=1, path=p)
+    try:
+        if p.stat().st_size > MAX_REPO_CONFIG_BYTES:
+            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
+        raw = normalize_line_breaks(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BotSpecError(f"Unable to read repo config '{p}': {exc}", line=1, path=p) from exc
     try:
         loaded = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
@@ -384,12 +465,12 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         oracle_cfg = {}
     if not isinstance(oracle_cfg, dict):
         raise BotSpecError("config.oracle must be a mapping.", line=1, path=p)
-    test_cmd = oracle_cfg.get("test_command", ["pytest", "-q"])
-    lint_cmd = oracle_cfg.get("lint_command", [])
-    if not isinstance(test_cmd, list) or not test_cmd or not all(isinstance(x, str) and x for x in test_cmd):
-        raise BotSpecError("config.oracle.test_command must be a non-empty list of strings.", line=1, path=p)
-    if not isinstance(lint_cmd, list) or not all(isinstance(x, str) and x for x in lint_cmd):
-        raise BotSpecError("config.oracle.lint_command must be a list of strings.", line=1, path=p)
+    test_cmd = _validate_oracle_command(
+        oracle_cfg.get("test_command", ["pytest", "-q"]), "test_command", p, allow_empty=False
+    )
+    lint_cmd = _validate_oracle_command(
+        oracle_cfg.get("lint_command", []), "lint_command", p, allow_empty=True
+    )
 
     judge_cfg = data.get("judge")
     if judge_cfg is None:
@@ -407,6 +488,27 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
     if type(raw_allow_member) is not bool:
         raise BotSpecError("config.github_allow_member must be a boolean.", line=1, path=p)
 
+    raw_tier_map = data.get("model_tier_map")
+    tier_map: dict[str, str] = {}
+    if raw_tier_map is not None:
+        if not isinstance(raw_tier_map, dict):
+            raise BotSpecError("config.model_tier_map must be a mapping.", line=1, path=p)
+        for k, v in raw_tier_map.items():
+            if not isinstance(k, str) or k not in VALID_TIERS:
+                raise BotSpecError(
+                    f"config.model_tier_map key {k!r} must be one of {sorted(VALID_TIERS)}.",
+                    line=1,
+                    path=p,
+                )
+            if v is None:
+                continue
+            tier_map[k] = validate_model_id(
+                v,
+                field_name=f"config.model_tier_map.{k}",
+                line=1,
+                path=p,
+            )
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
@@ -416,7 +518,186 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         min_oracle_score=float(min_score),
         borderline_critique_enabled=critique,
         github_allow_member=raw_allow_member,
+        model_tier_map=tier_map,
     )
+
+
+def validate_model_id(
+    raw: Any,
+    *,
+    field_name: str = "model_name",
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate a concrete LLM model identifier without allowing secrets, URLs, or whitespace."""
+    if not isinstance(raw, str):
+        raise BotSpecError(f"Field '{field_name}' must be a string.", line=line, path=path)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in raw):
+        raise BotSpecError(
+            f"Field '{field_name}' must not contain control or newline characters.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_MODEL_ID_LEN:
+        raise BotSpecError(
+            f"Field '{field_name}' must be 1..{MAX_MODEL_ID_LEN} characters.",
+            line=line,
+            path=path,
+        )
+    if any(ch.isspace() for ch in cleaned) or ".." in cleaned or "://" in cleaned:
+        raise BotSpecError(
+            f"Field '{field_name}' contains forbidden whitespace, '..', or URL scheme.",
+            line=line,
+            path=path,
+        )
+    if not MODEL_ID_RE.match(cleaned):
+        raise BotSpecError(
+            f"Field '{field_name}' has invalid characters (expected ^[A-Za-z0-9][A-Za-z0-9._:/@-]{{0,127}}$).",
+            line=line,
+            path=path,
+        )
+    try:
+        check_no_secrets(cleaned, field_name=field_name)
+    except LintError as exc:
+        raise BotSpecError(str(exc), line=line, path=path) from exc
+    _check_tos_and_oauth(cleaned, line=line, path=path)
+    return cleaned
+
+
+def resolve_model_id(
+    spec: BotSpec,
+    repo_config: RepoConfig | None = None,
+    *,
+    tier_override: str | None = None,
+) -> str:
+    """Resolve concrete HTTP model ID: `spec.model_name` -> `repo_config.model_tier_map[tier]` -> `tier`."""
+    effective_tier = tier_override if (tier_override in VALID_TIERS) else spec.model_tier
+    if spec.model_name:
+        return spec.model_name
+    if repo_config is not None:
+        mapped = repo_config.model_tier_map.get(effective_tier)
+        if mapped:
+            return mapped
+    return effective_tier
+
+
+def validate_watch_glob(
+    raw: Any,
+    *,
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate a repo-relative `trigger.watch_globs` pattern."""
+    if not isinstance(raw, str):
+        raise BotSpecError("trigger.watch_globs entries must be strings.", line=line, path=path)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in raw):
+        raise BotSpecError(
+            "trigger.watch_globs entries must not contain control characters.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_WATCH_GLOB_LEN:
+        raise BotSpecError(
+            f"trigger.watch_globs entries must be 1..{MAX_WATCH_GLOB_LEN} characters.",
+            line=line,
+            path=path,
+        )
+    if "\\" in cleaned or cleaned.startswith("/"):
+        raise BotSpecError(
+            f"trigger.watch_globs pattern '{cleaned}' must be repo-relative POSIX (no leading '/' or '\\').",
+            line=line,
+            path=path,
+        )
+    parts = [p for p in cleaned.split("/") if p]
+    if ".." in parts or "." in parts:
+        raise BotSpecError(
+            f"trigger.watch_globs pattern '{cleaned}' must not contain '.' or '..' segments.",
+            line=line,
+            path=path,
+        )
+    return cleaned
+
+
+def _glob_segment_match(seg: str, pat: str) -> bool:
+    """Linear-time two-pointer glob match for a single POSIX path segment (`*` and `?`)."""
+    si = pi = 0
+    star_pi = -1
+    star_si = 0
+    slen, plen = len(seg), len(pat)
+    while si < slen:
+        if pi < plen and (pat[pi] == "?" or pat[pi] == seg[si]):
+            si += 1
+            pi += 1
+        elif pi < plen and pat[pi] == "*":
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+        else:
+            return False
+    while pi < plen and pat[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+def match_watch_glob(rel_path: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a `watch_globs` pattern with `**` support."""
+    if not isinstance(rel_path, str) or not isinstance(pattern, str):
+        return False
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    pat = pattern.strip()
+    if not norm or not pat or ".." in norm.split("/"):
+        return False
+    if pat.endswith("/"):
+        pat = pat + "**"
+    while pat.startswith("./"):
+        pat = pat[2:]
+    p_parts = [p for p in norm.split("/") if p]
+    g_parts = [g for g in pat.split("/") if g]
+    if not p_parts or not g_parts:
+        return False
+
+    m, n = len(p_parts), len(g_parts)
+    dp = [[False] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = True
+    for j in range(1, n + 1):
+        if g_parts[j - 1] == "**":
+            dp[0][j] = dp[0][j - 1]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            g_seg = g_parts[j - 1]
+            if g_seg == "**":
+                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]
+            elif dp[i - 1][j - 1] and _glob_segment_match(p_parts[i - 1], g_seg):
+                dp[i][j] = True
+    return dp[m][n]
+
+
+def match_watch_globs(rel_paths: Sequence[str], patterns: Sequence[str]) -> list[str]:
+    """Return sorted unique normalized paths from `rel_paths` matching any pattern in `patterns`."""
+    if not patterns:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw in rel_paths:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.replace("\\", "/").strip().lstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in seen:
+            continue
+        if any(match_watch_glob(norm, pat) for pat in patterns):
+            seen.add(norm)
+            matched.append(norm)
+    return sorted(matched)
 
 
 def resolve_mode(
@@ -530,13 +811,16 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
     if not resolved_path.is_file():
         raise BotSpecError(f"Bot spec file not found: {resolved_path}", line=1, path=raw_path)
 
-    raw_text = resolved_path.read_text(encoding="utf-8")
+    try:
+        raw_text = resolved_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise BotSpecError(f"Bot spec file is not valid UTF-8: {resolved_path}", line=1, path=resolved_path) from exc
     normalized = normalize_line_breaks(raw_text)
     manifest_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
     _check_tos_and_oauth(normalized, line=1, path=resolved_path)
     try:
-        validate_markdown_note(normalized, check_banned_prose=True, field_name="bot spec")
+        validate_markdown_note(normalized, check_banned_prose=False, field_name="bot spec")
     except LintError as exc:
         raise BotSpecError(str(exc), line=1, path=resolved_path) from exc
 
@@ -556,6 +840,57 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
 
     def line_of(key: str, default: int = fm_start_line) -> int:
         return key_lines.get(key, default)
+
+    raw_model_name = data.get("model_name")
+    model_name: str | None = None
+    if raw_model_name is not None:
+        model_name = validate_model_id(
+            raw_model_name,
+            field_name="model_name",
+            line=line_of("model_name"),
+            path=resolved_path,
+        )
+
+    # Check banned vendor/model prose everywhere EXCEPT the structured `model_name` frontmatter value.
+    try:
+        if model_name is None:
+            check_no_banned_prose(normalized, field_name="bot spec")
+        else:
+            masked_fm = fm_text
+            try:
+                root_node = yaml.compose(fm_text)
+                if isinstance(root_node, yaml.MappingNode):
+                    spans: list[tuple[int, int]] = []
+                    for k_node, v_node in root_node.value:
+                        if getattr(k_node, "value", None) == "model_name":
+                            s_idx = getattr(getattr(v_node, "start_mark", None), "index", None)
+                            e_idx = getattr(getattr(v_node, "end_mark", None), "index", None)
+                            if isinstance(s_idx, int) and isinstance(e_idx, int) and 0 <= s_idx <= e_idx <= len(fm_text):
+                                spans.append((s_idx, e_idx))
+                    for s_idx, e_idx in sorted(spans, reverse=True):
+                        span_text = masked_fm[s_idx:e_idx]
+                        first_nl = span_text.find("\n")
+                        if first_nl != -1:
+                            head_line = span_text[:first_nl]
+                            hash_pos = head_line.find("#")
+                            comment_tail = head_line[hash_pos:] if hash_pos != -1 else ""
+                            trailing_nl = "\n" if span_text.endswith("\n") else ""
+                            replacement = f" model_id {comment_tail}\n{trailing_nl}" if comment_tail else f" model_id{trailing_nl}"
+                        else:
+                            replacement = " model_id"
+                        masked_fm = f"{masked_fm[:s_idx]}{replacement}{masked_fm[e_idx:]}"
+            except yaml.YAMLError:
+                pass
+            check_no_banned_prose(f"{masked_fm}\n{body}", field_name="bot spec")
+            for k, v in data.items():
+                if k == "model_name":
+                    continue
+                if isinstance(v, str):
+                    check_no_banned_prose(v, field_name=f"bot spec ({k})")
+                elif isinstance(v, (list, dict)):
+                    check_no_banned_prose(yaml.safe_dump(v, sort_keys=False), field_name=f"bot spec ({k})")
+    except LintError as exc:
+        raise BotSpecError(str(exc), line=1, path=resolved_path) from exc
 
     name = data.get("name")
     if not isinstance(name, str) or not BOT_NAME_RE.match(name):
@@ -642,23 +977,50 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
     raw_globs = raw_trigger.get("watch_globs")
     if raw_globs is None:
         raw_globs = []
-    if not isinstance(raw_globs, list) or not all(isinstance(g, str) and g.strip() for g in raw_globs):
+    if not isinstance(raw_globs, list):
         raise BotSpecError(
             "trigger.watch_globs must be a list of non-empty glob strings.",
             line=line_of("trigger.watch_globs", line_of("trigger")),
             path=resolved_path,
         )
-    cron_val = raw_trigger.get("cron")
-    if cron_val is not None and not isinstance(cron_val, str):
-        raise BotSpecError(
-            "trigger.cron must be a string when specified.",
-            line=line_of("trigger.cron", line_of("trigger")),
+    cleaned_globs = [
+        validate_watch_glob(
+            g,
+            line=line_of("trigger.watch_globs", line_of("trigger")),
             path=resolved_path,
         )
+        for g in raw_globs
+    ]
+    if t_type == "event" and not cleaned_globs:
+        raise BotSpecError(
+            "trigger.watch_globs must be non-empty when trigger.type is 'event'.",
+            line=line_of("trigger.watch_globs", line_of("trigger")),
+            path=resolved_path,
+        )
+    cron_val = raw_trigger.get("cron")
+    cleaned_cron: str | None = None
+    if cron_val is not None:
+        if not isinstance(cron_val, str) or not cron_val.strip():
+            raise BotSpecError(
+                "trigger.cron must be a non-empty string when specified.",
+                line=line_of("trigger.cron", line_of("trigger")),
+                path=resolved_path,
+            )
+        cleaned_cron = cron_val.strip()
+        from better_call_bot.scheduler import validate_cron_expression
+
+        try:
+            validate_cron_expression(cleaned_cron)
+        except ValueError as exc:
+            raise BotSpecError(
+                str(exc),
+                line=line_of("trigger.cron", line_of("trigger")),
+                path=resolved_path,
+            ) from exc
     trigger_cfg = TriggerConfig(
         type=t_type,
-        cron=cron_val,
-        watch_globs=tuple(raw_globs),
+        cron=cleaned_cron,
+        watch_globs=tuple(cleaned_globs),
         cooldown_seconds=cooldown,
     )
 
@@ -886,4 +1248,35 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         instructions=body,
         manifest_sha256=manifest_sha256,
         source_path=resolved_path,
+        model_name=model_name,
     )
+
+
+def detect_default_test_command(repo_root: str | Path) -> list[str]:
+    """Detect the default shell-free oracle test command (`pytest` vs `node --test`) for a repo."""
+    root = Path(repo_root)
+    if not root.is_dir() or root.is_symlink():
+        return ["pytest", "-q"]
+
+    python_markers = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py")
+    if any((root / name).exists() and not (root / name).is_symlink() for name in python_markers):
+        return ["pytest", "-q"]
+
+    for test_dir_name in ("tests", "test"):
+        test_dir = root / test_dir_name
+        if test_dir.is_dir() and not test_dir.is_symlink():
+            if any(p.is_file() and not p.is_symlink() for p in test_dir.glob("*.py")):
+                return ["pytest", "-q"]
+
+    pkg_path = root / "package.json"
+    if pkg_path.is_file() and not pkg_path.is_symlink():
+        return ["node", "--test"]
+
+    for test_dir_name in ("tests", "test", "__tests__"):
+        test_dir = root / test_dir_name
+        if test_dir.is_dir() and not test_dir.is_symlink():
+            for ext in ("*.mjs", "*.js", "*.cjs"):
+                if any(p.is_file() and not p.is_symlink() for p in test_dir.glob(ext)):
+                    return ["node", "--test"]
+
+    return ["pytest", "-q"]

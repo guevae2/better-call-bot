@@ -4,7 +4,20 @@ export type WorkshopThemeId = "studio" | "skyship" | "island" | "cyber";
 
 export type ProposalAction = "apply" | "draft_pr" | "revise" | "dismiss";
 
-export type PreviewActionType = ProposalAction | "upsert_bot" | "update_repo_config";
+export type PreviewActionType =
+  | ProposalAction
+  | "upsert_bot"
+  | "update_repo_config"
+  | "queue_task"
+  | "clear_stuck"
+  | "init_repo";
+
+export interface WorkspaceEntry {
+  repo_path: string;
+  name: string;
+  source: "active" | "registered" | "recent";
+  has_bots: boolean;
+}
 
 export type BotStage =
   | "idle"
@@ -44,29 +57,64 @@ export interface ExceptionItem {
   detail: string;
 }
 
+export interface BotStageLogEntry {
+  ts: string;
+  stage: BotStage | string;
+  note?: string | null;
+  task_id?: string | null;
+}
+
+export interface SprintHistoryEntry {
+  ts: string;
+  phase: string;
+  bot?: string | null;
+  note?: string | null;
+}
+
+export interface SprintStateSummary {
+  version: number;
+  sprint_id: string;
+  status: "active" | "completed" | "aborted" | string;
+  goal: string;
+  phase: string;
+  current_bot: string | null;
+  shared_worktree: string | null;
+  shared_branch: string | null;
+  audit_loop: number;
+  max_audit_loops: number;
+  started_at: string;
+  updated_at: string;
+  history?: SprintHistoryEntry[];
+}
+
 export interface BotFleetItem {
   bot_key: string;
   enabled: boolean;
+  manifest_enabled?: boolean;
   status: string;
   runs_today: number;
   last_run_at: string | null;
   stage?: BotStage;
   stage_updated_at?: string | null;
   active_task_id?: string | null;
+  stage_note?: string | null;
   name?: string;
   role?: string;
   mode?: BotMode | string;
   llm_backend?: LlmBackend | string;
   llm_endpoint?: string | null;
   model_tier?: string;
+  model_name?: string | null;
   goal?: string;
   instructions?: string;
   trigger_type?: TriggerType | string;
   cron?: string | null;
+  watch_globs?: string[];
   cooldown_seconds?: number;
   last_updated?: string | null;
   last_title?: string | null;
   blocked_reason?: string | null;
+  stage_log?: BotStageLogEntry[];
 }
 
 export interface RepoConfigSummary {
@@ -74,6 +122,25 @@ export interface RepoConfigSummary {
   min_oracle_score: number;
   test_command: string[];
   lint_command: string[];
+  model_tier_map?: Record<string, string>;
+}
+
+export interface ScheduleStatusSummary {
+  sidecars: Array<{
+    sidecar_id: string | null;
+    cron: string | null;
+    tz: string | null;
+    wake: string | null;
+    enabled: boolean;
+    covers_repo: boolean;
+    valid: boolean;
+  }>;
+  systemd_timers: Array<{ name: string; enabled: boolean }>;
+  launchd_agents: string[];
+  workflows: string[];
+  active_count: number;
+  installed_count: number;
+  summary: string;
 }
 
 export interface UiState {
@@ -90,6 +157,9 @@ export interface DashboardStateResponse {
   exceptions: ExceptionItem[];
   bots: BotFleetItem[];
   repo_config?: RepoConfigSummary;
+  schedule_status?: ScheduleStatusSummary;
+  sprint_state?: SprintStateSummary | null;
+  workspaces?: WorkspaceEntry[];
   ui_state: UiState;
   error?: string;
 }
@@ -175,10 +245,12 @@ export interface BotFormDraft {
   llm_backend: LlmBackend;
   llm_endpoint: string;
   model_tier: string;
+  model_name: string;
   goal: string;
   instructions: string;
   trigger_type: TriggerType;
   cron: string;
+  watch_globs: string;
   cooldown_seconds: string;
   enabled: boolean;
   autoSwitchHint: boolean;
@@ -189,11 +261,31 @@ export interface RepoConfigDraft {
   min_oracle_score: string;
   test_command: string;
   lint_command: string;
+  tier_1_local: string;
+  tier_2_balanced: string;
+  tier_3_deep: string;
+}
+
+export interface RunTaskDraft {
+  botName: string;
+  botKey: string;
+  backend: LlmBackend;
+  mode: BotMode;
+  goal: string;
+  body: string;
+  target_files: string;
+  run_now: boolean;
+}
+
+export interface OpenRepoDraft {
+  path: string;
 }
 
 export type ActiveDrawer =
   | { kind: "bot"; draft: BotFormDraft; submitting: boolean }
-  | { kind: "repo_config"; draft: RepoConfigDraft; submitting: boolean };
+  | { kind: "repo_config"; draft: RepoConfigDraft; submitting: boolean }
+  | { kind: "run_task"; draft: RunTaskDraft; submitting: boolean }
+  | { kind: "open_repo"; draft: OpenRepoDraft; submitting: boolean };
 
 export interface BannerNotice {
   kind: "info" | "success" | "warning" | "error";

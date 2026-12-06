@@ -148,6 +148,28 @@ export function clampFloorCoord(v: number): number {
   return Math.max(FLOOR_MIN, Math.min(FLOOR_MAX, v));
 }
 
+const OUTER_CHEVRON_OFFSETS: readonly (readonly [number, number])[] = [
+  [1.36, 0.0],
+  [1.46, -0.58],
+  [1.46, 0.58],
+  [1.96, -0.34],
+  [1.96, 0.34],
+  [2.48, 0.0],
+  [2.52, -0.66],
+  [2.52, 0.66],
+];
+
+const STUCK_ALARM_OUTER_OFFSETS: readonly (readonly [number, number])[] = [
+  [-1.25, 0.55],
+  [-1.7, 0.15],
+  [-1.85, 0.9],
+  [-2.25, 1.45],
+  [-2.55, 0.95],
+  [-2.7, 1.8],
+  [-2.15, 2.2],
+  [-2.95, 2.3],
+];
+
 export function computeSlotPosition(
   stationId: StationId,
   slotIndex: number,
@@ -163,13 +185,38 @@ export function computeSlotPosition(
     const [ox, oy] = STATION_SLOT_OFFSETS[slot];
     gx = clampFloorCoord(st.gx + ox);
     gy = clampFloorCoord(st.gy + oy);
+  } else if (st.id === "stuck_alarm") {
+    const [ox, oy] = STUCK_ALARM_OUTER_OFFSETS[slot];
+    const scale = 1 + (r - 1) * 0.18;
+    gx = clampFloorCoord(st.gx + ox * scale);
+    gy = clampFloorCoord(st.gy + oy * scale);
   } else {
-    const baseAngle = Math.atan2(3.35 - st.gy, 3.35 - st.gx);
-    const spread = Math.PI * 0.78;
-    const angle = baseAngle + (slot / (STATION_SLOT_OFFSETS.length - 1) - 0.5) * spread;
-    const radius = 1.68 + (r - 1) * 0.55;
-    gx = clampFloorCoord(st.gx + Math.cos(angle) * radius);
-    gy = clampFloorCoord(st.gy + Math.sin(angle) * radius);
+    const dx = 3.15 - st.gx;
+    const dy = 3.35 - st.gy;
+    const len = Math.hypot(dx, dy) || 1;
+    const fx = dx / len;
+    const fy = dy / len;
+    const lx = -fy;
+    const ly = fx;
+    const [fwd, lat] = OUTER_CHEVRON_OFFSETS[slot];
+    const f = fwd + (r - 1) * 0.45;
+    gx = clampFloorCoord(st.gx + fx * f + lx * lat);
+    gy = clampFloorCoord(st.gy + fy * f + ly * lat);
+    // Repel away from every other station's furniture prop so outer-ring bots never stand on neighbor stations.
+    for (let pass = 0; pass < 3; pass++) {
+      for (const other of STATIONS) {
+        if (other.id === st.id) continue;
+        const op = getPropDrawCoords(other);
+        const ox = gx - op.gx;
+        const oy = gy - op.gy;
+        const dist = Math.hypot(ox, oy);
+        if (dist < 1.05) {
+          const push = (1.08 - dist) / (dist || 1);
+          gx = clampFloorCoord(gx + ox * push);
+          gy = clampFloorCoord(gy + oy * push);
+        }
+      }
+    }
     if (gx > 5.35 && gy > 5.35) {
       if (gx - 5.35 <= gy - 5.35) gx = 5.35;
       else gy = 5.35;

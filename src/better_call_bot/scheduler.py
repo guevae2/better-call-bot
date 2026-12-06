@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from itertools import product
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -203,7 +204,10 @@ def _expand_cron_values(field_str: str, min_val: int, max_val: int, *, is_dow: b
         return None
     vals: set[int] = set()
     for tok in field_str.split(","):
-        if tok.startswith("*/"):
+        if tok == "*":
+            for v in range(min_val, max_val + 1):
+                vals.add(0 if (is_dow and v == 7) else v)
+        elif tok.startswith("*/"):
             step = int(tok[2:])
             for v in range(min_val, max_val + 1, step):
                 vals.add(0 if (is_dow and v == 7) else v)
@@ -233,9 +237,10 @@ def _cron_to_launchd_intervals(cron: str) -> list[dict[str, int]] | dict[str, in
     active = [(k, vs) for k, vs in fields if vs is not None]
     if not active:
         return {}
+    total_combos = math.prod(len(vs) for _k, vs in active)
+    if total_combos > 256:
+        raise ValueError(f"Cron expression '{cron}' expands to {total_combos} launchd intervals (>256).")
     combos = list(product(*(vs for _k, vs in active)))
-    if len(combos) > 256:
-        raise ValueError(f"Cron expression '{cron}' expands to {len(combos)} launchd intervals (>256).")
     keys = [k for k, _vs in active]
     entries = [{k: v for k, v in zip(keys, combo)} for combo in combos]
     return entries[0] if len(entries) == 1 else entries
@@ -294,8 +299,25 @@ def _validate_hub_repo(hub_repo: str | None) -> str | None:
 
 def _windows_quote_arg(arg: str) -> str:
     if any(ch.isspace() or ch == '"' for ch in arg):
-        escaped = arg.replace('"', '\\"')
-        return f'"{escaped}"'
+        # Proper Windows CommandLineToArgvW quoting: double backslashes preceding '"' and at end.
+        out: list[str] = ['"']
+        bs_count = 0
+        for ch in arg:
+            if ch == "\\":
+                bs_count += 1
+            elif ch == '"':
+                out.append("\\" * (bs_count * 2 + 1))
+                out.append('"')
+                bs_count = 0
+            else:
+                if bs_count:
+                    out.append("\\" * bs_count)
+                    bs_count = 0
+                out.append(ch)
+        if bs_count:
+            out.append("\\" * (bs_count * 2))
+        out.append('"')
+        return "".join(out)
     return arg
 
 
@@ -350,7 +372,7 @@ def _is_broad_or_relative_grant_path(target: str) -> bool:
         return True
     if norm.startswith("//"):
         return True
-    drv_match = re.match(r"^([A-Za-z]:)(.*)$", norm)
+    drv_match = re.match(r"^/?([A-Za-z]:)(.*)$", norm)
     if drv_match is not None:
         tail = drv_match.group(2)
         if not tail.startswith("/"):
@@ -952,6 +974,14 @@ def _validate_sidecar_document(doc: Any) -> tuple[str, str]:
         if _has_control_chars(a):
             raise ValueError("Sidecar JSON 'args' must not contain control characters.")
     _parse_cron_tz_arg(raw_args[0])
+    exe_name = Path(raw_args[1].replace("\\", "/")).name.lower()
+    is_allowed_exe = exe_name in ("uv", "uv.exe", "bcb", "bcb.exe") or bool(
+        re.match(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", exe_name)
+    )
+    if not is_allowed_exe:
+        raise ValueError(
+            f"Sidecar JSON 'args[1]' must be uv, bcb, or python (got executable '{raw_args[1]}')."
+        )
 
     wake = _extract_wake_from_args_strict(raw_args)
     if wake is None:
@@ -982,6 +1012,8 @@ def _validate_sidecar_document(doc: Any) -> tuple[str, str]:
 
 
 def _archive_sidecar_to_old(sidecar_path: Path, old_dir: Path) -> Path:
+    if not sidecar_path.is_file() or sidecar_path.is_symlink():
+        raise ValueError(f"Cannot archive non-file or symlink sidecar '{sidecar_path}'.")
     old_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     with locking.AtomicFileLock(old_dir / ".archive"):
@@ -990,7 +1022,19 @@ def _archive_sidecar_to_old(sidecar_path: Path, old_dir: Path) -> Path:
         while candidate.exists() or candidate.is_symlink():
             candidate = old_dir / f"sidecar-{stamp}-{counter}.json"
             counter += 1
-        _atomic_write_text_local(candidate, sidecar_path.read_text(encoding="utf-8"))
+        raw_bytes = sidecar_path.read_bytes()
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".sidecar-arch.", suffix=".tmp", dir=str(old_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(tmp_fd, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, candidate)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
         return candidate
 
 
@@ -1086,6 +1130,7 @@ def inspect_antigravity_sidecars(
     config_dir: Path | None = None,
     sidecar_dir: Path | None = None,
     agentapi_bin: str | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only inspection of BCB sidecars, permissions, `CRON_TZ`, executable, and `projectId`."""
     from better_call_bot import watcher
@@ -1103,7 +1148,7 @@ def inspect_antigravity_sidecars(
         _assert_no_symlinks(sd_path, label="sidecar_dir")
         sd_real = Path(os.path.realpath(sd_path))
         has_direct_sidecars = sd_real.is_dir() and any(
-            child.is_dir() and (child / "sidecar.json").exists()
+            not child.is_symlink() and child.is_dir() and (child / "sidecar.json").exists()
             for child in sd_real.iterdir()
         )
         if (sd_real / "sidecars").is_dir() and not has_direct_sidecars:
@@ -1198,21 +1243,60 @@ def inspect_antigravity_sidecars(
             if not _check_executable_exists(raw_args[1]):
                 sc_errors.append(f"Sidecar '{entry.name}' executable not found or not executable: {raw_args[1]}")
 
+        cfg_entry = config_sidecars.get(entry.name) if isinstance(config_sidecars, dict) else None
+        enabled_in_cfg = isinstance(cfg_entry, dict) and cfg_entry.get("enabled") is True
+        has_proj_id = isinstance(cfg_entry, dict) and isinstance(cfg_entry.get("projectId"), str) and bool(cfg_entry.get("projectId", "").strip())
+
         is_mode2 = wake in ("review", "ide") or "agent_permissions" in doc
         if is_mode2:
             if resolved_agentapi is None:
                 sc_warnings.append(
                     f"Mode 2 sidecar '{entry.name}' configured, but 'agentapi' binary was not found on PATH or fallback bin."
                 )
-            cfg_entry = config_sidecars.get(entry.name) if isinstance(config_sidecars, dict) else None
-            if not isinstance(cfg_entry, dict) or cfg_entry.get("enabled") is not True:
+            if not enabled_in_cfg:
                 sc_warnings.append(
                     f"Sidecar '{entry.name}' is not enabled in {config_json_path}; enable it manually in Antigravity Automations."
                 )
-            if not isinstance(cfg_entry, dict) or not isinstance(cfg_entry.get("projectId"), str) or not cfg_entry.get("projectId", "").strip():
+            if not has_proj_id:
                 sc_warnings.append(
                     f"Mode 2 sidecar '{entry.name}' has no projectId configured in {config_json_path}."
                 )
+
+        covers_repo = False
+        if repo_root is not None and isinstance(raw_args, list):
+            str_args = [str(a) for a in raw_args]
+            if "--all-repos" in str_args:
+                covers_repo = True
+            else:
+                repo_real = os.path.realpath(repo_root)
+                for idx, tok in enumerate(str_args):
+                    repo_arg: str | None = None
+                    if tok == "--repo" and idx + 1 < len(str_args):
+                        repo_arg = str_args[idx + 1]
+                    elif tok.startswith("--repo=") and len(tok) > len("--repo="):
+                        repo_arg = tok[len("--repo=") :]
+                    if repo_arg is not None:
+                        try:
+                            if os.path.realpath(repo_arg) == repo_real:
+                                covers_repo = True
+                                break
+                        except OSError:
+                            pass
+
+        raw_cron = doc.get("cron")
+        if (not isinstance(raw_cron, str) or not raw_cron.strip()) and isinstance(cfg_entry, dict):
+            raw_cron = cfg_entry.get("cron") or cfg_entry.get("schedule")
+        raw_env = doc.get("env") if isinstance(doc.get("env"), dict) else {}
+        raw_tz = raw_env.get("CRON_TZ") if isinstance(raw_env, dict) else None
+        if isinstance(raw_args, list) and raw_args and isinstance(raw_args[0], str):
+            try:
+                arg_tz, arg_cron = _parse_cron_tz_arg(raw_args[0])
+                if not isinstance(raw_cron, str) or not raw_cron.strip():
+                    raw_cron = arg_cron
+                if not isinstance(raw_tz, str) or not raw_tz.strip():
+                    raw_tz = arg_tz
+            except ValueError:
+                pass
 
         errors.extend(sc_errors)
         warnings.extend(sc_warnings)
@@ -1223,6 +1307,11 @@ def inspect_antigravity_sidecars(
                 "display_name": display_name,
                 "wake": wake,
                 "thread_mode": _extract_thread_mode_from_args_safe(raw_args),
+                "cron": str(raw_cron) if isinstance(raw_cron, str) else None,
+                "tz": str(raw_tz) if isinstance(raw_tz, str) else None,
+                "enabled_in_config": enabled_in_cfg,
+                "has_project_id": has_proj_id,
+                "covers_repo": covers_repo,
                 "valid": len(sc_errors) == 0,
                 "errors": sc_errors,
                 "warnings": sc_warnings,
@@ -1237,4 +1326,115 @@ def inspect_antigravity_sidecars(
         "sidecars": sidecars_report,
         "warnings": warnings,
         "errors": errors,
+    }
+
+
+def _has_symlink_component(target: Path, base: Path) -> bool:
+    """Return True if any path segment below `base` up to `target` is a symlink."""
+    cur = target
+    base_str = str(base)
+    while True:
+        if cur.is_symlink():
+            return True
+        if str(cur) == base_str or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def inspect_schedule_status(
+    repo_root: Path,
+    *,
+    config_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only schedule summary across sidecars, systemd timers, launchd plists, and CI workflows."""
+    sidecars: list[dict[str, Any]] = []
+    systemd_timers: list[dict[str, Any]] = []
+    launchd_agents: list[str] = []
+    workflows: list[str] = []
+
+    try:
+        sc_rep = inspect_antigravity_sidecars(config_dir=config_dir, repo_root=repo_root)
+        for item in sc_rep.get("sidecars") or ():
+            if not isinstance(item, dict):
+                continue
+            sidecars.append(
+                {
+                    "sidecar_id": item.get("sidecar_id"),
+                    "cron": item.get("cron"),
+                    "tz": item.get("tz"),
+                    "wake": item.get("wake"),
+                    "enabled": bool(item.get("enabled_in_config")),
+                    "covers_repo": bool(item.get("covers_repo")),
+                    "valid": bool(item.get("valid")),
+                }
+            )
+    except (OSError, ValueError):
+        pass
+
+    try:
+        resolved_home = Path(home_dir) if home_dir is not None else Path.home()
+    except (OSError, RuntimeError):
+        resolved_home = None
+
+    if resolved_home is not None:
+        try:
+            systemd_dir = resolved_home / ".config" / "systemd" / "user"
+            if not _has_symlink_component(systemd_dir, resolved_home) and systemd_dir.is_dir():
+                wants_dir = systemd_dir / "timers.target.wants"
+                wants_safe = not _has_symlink_component(wants_dir, systemd_dir)
+                for timer in sorted(systemd_dir.glob("bcb-*.timer"), key=lambda p: p.name):
+                    if timer.is_symlink():
+                        continue
+                    is_enabled = wants_safe and (wants_dir / timer.name).exists()
+                    systemd_timers.append({"name": timer.name, "enabled": is_enabled})
+        except OSError:
+            pass
+
+        try:
+            launch_dir = resolved_home / "Library" / "LaunchAgents"
+            if not _has_symlink_component(launch_dir, resolved_home) and launch_dir.is_dir():
+                for plist in sorted(launch_dir.glob("dev.better-call-bot.*.plist"), key=lambda p: p.name):
+                    if not plist.is_symlink() and plist.is_file():
+                        launchd_agents.append(plist.name)
+        except OSError:
+            pass
+
+    try:
+        wf_dir = repo_root / ".github" / "workflows"
+        if not _has_symlink_component(wf_dir, repo_root) and wf_dir.is_dir():
+            for wf in sorted(wf_dir.iterdir(), key=lambda p: p.name):
+                if wf.suffix.lower() not in (".yml", ".yaml") or wf.is_symlink() or not wf.is_file():
+                    continue
+                try:
+                    txt = wf.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "bcb run" in txt or "bcb watch" in txt:
+                    workflows.append(wf.name)
+    except OSError:
+        pass
+
+    active_sidecars = sum(1 for s in sidecars if s["enabled"] and s["valid"] and s["covers_repo"])
+    installed_sidecars = sum(1 for s in sidecars if s["covers_repo"])
+    active_systemd = sum(1 for t in systemd_timers if t["enabled"])
+    active_count = active_sidecars + active_systemd + len(launchd_agents) + len(workflows)
+    installed_count = installed_sidecars + len(systemd_timers) + len(launchd_agents) + len(workflows)
+
+    if active_count > 0:
+        summary = f"Active ({active_count})"
+    elif installed_count > 0:
+        summary = f"Installed ({installed_count}, paused)"
+    else:
+        summary = "Not scheduled"
+
+    return {
+        "sidecars": sidecars,
+        "systemd_timers": systemd_timers,
+        "launchd_agents": launchd_agents,
+        "workflows": workflows,
+        "active_count": active_count,
+        "installed_count": installed_count,
+        "summary": summary,
     }
