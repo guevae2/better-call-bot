@@ -705,7 +705,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.7\.0"/);
+  assert.match(appSrc, /version: "1\.8\.0"/);
   // Workshop onRunBot must NOT kick user to Fleet tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -774,4 +774,76 @@ test("FR-P12-03: Sprint Strip renders completed sprint proposal_id badge with na
   assert.match(appSrc, /isCompletedWithProposal\s*=\s*sp\.status\s*===\s*"completed"\s*&&\s*Boolean\(sp\.proposal_id\)/);
   assert.match(appSrc, /bcb-sprint-goal/);
   assert.match(cssSrc, /\.bcb-sprint-goal\s*\{[^}]*overflow-wrap:\s*anywhere/);
+});
+
+test("FR-P13: departments, model preset dropdown, multi-bot sprint strip, and bundled History badge", async () => {
+  const {
+    BOT_DEPARTMENTS,
+    countBotsByDepartment,
+    defaultModelForBotName,
+    filterFleetBots,
+    formatSprintSquadLabel,
+    inferDepartmentUi,
+    isCustomModelValue,
+    resolveBotDepartment,
+  } = await import("./src/departments.ts");
+
+  assert.deepEqual([...BOT_DEPARTMENTS], ["command", "research", "build", "audit"]);
+  assert.equal(defaultModelForBotName("project-manager"), "gemini-4-neon-high");
+  assert.equal(defaultModelForBotName("planner"), "gemini-4-neon-high");
+  assert.equal(defaultModelForBotName("tester"), "gemini-4-neon-high");
+  assert.equal(defaultModelForBotName("game-tester"), "gemini-4-neon-high");
+  assert.equal(defaultModelForBotName("ui-designer"), "gemini-4-hydrogen-high");
+  assert.equal(defaultModelForBotName("builder"), "gemini-4-hydrogen-high");
+
+  // Exact parity with spec.infer_department including reviewer and test-builder
+  assert.equal(inferDepartmentUi("code-reviewer", "custom"), "audit");
+  assert.equal(inferDepartmentUi("test-builder", "custom"), "build");
+  assert.equal(inferDepartmentUi("memory-scout", "custom"), "research");
+  assert.equal(inferDepartmentUi("planner", "custom"), "command");
+
+  // Prototype-key & casing safety in resolveBotDepartment / countBotsByDepartment
+  const sampleBots = [
+    { bot_key: "r::pm", name: "project-manager", role: "custom", department: "COMMAND", enabled: true, status: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::b1", name: "ui-designer", role: "custom", department: "constructor", enabled: true, status: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::a1", name: "logic-auditor", role: "custom", department: "audit", enabled: true, status: "idle", runs_today: 0, last_run_at: null },
+  ];
+  assert.equal(resolveBotDepartment(sampleBots[0]), "command");
+  assert.equal(resolveBotDepartment(sampleBots[1]), "build");
+  const counts = countBotsByDepartment(sampleBots);
+  assert.deepEqual(counts, { all: 3, command: 1, research: 0, build: 1, audit: 1 });
+  assert.equal(filterFleetBots(sampleBots, "audit").length, 1);
+  assert.equal(filterFleetBots(sampleBots, "research").length, 0);
+
+  // Custom model mode helper
+  assert.equal(isCustomModelValue(""), false);
+  assert.equal(isCustomModelValue("gemini-4-hydrogen-high"), false);
+  assert.equal(isCustomModelValue("local-coder:32b"), true);
+
+  // Sprint squad label handles >1, 1, and 0 checked-in active_bots
+  const baseSp = {
+    version: 2, sprint_id: "sp1", status: "active", goal: "g", phase: "AUDIT",
+    current_bot: "logic-auditor", shared_worktree: null, shared_branch: null,
+    audit_loop: 0, max_audit_loops: 3, started_at: "", updated_at: "",
+  };
+  assert.equal(
+    formatSprintSquadLabel({ ...baseSp, active_bots: [{ bot: "a", department: "audit", phase: "AUDIT", stage: "scoring", owns: [], started_at: "" }, { bot: "b", department: "audit", phase: "AUDIT", stage: "scoring", owns: [], started_at: "" }] }, false),
+    "2 active: @a, @b",
+  );
+  assert.equal(
+    formatSprintSquadLabel({ ...baseSp, active_bots: [{ bot: "a", department: "audit", phase: "AUDIT", stage: "scoring", owns: [], started_at: "" }] }, false),
+    "@a",
+  );
+  assert.equal(formatSprintSquadLabel({ ...baseSp, active_bots: [] }, false), "0 active (awaiting handoff)");
+
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
+  const deptSrc = fs.readFileSync(path.resolve(__dirname, "./src/departments.ts"), "utf-8");
+  assert.match(appSrc, /bcb-fleet-dept-bar/);
+  assert.match(appSrc, /renderFleetDeptBar\(\)/);
+  assert.match(appSrc, /renderCurrentFleetGrid\(\)/);
+  assert.match(appSrc, /Custom \/ Local model\.\.\./);
+  assert.match(appSrc, /\["ok", "success", "bundled"\]\.includes/);
+  assert.match(appSrc, /No bots in the \$\{activeDeptFilter\} department/);
+  assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(appSrc), false);
+  assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(deptSrc), false);
 });

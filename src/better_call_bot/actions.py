@@ -44,6 +44,8 @@ from better_call_bot.linter import (
 from better_call_bot.spec import (
     BOT_NAME_RE,
     VALID_BACKENDS,
+    VALID_DEPARTMENTS,
+    VALID_DEPARTMENT_SET,
     VALID_MODES,
     VALID_ROLES,
     VALID_TIERS,
@@ -53,7 +55,9 @@ from better_call_bot.spec import (
     GateThresholds,
     RepoConfig,
     ResourceLimits,
+    default_model_for_bot,
     detect_default_test_command,
+    infer_department,
     load_bot_spec,
     load_repo_config,
     validate_backend_config,
@@ -83,6 +87,7 @@ ALLOWED_UPSERT_BOT_KEYS = frozenset(
     {
         "name",
         "role",
+        "department",
         "mode",
         "llm_backend",
         "llm_endpoint",
@@ -111,6 +116,7 @@ _STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
     {
         "name": "bug-hunter",
         "role": "bug_hunter",
+        "department": "build",
         "model_tier": "tier_2_balanced",
         "goal": "Investigate failing tests or reproducible crashes and stage minimal verified fix proposals without altering tests.",
         "instructions": "Work only inside an isolated BCB worktree, never modify existing test files or main directly, and prove fixes with the Gate 2A oracle.",
@@ -118,13 +124,15 @@ _STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
     {
         "name": "security-hunter",
         "role": "security_hunter",
+        "department": "audit",
         "model_tier": "tier_3_deep",
         "goal": "Audit code paths and dependency manifests for security vulnerabilities, XSS, secret exposure, or unsafe deserialization.",
-        "instructions": "Inspect input/output boundaries carefully, keep patches minimal and strictly verified inside an isolated worktree.",
+        "instructions": "Operate read-only in semi mode: inspect input/output boundaries carefully and stage verified security findings for Morning Review.",
     },
     {
         "name": "improver",
         "role": "recursive_improver",
+        "department": "build",
         "model_tier": "tier_1_local",
         "goal": "Identify measurable performance or code-quality improvements while skipping cosmetic-only diffs.",
         "instructions": "Target real algorithmic, allocation, or maintainability bottlenecks and stage verified minimal worktree patches.",
@@ -132,6 +140,7 @@ _STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
     {
         "name": "researcher",
         "role": "project_researcher",
+        "department": "research",
         "model_tier": "tier_2_balanced",
         "goal": "Synthesize read-only technical digests and architecture notes for Morning Review without modifying repository files.",
         "instructions": "Operate strictly read-only. Never mutate repository files; publish concise verified digests for Morning Review.",
@@ -990,6 +999,7 @@ def _scan_bots_and_exceptions(
                     "active_task_id": None,
                     "stage_note": None,
                     "stage_log": [],
+                    "department": spec.department,
                     "model_name": None,
                     "watch_globs": [],
                 }
@@ -999,6 +1009,7 @@ def _scan_bots_and_exceptions(
                     "manifest_enabled": bool(spec.enabled),
                     "name": spec.name,
                     "role": spec.role,
+                    "department": spec.department,
                     "mode": spec.mode,
                     "llm_backend": spec.llm_backend,
                     "llm_endpoint": spec.llm_endpoint,
@@ -1156,6 +1167,17 @@ def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
     }
 
 
+def _intelligence_config_summary(cfg: RepoConfig) -> dict[str, Any]:
+    return {
+        "decision_enabled": bool(cfg.intelligence.decision.enabled),
+        "decision_model": cfg.intelligence.decision.model,
+        "visual_qa_enabled": bool(cfg.intelligence.decision.visual_qa_enabled),
+        "memory_enabled": bool(cfg.intelligence.memory.enabled),
+        "memory_model": cfg.intelligence.memory.model,
+        "memory_dimensions": int(cfg.intelligence.memory.dimensions),
+    }
+
+
 def get_dashboard_state(
     repo_path: str | Path | None = None,
     *,
@@ -1185,6 +1207,7 @@ def get_dashboard_state(
             "bots": [],
             "ui_state": ui_state,
             "repo_config": _repo_config_summary(RepoConfig()),
+            "intelligence_config": _intelligence_config_summary(RepoConfig()),
             "schedule_status": schedule_status,
             "sprint_state": None,
             "workspaces": discover_dashboard_workspaces(repo_root, ui_state_path=ui_state_path),
@@ -1280,6 +1303,7 @@ def get_dashboard_state(
         "bots": bots,
         "ui_state": ui_state,
         "repo_config": _repo_config_summary(repo_cfg),
+        "intelligence_config": _intelligence_config_summary(repo_cfg),
         "schedule_status": schedule_status,
         "sprint_state": sprint_state,
         "workspaces": discover_dashboard_workspaces(repo_root, ui_state_path=ui_state_path),
@@ -1476,6 +1500,7 @@ def _render_canonical_bot_manifest(
     *,
     name: str,
     role: str,
+    department: str | None = None,
     mode: str,
     enabled: bool,
     version: str,
@@ -1506,6 +1531,7 @@ def _render_canonical_bot_manifest(
     fm: dict[str, Any] = {
         "name": name,
         "role": role,
+        "department": department if (department in VALID_DEPARTMENT_SET) else infer_department(name, role),
         "mode": mode,
         "enabled": enabled,
         "version": version,
@@ -1538,6 +1564,154 @@ def _render_canonical_bot_manifest(
     fm_yaml = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip()
     body = instructions.strip() or f"Follow repository safety rules for {name}."
     return f"---\n{fm_yaml}\n---\n\n{body}\n"
+
+
+def create_specialist_bot(
+    repo_root: str | Path,
+    *,
+    name: str,
+    department: str | None = None,
+    role: str = "custom",
+    mode: str = "semi",
+    llm_backend: str | None = None,
+    llm_endpoint: str | None = None,
+    model_tier: str = "tier_2_balanced",
+    model_name: str | None = None,
+    goal: str,
+    instructions: str = "",
+    enabled: bool = True,
+    force: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Scaffold and validate a specialist `.bots/<name>.md` manifest under lock (zero-delete archive copy on `--force`)."""
+    root = resolve_safe_repo_path(repo_root)
+    if not root.is_dir():
+        raise ActionError(f"Repository directory '{root}' does not exist.")
+    if not isinstance(name, str) or not BOT_NAME_RE.match(name.strip()):
+        raise ActionError("Field 'name' must match ^[a-z0-9][a-z0-9-]{0,63}$.")
+    clean_name = name.strip()
+    if role not in VALID_ROLES:
+        raise ActionError(f"Field 'role' must be one of {sorted(VALID_ROLES)}.")
+    if mode not in VALID_MODES:
+        raise ActionError(f"Field 'mode' must be one of {sorted(VALID_MODES)}.")
+    if model_tier not in VALID_TIERS:
+        raise ActionError(f"Field 'model_tier' must be one of {sorted(VALID_TIERS)}.")
+    clean_dept = (
+        department.strip().lower()
+        if isinstance(department, str) and department.strip()
+        else infer_department(clean_name, role)
+    )
+    if clean_dept not in VALID_DEPARTMENT_SET:
+        raise ActionError(f"Field 'department' must be one of {list(VALID_DEPARTMENTS)}.")
+    if mode == "auto" and clean_dept in ("research", "audit") and role in ("bug_hunter", "security_hunter", "recursive_improver"):
+        raise ActionError(
+            f"Cannot create mode: auto code-editing role '{role}' inside read-only department '{clean_dept}'; use department 'build' or mode 'semi'."
+        )
+    clean_backend = llm_backend or ("local_http" if mode == "auto" else "ide")
+    if clean_backend not in VALID_BACKENDS:
+        raise ActionError(f"Field 'llm_backend' must be one of {sorted(VALID_BACKENDS)}.")
+    clean_endpoint = llm_endpoint.strip() if isinstance(llm_endpoint, str) and llm_endpoint.strip() else None
+    if clean_backend in ("local_http", "official_api") and not clean_endpoint:
+        raise ActionError(f"Field 'llm_endpoint' is required for llm_backend '{clean_backend}'.")
+    clean_model = (
+        validate_model_id(model_name, field_name="model_name")
+        if (isinstance(model_name, str) and model_name.strip())
+        else default_model_for_bot(clean_name, role)
+    )
+    clean_goal = _validate_single_line_text(goal, field_name="goal", max_bytes=1024)
+    clean_inst = normalize_line_breaks(instructions) if isinstance(instructions, str) else ""
+    if "\x00" in clean_inst:
+        raise ActionError("Field 'instructions' must not contain NUL bytes.")
+    validate_backend_config(
+        clean_backend,
+        mode,
+        llm_endpoint=clean_endpoint,
+        instructions=f"{clean_goal}\n{clean_inst}",
+    )
+
+    bots_dir = root / ".bots"
+    bcb_dir = root / ".bcb"
+    if bots_dir.exists() or bots_dir.is_symlink():
+        _assert_inside_dir(bots_dir, root, label=".bots")
+    if bcb_dir.exists() or bcb_dir.is_symlink():
+        _assert_inside_dir(bcb_dir, root, label=".bcb")
+    _check_spec_history_paths(root, bcb_dir)
+
+    tools = list(_DEFAULT_READONLY_TOOLS)
+    if mode == "auto" and role != "project_researcher" and clean_dept not in ("research", "audit"):
+        tools.append("write_worktree_file")
+
+    rendered = _render_canonical_bot_manifest(
+        name=clean_name,
+        role=role,
+        department=clean_dept,
+        mode=mode,
+        enabled=bool(enabled),
+        version="1.1.0",
+        model_tier=model_tier,
+        model_name=clean_model,
+        llm_backend=clean_backend,
+        llm_endpoint=clean_endpoint,
+        goal=clean_goal,
+        trigger_type="manual",
+        cron=None,
+        watch_globs=(),
+        cooldown_seconds=300,
+        allowed_tools=tuple(tools),
+        forbidden_paths=_DEFAULT_FORBIDDEN_PATHS,
+        gate_thresholds=GateThresholds(),
+        resource_limits=ResourceLimits(),
+        instructions=clean_inst or f"Operate cleanly within the {clean_dept} department for {clean_name}.",
+    )
+
+    # Validate rendered manifest in a temporary file BEFORE mutating `.bots/`
+    with tempfile.TemporaryDirectory(prefix="bcb-bot-validate-") as td:
+        tmp_bots = Path(td) / ".bots"
+        tmp_bots.mkdir(parents=True, exist_ok=True)
+        tmp_md = tmp_bots / f"{clean_name}.md"
+        tmp_md.write_text(rendered, encoding="utf-8")
+        try:
+            validated = load_bot_spec(tmp_md, tmp_bots)
+        except BotSpecError as exc:
+            raise ActionError(f"Generated bot manifest failed validation: {exc}") from exc
+
+    bcb_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = bcb_dir / f".bot-config-{clean_name}"
+    archived_path: str | None = None
+    with locking.AtomicFileLock(lock_path):
+        if bots_dir.exists() or bots_dir.is_symlink():
+            _assert_inside_dir(bots_dir, root, label=".bots")
+        _check_spec_history_paths(root, bcb_dir)
+        target_path = bots_dir / f"{clean_name}.md"
+        if target_path.exists() or target_path.is_symlink():
+            _assert_inside_dir(target_path, bots_dir, label=f".bots/{clean_name}.md")
+            if not force:
+                raise ActionError(
+                    f"Bot '{clean_name}' already exists at .bots/{clean_name}.md (pass --force to archive & replace)."
+                )
+        bots_dir.mkdir(parents=True, exist_ok=True)
+        if target_path.exists():
+            archived = _archive_copy_to_old(
+                target_path,
+                spec_history_old=bcb_dir / "spec-history" / "old",
+                repo_root=root,
+                now_dt=_utc_now(now),
+            )
+            archived_path = str(archived)
+        bundler._atomic_write_text(target_path, rendered)
+
+    _sync_bot_enabled_ledger(bcb_dir, root, clean_name, bool(validated.enabled))
+    return {
+        "ok": True,
+        "bot_name": validated.name,
+        "role": validated.role,
+        "department": validated.department,
+        "mode": validated.mode,
+        "model_name": validated.model_name,
+        "path": str(bots_dir / f"{clean_name}.md"),
+        "manifest_sha256": validated.manifest_sha256,
+        "archived_path": archived_path,
+    }
 
 
 def preview_upsert_bot(
@@ -1596,6 +1770,25 @@ def preview_upsert_bot(
         if not isinstance(role, str) or role not in VALID_ROLES:
             raise ActionError(f"Field 'role' must be one of {sorted(VALID_ROLES)}.")
 
+        explicit_dept_in_payload = "department" in payload and payload["department"] is not None
+        if explicit_dept_in_payload:
+            raw_dept = payload["department"]
+            if not isinstance(raw_dept, str) or raw_dept.strip().lower() not in VALID_DEPARTMENT_SET:
+                raise ActionError(f"Field 'department' must be one of {list(VALID_DEPARTMENTS)}.")
+            department = raw_dept.strip().lower()
+        elif existing_spec is not None:
+            # Preserve legacy auto-mode write_worktree_file bots (e.g. security-hunter without explicit department)
+            if (
+                not existing_spec.department_explicit
+                and "write_worktree_file" in existing_spec.allowed_tools
+                and existing_spec.department in ("research", "audit")
+            ):
+                department = "build"
+            else:
+                department = existing_spec.department
+        else:
+            department = infer_department(name, role)
+
         mode = payload["mode"] if "mode" in payload else (existing_spec.mode if existing_spec else None)
         if not isinstance(mode, str) or mode not in VALID_MODES:
             raise ActionError(f"Field 'mode' must be one of {sorted(VALID_MODES)}.")
@@ -1625,7 +1818,7 @@ def preview_upsert_bot(
         elif existing_spec is not None:
             model_name = existing_spec.model_name
         else:
-            model_name = None
+            model_name = default_model_for_bot(name, role)
 
         raw_goal = payload["goal"] if "goal" in payload else (existing_spec.goal if existing_spec else None)
         goal = _validate_single_line_text(raw_goal, field_name="goal", max_bytes=1024)
@@ -1734,7 +1927,16 @@ def preview_upsert_bot(
             if existing_spec is not None
             else list(_DEFAULT_READONLY_TOOLS)
         )
-        if mode == "semi" or role == "project_researcher":
+        if (
+            explicit_dept_in_payload
+            and mode == "auto"
+            and department in ("research", "audit")
+            and role in ("bug_hunter", "security_hunter", "recursive_improver")
+        ):
+            raise ActionError(
+                f"Cannot configure mode: auto code-editing role '{role}' in read-only department '{department}'; use department 'build' or mode 'semi'."
+            )
+        if mode == "semi" or role == "project_researcher" or department in ("research", "audit"):
             base_tools = [t for t in base_tools if t != "write_worktree_file"]
             if not base_tools:
                 base_tools = list(_DEFAULT_READONLY_TOOLS)
@@ -1744,6 +1946,7 @@ def preview_upsert_bot(
         rendered_manifest = _render_canonical_bot_manifest(
             name=name,
             role=role,
+            department=department,
             mode=mode,
             enabled=enabled,
             version=existing_spec.version if existing_spec else "1.1.0",
@@ -1925,7 +2128,7 @@ def preview_update_repo_config(
         with tempfile.TemporaryDirectory(prefix="bcb-cfg-check-") as tmp_dir:
             tmp_cfg = Path(tmp_dir) / "config.yaml"
             tmp_cfg.write_text(rendered_config, encoding="utf-8")
-            load_repo_config(tmp_cfg, repo_root=tmp_dir)
+            load_repo_config(tmp_cfg, repo_root=tmp_dir, index_repo_root=repo_root)
     except (ActionError, BotSpecError, LintError, yaml.YAMLError) as exc:
         return {"error": str(exc)}
 
@@ -2346,11 +2549,12 @@ def preview_init_repo(
                 rendered_md = _render_canonical_bot_manifest(
                     name=b_name,
                     role=item["role"],
+                    department=item.get("department") or infer_department(b_name, item["role"]),
                     mode="semi",
                     enabled=True,
                     version="1.1.0",
                     model_tier=item["model_tier"],
-                    model_name=None,
+                    model_name=default_model_for_bot(b_name, item["role"]),
                     llm_backend="ide",
                     llm_endpoint=None,
                     goal=item["goal"],
@@ -2864,13 +3068,13 @@ def _archive_copy_to_old(
     spec_history_old: Path,
     repo_root: Path,
     now_dt: datetime,
-) -> None:
+) -> Path:
     spec_history_old.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".archive-stage-", dir=str(target_path.parent)))
     try:
         staged = stage_dir / target_path.name
         shutil.copy2(target_path, staged)
-        archive_to_old(staged, old_dir=spec_history_old, root_dir=repo_root, now=now_dt)
+        return archive_to_old(staged, old_dir=spec_history_old, root_dir=repo_root, now=now_dt)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -2966,7 +3170,7 @@ def _confirm_update_repo_config(
     with tempfile.TemporaryDirectory(prefix="bcb-cfg-confirm-") as tmp_dir:
         tmp_cfg = Path(tmp_dir) / "config.yaml"
         tmp_cfg.write_text(rendered_config, encoding="utf-8")
-        load_repo_config(tmp_cfg, repo_root=tmp_dir)
+        load_repo_config(tmp_cfg, repo_root=tmp_dir, index_repo_root=repo_root)
 
     bcb_dir.mkdir(parents=True, exist_ok=True)
     with locking.AtomicFileLock(cfg_path):

@@ -18,7 +18,7 @@ import time
 from typing import Any, Literal
 import uuid
 
-from better_call_bot import __version__, actions, action_gate, dispatcher, sprint, watcher
+from better_call_bot import __version__, actions, action_gate, dispatcher, intelligence, sprint, watcher
 from better_call_bot.action_gate import (
     ActionVerdict,
     ActionVerdictError,
@@ -3416,6 +3416,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--goal", required=True, help="Single-line sprint goal.")
     sp_init.add_argument("--owner", default="project-manager", help="Coordinator bot name.")
     sp_init.add_argument("--max-loops", type=int, default=sprint.DEFAULT_MAX_AUDIT_LOOPS, help="Max audit loops (1..5).")
+    sp_init.add_argument("--max-parallel", type=int, default=sprint.DEFAULT_MAX_PARALLEL, help="Max concurrent squad bots per department (1..6).")
     sp_init.add_argument("--force-abort", "--force-abort-existing", dest="force_abort_existing", action="store_true", help="Replace an existing active sprint.")
     sp_init.add_argument("--auto-stage", action="store_true", help="Automatically update bot-ledger stages for the sprint owner.")
     sp_init.add_argument("--json", action="store_true")
@@ -3438,6 +3439,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hand.add_argument("--auto-stage", action="store_true", help="Automatically transition outgoing bot to ready and incoming bot to phase stage.")
     sp_hand.add_argument("--json", action="store_true")
 
+    sp_fan = sp_sub.add_parser("fanout", help="Dispatch a parallel department squad (1..max_parallel bots).")
+    sp_fan.add_argument("sprint_id", help="Active sprint identifier.")
+    sp_fan.add_argument("--repo", default=".", help="Target repository path.")
+    sp_fan.add_argument("--phase", required=True, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Target sprint phase.")
+    sp_fan.add_argument("--department", default=None, choices=list(sprint.VALID_DEPARTMENTS), help="Department executing this squad.")
+    sp_fan.add_argument("--bots", default=None, help="Comma-separated list of concurrent bot names (e.g. logic-auditor,security-auditor,ux-qa-auditor).")
+    sp_fan.add_argument("--bot-owns", action="append", default=[], help="Concurrent BUILD ownership mapping '<bot>=<glob1>,<glob2>' (repeatable).")
+    sp_fan.add_argument("--note", default=None, help="Optional squad dispatch note.")
+    sp_fan.add_argument("--auto-stage", action="store_true", help="Automatically stage all incoming squad bots concurrently.")
+    sp_fan.add_argument("--json", action="store_true")
+
+    sp_chk = sp_sub.add_parser("checkin", help="Check in one finished bot from an active parallel squad.")
+    sp_chk.add_argument("sprint_id", help="Active sprint identifier.")
+    sp_chk.add_argument("--repo", default=".", help="Target repository path.")
+    sp_chk.add_argument("--bot", required=True, help="Bot name checking in.")
+    sp_chk.add_argument("--note", default=None, help="Optional check-in summary.")
+    sp_chk.add_argument("--auto-stage", action="store_true", help="Automatically settle the bot (idle for read-only depts, ready for build).")
+    sp_chk.add_argument("--json", action="store_true")
+
     sp_stat = sp_sub.add_parser("status", help="Inspect current .bcb/sprint.json state.")
     sp_stat.add_argument("--repo", default=".", help="Target repository path.")
     sp_stat.add_argument("--json", action="store_true")
@@ -3457,6 +3477,50 @@ def build_parser() -> argparse.ArgumentParser:
     sp_abort.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to idle.")
     sp_abort.add_argument("--json", action="store_true")
 
+    # Specialist Bot Factory (`bcb bot create`)
+    p_bot = sub.add_parser("bot", help="Create or manage specialist .bots/*.md manifests.")
+    bot_sub = p_bot.add_subparsers(dest="bot_action", required=True)
+    b_create = bot_sub.add_parser("create", help="Scaffold a validated specialist bot under .bots/<name>.md.")
+    b_create.add_argument("name", help="Bot slug matching ^[a-z0-9][a-z0-9-]{0,63}$.")
+    b_create.add_argument("--repo", default=".", help="Target repository path.")
+    b_create.add_argument("--department", default=None, choices=list(sprint.VALID_DEPARTMENTS), help="Department (command|research|build|audit).")
+    b_create.add_argument("--role", default="custom", help="Bot role (default: custom).")
+    b_create.add_argument("--mode", default="semi", choices=["semi", "auto"], help="Execution mode (default: semi).")
+    b_create.add_argument("--llm-backend", default=None, choices=["ide", "local_http", "official_api"], help="LLM backend.")
+    b_create.add_argument("--llm-endpoint", default=None, help="LLM endpoint for local_http/official_api.")
+    b_create.add_argument("--model-tier", default="tier_2_balanced", help="Model tier.")
+    b_create.add_argument("--model-name", default=None, help="Explicit model ID (defaults to delegated Neon/Hydrogen High).")
+    b_create.add_argument("--goal", required=True, help="Single-line bot goal.")
+    b_create.add_argument("--instructions", default="", help="Specialist instructions body.")
+    b_create.add_argument("--disabled", action="store_true", help="Create manifest disabled.")
+    b_create.add_argument("--force", action="store_true", help="Archive prior manifest to .bcb/spec-history/old/ and overwrite.")
+    b_create.add_argument("--json", action="store_true")
+
+    # Opt-in Decision Router / Ranker / Visual QA (`bcb decide`)
+    p_dec = sub.add_parser("decide", help="Run opt-in gemini-decision-1 routing, proposal ranking, or visual QA (fail-open local fallback).")
+    p_dec.add_argument("--repo", default=".", help="Target repository path.")
+    p_dec.add_argument("--kind", required=True, choices=["route", "rank", "visual"], help="Decision type.")
+    p_dec.add_argument("--prompt", default="", help="Task prompt or visual QA context.")
+    p_dec.add_argument("--screenshot", default=None, help="Path to non-symlink PNG/JPG screenshot for visual QA.")
+    p_dec.add_argument("--json", action="store_true")
+
+    # Opt-in Cross-Project Memory (`bcb memory index | query`)
+    p_mem = sub.add_parser("memory", help="Opt-in cross-project memory index and semantic/lexical query.")
+    mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
+    m_idx = mem_sub.add_parser("index", help="Index sanitized workspace docs, bot specs, and proposal lessons.")
+    m_idx.add_argument("--repo", default=".", help="Target repository path.")
+    m_idx.add_argument("--all-repos", action="store_true", help="Index all workspaces discovered via active adapter.")
+    m_idx.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
+    m_idx.add_argument("--json", action="store_true")
+
+    m_qry = mem_sub.add_parser("query", help="Query indexed cross-project memory.")
+    m_qry.add_argument("query", help="Natural-language query string.")
+    m_qry.add_argument("--repo", default=".", help="Repository used to load .bcb/config.yaml.")
+    m_qry.add_argument("--image", default=None, help="Optional reference screenshot for multimodal query.")
+    m_qry.add_argument("--top-k", type=int, default=5, help="Max results to return (1..20).")
+    m_qry.add_argument("--repo-filter", default=None, help="Restrict search to a single repo slug.")
+    m_qry.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -3465,7 +3529,7 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
     staged: dict[str, Any] | None = None
     try:
         repo = actions.resolve_safe_repo_path(args.repo)
-        prev_bot_box: dict[str, str | None] = {}
+        prev_bot_box: dict[str, Any] = {}
 
         if action == "init":
             if not repo.is_dir():
@@ -3476,6 +3540,7 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 goal=args.goal,
                 owner=args.owner,
                 max_audit_loops=args.max_loops,
+                max_parallel=getattr(args, "max_parallel", sprint.DEFAULT_MAX_PARALLEL),
                 force_abort_existing=bool(args.force_abort_existing),
                 prev_bot_out=prev_bot_box,
             )
@@ -3485,6 +3550,8 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     sprint_id=state["sprint_id"],
                     phase=state["phase"],
                     prev_bot=prev_bot_box.get("prev_bot"),
+                    outgoing_bots=prev_bot_box.get("prev_bots"),
+                    outgoing_expected_task_id=prev_bot_box.get("aborted_sprint_id"),
                     next_bot=state["current_bot"],
                     outgoing_stage="idle",
                     note=f"Initialized sprint: {state['goal']}",
@@ -3504,6 +3571,8 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     sprint_id=state["sprint_id"],
                     phase=state["phase"],
                     prev_bot=prev_bot_box.get("prev_bot"),
+                    outgoing_bots=prev_bot_box.get("prev_bots"),
+                    outgoing_expected_task_id=prev_bot_box.get("aborted_sprint_id"),
                     next_bot=state["current_bot"],
                     note=args.note or f"Worktree attached ({Path(state['shared_worktree']).name})",
                 )
@@ -3522,8 +3591,70 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     sprint_id=state["sprint_id"],
                     phase=state["phase"],
                     prev_bot=prev_bot_box.get("prev_bot"),
+                    outgoing_bots=prev_bot_box.get("prev_bots"),
+                    outgoing_expected_task_id=prev_bot_box.get("aborted_sprint_id"),
                     next_bot=state["current_bot"],
                     note=args.note or f"Sprint {state['sprint_id']} ({state['phase']})",
+                )
+        elif action == "fanout":
+            bots_list: list[str] = []
+            bot_owns: dict[str, list[str]] = {}
+            if getattr(args, "bots", None):
+                bots_list.extend([b.strip() for b in str(args.bots).split(",") if b.strip()])
+            for raw_map in getattr(args, "bot_owns", []) or []:
+                if "=" not in str(raw_map):
+                    raise sprint.SprintError(
+                        f"Invalid --bot-owns '{raw_map}'; expected '<bot>=<glob1>,<glob2>'.",
+                        code="invalid_ownership",
+                    )
+                b_name, raw_pats = str(raw_map).split("=", 1)
+                clean_b = b_name.strip()
+                pats = [p.strip() for p in raw_pats.split(",") if p.strip()]
+                if clean_b not in bots_list:
+                    bots_list.append(clean_b)
+                bot_owns.setdefault(clean_b, []).extend(pats)
+            state = sprint.fanout_sprint(
+                repo,
+                args.sprint_id,
+                phase=args.phase,
+                department=getattr(args, "department", None),
+                bots=bots_list,
+                bot_owns=bot_owns or None,
+                note=args.note,
+                prev_bots_out=prev_bot_box,
+            )
+            if getattr(args, "auto_stage", False):
+                prev_dept = str(prev_bot_box.get("prev_department") or "")
+                out_stage = "idle" if prev_dept in ("command", "research", "audit") else "ready"
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    outgoing_bots=prev_bot_box.get("prev_bots"),
+                    incoming_bots=[s["bot"] for s in (state.get("active_bots") or [])],
+                    outgoing_stage=out_stage,
+                    note=args.note or f"Fanout {state.get('active_department')} ({state['phase']})",
+                )
+        elif action == "checkin":
+            chk_box: dict[str, Any] = {}
+            clean_chk_bot = str(args.bot or "").strip()
+            state = sprint.checkin_sprint(
+                repo,
+                args.sprint_id,
+                bot=clean_chk_bot,
+                note=args.note,
+                checked_in_out=chk_box,
+            )
+            if getattr(args, "auto_stage", False):
+                bot_dept = str(chk_box.get("department") or "build")
+                out_stage = "idle" if bot_dept in ("command", "research", "audit") else "ready"
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    outgoing_bots=[clean_chk_bot],
+                    outgoing_stage=out_stage,
+                    note=args.note or f"Checked in {clean_chk_bot}",
                 )
         elif action == "status":
             state = sprint.load_sprint_state(repo)
@@ -3533,26 +3664,31 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 print("No sprint state recorded.")
             else:
                 pid_sfx = f" proposal={state['proposal_id']}" if state.get("proposal_id") else ""
+                active_n = len(state.get("active_bots") or [])
+                squad_sfx = f" squad={active_n}" if active_n > 1 else ""
                 print(
                     f"Sprint {state['sprint_id']} [{state['status']}] phase={state['phase']} "
-                    f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}{pid_sfx}"
+                    f"bot={state['current_bot']}{squad_sfx} loop={state['audit_loop']}/{state['max_audit_loops']}{pid_sfx}"
                 )
             return 0
         elif action in ("complete", "abort"):
             term_status = "completed" if action == "complete" else "aborted"
+            parts_box: dict[str, Any] = {}
             state = sprint.finish_sprint(
                 repo,
                 args.sprint_id,
                 status=term_status,
                 proposal_id=getattr(args, "proposal_id", None) if action == "complete" else None,
                 note=args.note,
+                participants_out=parts_box,
             )
             if getattr(args, "auto_stage", False):
                 staged = sprint.auto_stage_sprint_transition(
                     repo,
                     sprint_id=state["sprint_id"],
                     phase=state["phase"],
-                    prev_bot=state.get("current_bot"),
+                    prev_bot=parts_box.get("current_bot") or state.get("current_bot"),
+                    settle_participants=parts_box.get("participants"),
                     terminal_status=term_status,
                     note=args.note or (f"Sprint completed ({state['proposal_id']})" if state.get("proposal_id") else f"Sprint {term_status}"),
                 )
@@ -3567,6 +3703,11 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             in (
                 "sprint_already_active",
                 "max_audit_loops_exceeded",
+                "parallel_cap_exceeded",
+                "ownership_conflict",
+                "invalid_ownership",
+                "invalid_department",
+                "bot_not_active",
                 "worktree_escape",
                 "worktree_depth",
                 "symlink_rejected",
@@ -3581,6 +3722,10 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
         return 1
 
     out: dict[str, Any] = {"ok": True, "sprint_state": state}
+    if action == "fanout":
+        out["fanned_out"] = [s["bot"] for s in (state.get("active_bots") or [])]
+    elif action == "checkin":
+        out["remaining_active_bots"] = [s["bot"] for s in (state.get("active_bots") or [])]
     if staged is not None:
         out["auto_staged"] = staged
     if args.json:
@@ -3591,6 +3736,109 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             f"Sprint {state['sprint_id']} [{state['status']}] -> phase={state['phase']} "
             f"bot={state['current_bot']} loop={state['audit_loop']}/{state['max_audit_loops']}{pid_sfx}"
         )
+    return 0
+
+
+def _cmd_bot(args: argparse.Namespace) -> int:
+    if args.bot_action != "create":
+        print(f"Error: unsupported bot action '{args.bot_action}'.", file=sys.stderr)
+        return 1
+    try:
+        res = actions.create_specialist_bot(
+            args.repo,
+            name=args.name,
+            department=args.department,
+            role=args.role,
+            mode=args.mode,
+            llm_backend=args.llm_backend,
+            llm_endpoint=args.llm_endpoint,
+            model_tier=args.model_tier,
+            model_name=args.model_name,
+            goal=args.goal,
+            instructions=args.instructions,
+            enabled=not bool(args.disabled),
+            force=bool(args.force),
+        )
+    except (actions.ActionError, BotSpecError, LintError, ValueError, OSError) as exc:
+        err = {"ok": False, "error": "bot_create_error", "detail": str(exc)}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Created specialist bot '{res['bot_name']}' ({res['department']} · {res['model_name']}) at {res['path']}")
+    return 0
+
+
+def _cmd_decide(args: argparse.Namespace) -> int:
+    try:
+        repo = actions.resolve_safe_repo_path(args.repo)
+        cfg = load_repo_config(repo / ".bcb" / "config.yaml", repo_root=repo)
+        available_bots: list[str] = []
+        bots_dir = repo / ".bots"
+        if bots_dir.is_dir() and not bots_dir.is_symlink():
+            for md in sorted(bots_dir.glob("*.md")):
+                if md.is_symlink() or not md.is_file():
+                    continue
+                try:
+                    loaded_spec = load_bot_spec(md, bots_dir)
+                except (BotSpecError, OSError):
+                    continue
+                if loaded_spec.enabled:
+                    available_bots.append(loaded_spec.name)
+        proposals: list[dict[str, Any]] = []
+        if args.kind == "rank":
+            state = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False)
+            proposals = list(state.get("proposals") or [])
+        res = intelligence.decide_action(
+            kind=args.kind,
+            config=cfg.intelligence.decision,
+            prompt=args.prompt,
+            available_bots=available_bots,
+            proposals=proposals,
+            screenshot_path=args.screenshot,
+        )
+    except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
+        err = {"ok": False, "error": "decide_error", "detail": str(exc)}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"[{res['claim_boundary']}] {json.dumps(res['decision'])}")
+    return 0
+
+
+def _cmd_memory(args: argparse.Namespace) -> int:
+    try:
+        repo = actions.resolve_safe_repo_path(args.repo)
+        cfg = load_repo_config(repo / ".bcb" / "config.yaml", repo_root=repo)
+        if args.memory_action == "index":
+            roots: list[Path] = [repo]
+            if getattr(args, "all_repos", False):
+                adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
+                discovered = adapter.discover_workspaces()
+                if discovered:
+                    roots = [t.repo_path for t in discovered]
+            res = intelligence.index_workspace_memory(roots, config=cfg.intelligence.memory)
+        elif args.memory_action == "query":
+            res = intelligence.query_workspace_memory(
+                args.query,
+                config=cfg.intelligence.memory,
+                top_k=args.top_k,
+                repo_filter=args.repo_filter,
+                image_path=args.image,
+            )
+        else:
+            raise ValueError(f"Unsupported memory action '{args.memory_action}'.")
+    except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
+        err = {"ok": False, "error": "memory_error", "detail": str(exc)}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(json.dumps(res, indent=2))
     return 0
 
 
@@ -3621,6 +3869,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_submit(args)
         if args.command == "sprint":
             return _cmd_sprint(args)
+        if args.command == "bot":
+            return _cmd_bot(args)
+        if args.command == "decide":
+            return _cmd_decide(args)
+        if args.command == "memory":
+            return _cmd_memory(args)
         parser.print_help()
         return 0
     except (

@@ -64,6 +64,26 @@ export interface BotStageLogEntry {
   task_id?: string | null;
 }
 
+export type BotDepartment = "command" | "research" | "build" | "audit";
+
+export interface ActiveBotSlot {
+  bot: string;
+  department: BotDepartment | string;
+  phase: string;
+  stage: BotStage | string;
+  owns: string[];
+  started_at: string;
+}
+
+export interface IntelligenceConfigSummary {
+  decision_enabled: boolean;
+  decision_model: string;
+  visual_qa_enabled: boolean;
+  memory_enabled: boolean;
+  memory_model: string;
+  memory_dimensions: number;
+}
+
 export interface SprintHistoryEntry {
   ts: string;
   phase: string;
@@ -78,6 +98,10 @@ export interface SprintStateSummary {
   goal: string;
   phase: string;
   current_bot: string | null;
+  active_department?: BotDepartment | string | null;
+  max_parallel?: number;
+  active_bots?: ActiveBotSlot[];
+  participants?: string[];
   shared_worktree: string | null;
   shared_branch: string | null;
   proposal_id?: string | null;
@@ -101,6 +125,7 @@ export interface BotFleetItem {
   stage_note?: string | null;
   name?: string;
   role?: string;
+  department?: BotDepartment | string;
   mode?: BotMode | string;
   llm_backend?: LlmBackend | string;
   llm_endpoint?: string | null;
@@ -158,6 +183,7 @@ export interface DashboardStateResponse {
   exceptions: ExceptionItem[];
   bots: BotFleetItem[];
   repo_config?: RepoConfigSummary;
+  intelligence_config?: IntelligenceConfigSummary;
   schedule_status?: ScheduleStatusSummary;
   sprint_state?: SprintStateSummary | null;
   workspaces?: WorkspaceEntry[];
@@ -242,6 +268,7 @@ export interface BotFormDraft {
   createOnly: boolean;
   name: string;
   role: string;
+  department: BotDepartment;
   mode: BotMode;
   llm_backend: LlmBackend;
   llm_endpoint: string;
@@ -255,6 +282,9 @@ export interface BotFormDraft {
   cooldown_seconds: string;
   enabled: boolean;
   autoSwitchHint: boolean;
+  customModelMode: boolean;
+  departmentTouched: boolean;
+  modelTouched: boolean;
 }
 
 export interface RepoConfigDraft {
@@ -265,6 +295,11 @@ export interface RepoConfigDraft {
   tier_1_local: string;
   tier_2_balanced: string;
   tier_3_deep: string;
+  customTierModes: {
+    tier_1_local: boolean;
+    tier_2_balanced: boolean;
+    tier_3_deep: boolean;
+  };
 }
 
 export interface RunTaskDraft {

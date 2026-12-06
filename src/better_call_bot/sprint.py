@@ -1,8 +1,9 @@
-"""Atomic shared-worktree sprint pipeline state (`.bcb/sprint.json`) with bounded audit loops."""
+"""Atomic shared-worktree sprint pipeline state (`.bcb/sprint.json`) with parallel department squads & bounded audit loops."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 from better_call_bot.adapters.base import derive_repo_slug
 from better_call_bot.gates import stop_policy
 from better_call_bot.linter import redact_secrets
-from better_call_bot.spec import BOT_NAME_RE
+from better_call_bot.spec import BOT_NAME_RE, VALID_DEPARTMENTS, VALID_DEPARTMENT_SET, infer_department
 from better_call_bot.storage import bundler, locking, worktree
 
 SPRINT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -29,6 +30,8 @@ VALID_SPRINT_PHASES: tuple[str, ...] = (
     "TEST",
     "SUBMIT",
 )
+TERMINAL_SPRINT_PHASES: tuple[str, ...] = ("COMPLETE", "ABORT")
+_HISTORY_PHASES: frozenset[str] = frozenset(VALID_SPRINT_PHASES) | frozenset(TERMINAL_SPRINT_PHASES)
 _PHASE_ORDER: dict[str, int] = {phase: idx for idx, phase in enumerate(VALID_SPRINT_PHASES)}
 PHASE_STAGE_MAP: dict[str, str] = {
     "INIT": "pulling_inbox",
@@ -40,15 +43,30 @@ PHASE_STAGE_MAP: dict[str, str] = {
     "TEST": "running_tests",
     "SUBMIT": "scoring",
 }
+PHASE_DEFAULT_DEPARTMENT: dict[str, str] = {
+    "INIT": "command",
+    "RESEARCH": "research",
+    "PLAN": "command",
+    "VALIDATE": "audit",
+    "BUILD": "build",
+    "AUDIT": "audit",
+    "TEST": "audit",
+    "SUBMIT": "build",
+}
 VALID_SPRINT_STATUSES: tuple[str, ...] = ("active", "completed", "aborted")
 MAX_SPRINT_HISTORY = 50
 MIN_AUDIT_LOOPS = 1
 MAX_AUDIT_LOOPS_LIMIT = 5
 DEFAULT_MAX_AUDIT_LOOPS = 3
+DEFAULT_MAX_PARALLEL = 3
+MAX_PARALLEL_LIMIT = 6
+MAX_OWN_PATTERN_LEN = 200
+_WILDCARD_CHARS = frozenset("*?[")
+_READONLY_DEPARTMENTS = frozenset({"command", "research", "audit"})
 
 
 class SprintError(ValueError):
-    """Raised when a sprint pipeline operation violates state, loop-cap, or containment rules."""
+    """Raised when a sprint pipeline operation violates state, loop-cap, ownership, or containment rules."""
 
     def __init__(self, message: str, *, code: str = "sprint_error") -> None:
         super().__init__(message)
@@ -95,6 +113,158 @@ def _validate_bot_name(bot_name: str) -> str:
     return bot_name.strip()
 
 
+def _validate_department(department: str) -> str:
+    if not isinstance(department, str) or department.strip().lower() not in VALID_DEPARTMENT_SET:
+        raise SprintError(
+            f"Invalid department '{department}'; expected one of {VALID_DEPARTMENTS}.",
+            code="invalid_department",
+        )
+    return department.strip().lower()
+
+
+def _validate_own_pattern(raw: str) -> str:
+    if not isinstance(raw, str) or any(ord(ch) < 32 or ch in "\x7f\u2028\u2029\\" for ch in raw):
+        raise SprintError("Ownership pattern must be a clean POSIX relative path or glob.", code="invalid_ownership")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_OWN_PATTERN_LEN:
+        raise SprintError("Ownership pattern must be 1..200 characters.", code="invalid_ownership")
+    if cleaned.startswith("/"):
+        raise SprintError(
+            f"Ownership pattern '{raw}' must be a repo-relative POSIX path without leading '/'.",
+            code="invalid_ownership",
+        )
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    trailing_dir = cleaned.endswith("/")
+    if trailing_dir:
+        cleaned = cleaned[:-1]
+    if not cleaned:
+        raise SprintError(f"Ownership pattern '{raw}' must not be empty.", code="invalid_ownership")
+    segments = cleaned.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise SprintError(
+            f"Ownership pattern '{raw}' must not contain empty ('//'), '.', or '..' path segments.",
+            code="invalid_ownership",
+        )
+    if trailing_dir:
+        cleaned = f"{cleaned}/**"
+    return cleaned
+
+
+def _single_segment_may_intersect(seg_a: str, seg_b: str) -> bool:
+    """Fail-closed intersection check between two single-path-segment glob tokens (lowercased)."""
+    if seg_a == seg_b:
+        return True
+    wa = any(ch in _WILDCARD_CHARS for ch in seg_a)
+    wb = any(ch in _WILDCARD_CHARS for ch in seg_b)
+    if not wa and not wb:
+        return seg_a == seg_b
+    if not wa and wb:
+        return fnmatch.fnmatchcase(seg_a, seg_b)
+    if wa and not wb:
+        return fnmatch.fnmatchcase(seg_b, seg_a)
+
+    # Both contain wildcards: check literal prefixes and terminal extensions for provable disjointness.
+    def _lit_prefix(s: str) -> str:
+        out: list[str] = []
+        for ch in s:
+            if ch in _WILDCARD_CHARS:
+                break
+            out.append(ch)
+        return "".join(out)
+
+    def _lit_suffix(s: str) -> str:
+        out: list[str] = []
+        for ch in reversed(s):
+            if ch in _WILDCARD_CHARS or ch == "]":
+                break
+            out.append(ch)
+        return "".join(reversed(out))
+
+    pa, pb = _lit_prefix(seg_a), _lit_prefix(seg_b)
+    if pa and pb and not (pa.startswith(pb) or pb.startswith(pa)):
+        return False
+    sa, sb = _lit_suffix(seg_a), _lit_suffix(seg_b)
+    if sa and sb and not (sa.endswith(sb) or sb.endswith(sa)):
+        return False
+    return True
+
+
+def _glob_segments_may_intersect(segs_a: tuple[str, ...], segs_b: tuple[str, ...]) -> bool:
+    """Memoized fail-closed glob intersection over normalized POSIX segments (`**` matches 0+ segments)."""
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        na, nb = len(segs_a), len(segs_b)
+        if i == na and j == nb:
+            memo[key] = True
+            return True
+        if i < na and segs_a[i] == "**":
+            res = _dp(i + 1, j) or (j < nb and _dp(i, j + 1))
+            memo[key] = res
+            return res
+        if j < nb and segs_b[j] == "**":
+            res = _dp(i, j + 1) or (i < na and _dp(i + 1, j))
+            memo[key] = res
+            return res
+        if i == na or j == nb:
+            memo[key] = False
+            return False
+        res = _single_segment_may_intersect(segs_a[i], segs_b[j]) and _dp(i + 1, j + 1)
+        memo[key] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def _expand_pattern_variants(pattern: str) -> tuple[tuple[str, ...], ...]:
+    segs = tuple(pattern.lower().split("/"))
+    has_wc = any(ch in _WILDCARD_CHARS for ch in pattern)
+    # A static path (e.g. `src` or `src/dir`) can match either a file OR any file beneath that directory.
+    if not has_wc:
+        return (segs, (*segs, "**"))
+    return (segs,)
+
+
+def _patterns_may_overlap(p1: str, p2: str) -> bool:
+    """Fail-closed cross-platform POSIX glob/path overlap detector for concurrent BUILD ownership locks."""
+    for v1 in _expand_pattern_variants(p1):
+        for v2 in _expand_pattern_variants(p2):
+            if _glob_segments_may_intersect(v1, v2):
+                return True
+    return False
+
+
+def check_ownership_disjoint(bot_owns: dict[str, tuple[str, ...]]) -> None:
+    """Validate that concurrent BUILD bots own strictly non-overlapping repo-relative file patterns."""
+    normalized: dict[str, tuple[str, ...]] = {}
+    for bot, patterns in bot_owns.items():
+        clean_bot = _validate_bot_name(bot)
+        clean_pats = tuple(_validate_own_pattern(p) for p in patterns)
+        if not clean_pats:
+            raise SprintError(
+                f"Concurrent BUILD bot '{clean_bot}' must declare at least one owned path/glob.",
+                code="ownership_conflict",
+            )
+        normalized[clean_bot] = clean_pats
+
+    items = list(normalized.items())
+    for i in range(len(items)):
+        bot_a, pats_a = items[i]
+        for j in range(i + 1, len(items)):
+            bot_b, pats_b = items[j]
+            for pa in pats_a:
+                for pb in pats_b:
+                    if _patterns_may_overlap(pa, pb):
+                        raise SprintError(
+                            f"Concurrent BUILD ownership conflict between '{bot_a}' ('{pa}') and '{bot_b}' ('{pb}').",
+                            code="ownership_conflict",
+                        )
+
+
 def _sprint_path(repo_root: str | Path) -> Path:
     root = Path(repo_root).resolve()
     bcb_dir = root / ".bcb"
@@ -104,6 +274,61 @@ def _sprint_path(repo_root: str | Path) -> Path:
     if path.is_symlink():
         raise SprintError(f"Sprint state path '{path}' must not be a symlink.", code="symlink_rejected")
     return path
+
+
+def _sanitize_active_bots(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw[:MAX_PARALLEL_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        raw_bot = item.get("bot")
+        if not isinstance(raw_bot, str) or not BOT_NAME_RE.match(raw_bot.strip()):
+            continue
+        bot_name = raw_bot.strip()
+        if bot_name in seen:
+            continue
+        seen.add(bot_name)
+        raw_dept = str(item.get("department") or "").strip().lower()
+        dept = raw_dept if raw_dept in VALID_DEPARTMENT_SET else infer_department(bot_name)
+        raw_phase = str(item.get("phase") or "INIT").strip().upper()
+        phase = raw_phase if raw_phase in VALID_SPRINT_PHASES else "INIT"
+        raw_stage = str(item.get("stage") or PHASE_STAGE_MAP.get(phase, "scoring")).strip().lower()
+        owns_raw = item.get("owns")
+        owns: list[str] = []
+        if isinstance(owns_raw, list):
+            for pat in owns_raw[:16]:
+                if isinstance(pat, str) and pat.strip():
+                    try:
+                        owns.append(_validate_own_pattern(pat))
+                    except SprintError:
+                        continue
+        started_at = redact_secrets(" ".join(str(item.get("started_at") or "").replace("\x00", "").splitlines()).strip())[:40]
+        cleaned.append(
+            {
+                "bot": bot_name,
+                "department": dept,
+                "phase": phase,
+                "stage": raw_stage,
+                "owns": owns,
+                "started_at": started_at,
+            }
+        )
+    return cleaned
+
+
+def _merge_participants(existing: list[str], *more: str | None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for candidate in [*existing, *more]:
+        if isinstance(candidate, str) and BOT_NAME_RE.match(candidate.strip()):
+            clean = candidate.strip()
+            if clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+    return result[:32]
 
 
 def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
@@ -118,6 +343,18 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
     phase = raw.get("phase") if isinstance(raw.get("phase"), str) and raw.get("phase") in VALID_SPRINT_PHASES else "INIT"
     raw_bot = raw.get("current_bot")
     current_bot = raw_bot.strip() if isinstance(raw_bot, str) and BOT_NAME_RE.match(raw_bot.strip()) else None
+    raw_dept = raw.get("active_department")
+    active_dept = (
+        raw_dept.strip().lower()
+        if isinstance(raw_dept, str) and raw_dept.strip().lower() in VALID_DEPARTMENT_SET
+        else PHASE_DEFAULT_DEPARTMENT.get(phase, "command")
+    )
+    raw_max_par = raw.get("max_parallel", DEFAULT_MAX_PARALLEL)
+    if isinstance(raw_max_par, bool) or not isinstance(raw_max_par, int):
+        max_parallel = DEFAULT_MAX_PARALLEL
+    else:
+        max_parallel = max(1, min(MAX_PARALLEL_LIMIT, raw_max_par))
+    active_bots = _sanitize_active_bots(raw.get("active_bots"))
     goal = redact_secrets(" ".join(str(raw.get("goal") or "").replace("\x00", "").splitlines()).strip())[:240]
     raw_wt = raw.get("shared_worktree")
     shared_wt = raw_wt.strip() if isinstance(raw_wt, str) and _SAFE_SPRINT_WORKTREE_RE.match(raw_wt.strip()) else None
@@ -134,13 +371,14 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
 
     raw_hist = raw.get("history")
     history: list[dict[str, Any]] = []
+    hist_bots: list[str] = []
     if isinstance(raw_hist, list):
         for item in raw_hist[-MAX_SPRINT_HISTORY:]:
             if not isinstance(item, dict):
                 continue
             h_ts = redact_secrets(" ".join(str(item.get("ts") or "").replace("\x00", "").splitlines()).strip())[:40]
             h_phase = str(item.get("phase") or "").strip().upper()
-            if h_phase not in VALID_SPRINT_PHASES:
+            if h_phase not in _HISTORY_PHASES:
                 h_phase = "INIT"
             h_bot_raw = item.get("bot")
             h_bot = (
@@ -148,6 +386,8 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
                 if isinstance(h_bot_raw, str) and BOT_NAME_RE.match(h_bot_raw.strip())
                 else None
             )
+            if h_bot:
+                hist_bots.append(h_bot)
             h_note_raw = item.get("note")
             h_note = (
                 redact_secrets(" ".join(str(h_note_raw).replace("\x00", "").splitlines()).strip())[:140]
@@ -155,6 +395,16 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
                 else None
             )
             history.append({"ts": h_ts, "phase": h_phase, "bot": h_bot, "note": h_note})
+
+    raw_parts = raw.get("participants")
+    part_seed = [p for p in raw_parts if isinstance(p, str)] if isinstance(raw_parts, list) else []
+    participants = _merge_participants(
+        part_seed,
+        current_bot,
+        *(slot["bot"] for slot in active_bots),
+        *hist_bots,
+    )
+
     started_at = redact_secrets(" ".join(str(raw.get("started_at") or "").replace("\x00", "").splitlines()).strip())[:40]
     updated_at = redact_secrets(" ".join(str(raw.get("updated_at") or "").replace("\x00", "").splitlines()).strip())[:40]
     raw_pid = raw.get("proposal_id")
@@ -165,12 +415,16 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
         except bundler.BundleError:
             proposal_id = None
     return {
-        "version": 1,
+        "version": 2,
         "sprint_id": sprint_id,
         "status": status,
         "goal": goal,
         "phase": phase,
         "current_bot": current_bot,
+        "active_department": active_dept,
+        "max_parallel": max_parallel,
+        "active_bots": active_bots,
+        "participants": participants,
         "shared_worktree": shared_wt,
         "shared_branch": shared_branch,
         "proposal_id": proposal_id,
@@ -260,9 +514,10 @@ def init_sprint(
     goal: str,
     owner: str = "project-manager",
     max_audit_loops: int = DEFAULT_MAX_AUDIT_LOOPS,
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
     force_abort_existing: bool = False,
     now: datetime | None = None,
-    prev_bot_out: dict[str, str | None] | None = None,
+    prev_bot_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Initialize a new active sprint in `.bcb/sprint.json` (fails closed if another sprint is active)."""
     clean_id = _validate_sprint_id(sprint_id)
@@ -277,8 +532,14 @@ def init_sprint(
             f"max_audit_loops must be an integer in {MIN_AUDIT_LOOPS}..{MAX_AUDIT_LOOPS_LIMIT}.",
             code="invalid_loop_cap",
         )
+    if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or not (1 <= max_parallel <= MAX_PARALLEL_LIMIT):
+        raise SprintError(
+            f"max_parallel must be an integer in 1..{MAX_PARALLEL_LIMIT}.",
+            code="invalid_parallel_cap",
+        )
     path = _sprint_path(repo_root)
     iso_now = _iso_utc(now)
+    owner_dept = infer_department(clean_owner)
 
     def _updater(existing: Any) -> dict[str, Any]:
         cur = _sanitize_sprint_record(existing)
@@ -288,15 +549,46 @@ def init_sprint(
                 code="sprint_already_active",
             )
         if prev_bot_out is not None:
-            prev_bot_out["prev_bot"] = cur.get("current_bot") if (cur is not None and cur["status"] == "active") else None
-            prev_bot_out["aborted_sprint_id"] = cur.get("sprint_id") if (cur is not None and cur["status"] == "active") else None
+            if cur is not None and cur["status"] == "active":
+                prev_bot_out["prev_bot"] = cur.get("current_bot")
+                prev_bot_out["prev_bots"] = list(
+                    dict.fromkeys(
+                        [
+                            b
+                            for b in [
+                                cur.get("current_bot"),
+                                *(s["bot"] for s in cur.get("active_bots") or []),
+                                *(cur.get("participants") or []),
+                            ]
+                            if b
+                        ]
+                    )
+                )
+                prev_bot_out["aborted_sprint_id"] = cur.get("sprint_id")
+            else:
+                prev_bot_out["prev_bot"] = None
+                prev_bot_out["prev_bots"] = []
+                prev_bot_out["aborted_sprint_id"] = None
         return {
-            "version": 1,
+            "version": 2,
             "sprint_id": clean_id,
             "status": "active",
             "goal": clean_goal,
             "phase": "INIT",
             "current_bot": clean_owner,
+            "active_department": owner_dept,
+            "max_parallel": max_parallel,
+            "active_bots": [
+                {
+                    "bot": clean_owner,
+                    "department": owner_dept,
+                    "phase": "INIT",
+                    "stage": PHASE_STAGE_MAP["INIT"],
+                    "owns": [],
+                    "started_at": iso_now,
+                }
+            ],
+            "participants": [clean_owner],
             "shared_worktree": None,
             "shared_branch": None,
             "proposal_id": None,
@@ -326,7 +618,7 @@ def attach_sprint_worktree(
     owner: str = "builder",
     note: str | None = None,
     now: datetime | None = None,
-    prev_bot_out: dict[str, str | None] | None = None,
+    prev_bot_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach a validated `.bcb/worktrees/<slug>` directory as the shared sprint worktree."""
     root = Path(repo_root).resolve()
@@ -343,8 +635,10 @@ def attach_sprint_worktree(
             raise SprintError(f"Active sprint '{clean_id}' not found.", code="sprint_not_active")
         prev_phase = cur["phase"]
         prev_bot = cur.get("current_bot")
+        prev_active = [s["bot"] for s in (cur.get("active_bots") or [])]
         if prev_bot_out is not None:
             prev_bot_out["prev_bot"] = prev_bot
+            prev_bot_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
         next_loop = int(cur["audit_loop"])
         was_audit_or_post_build = bool(cur.get("audit_seen_in_cycle")) or (
             _PHASE_ORDER.get(prev_phase, 0) > _PHASE_ORDER["BUILD"]
@@ -360,6 +654,18 @@ def attach_sprint_worktree(
         cur["shared_branch"] = branch_name
         cur["current_bot"] = clean_owner
         cur["phase"] = "BUILD"
+        cur["active_department"] = "build"
+        cur["active_bots"] = [
+            {
+                "bot": clean_owner,
+                "department": "build",
+                "phase": "BUILD",
+                "stage": PHASE_STAGE_MAP["BUILD"],
+                "owns": [],
+                "started_at": iso_now,
+            }
+        ]
+        cur["participants"] = _merge_participants(cur.get("participants") or [], clean_owner)
         cur["audit_loop"] = next_loop
         cur["audit_seen_in_cycle"] = False
         cur["updated_at"] = iso_now
@@ -395,7 +701,7 @@ def handoff_sprint(
     to_bot: str,
     note: str | None = None,
     now: datetime | None = None,
-    prev_bot_out: dict[str, str | None] | None = None,
+    prev_bot_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Advance/loop sprint phase ownership; increments `audit_loop` on `AUDIT|TEST -> BUILD` and enforces cap."""
     clean_id = _validate_sprint_id(sprint_id)
@@ -413,8 +719,10 @@ def handoff_sprint(
             raise SprintError(f"Active sprint '{clean_id}' not found.", code="sprint_not_active")
         prev_phase = cur["phase"]
         prev_bot = cur.get("current_bot")
+        prev_active = [s["bot"] for s in (cur.get("active_bots") or [])]
         if prev_bot_out is not None:
             prev_bot_out["prev_bot"] = prev_bot
+            prev_bot_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
         next_loop = int(cur["audit_loop"])
         audit_seen = bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")
         prev_idx = _PHASE_ORDER.get(prev_phase, 0)
@@ -434,8 +742,21 @@ def handoff_sprint(
             audit_seen = clean_phase in ("AUDIT", "TEST")
         elif clean_phase in ("AUDIT", "TEST"):
             audit_seen = True
+        dept = PHASE_DEFAULT_DEPARTMENT.get(clean_phase, infer_department(clean_bot))
         cur["phase"] = clean_phase
         cur["current_bot"] = clean_bot
+        cur["active_department"] = dept
+        cur["active_bots"] = [
+            {
+                "bot": clean_bot,
+                "department": dept,
+                "phase": clean_phase,
+                "stage": PHASE_STAGE_MAP.get(clean_phase, "scoring"),
+                "owns": [],
+                "started_at": iso_now,
+            }
+        ]
+        cur["participants"] = _merge_participants(cur.get("participants") or [], clean_bot)
         cur["audit_loop"] = next_loop
         cur["audit_seen_in_cycle"] = audit_seen
         cur["updated_at"] = iso_now
@@ -450,6 +771,168 @@ def handoff_sprint(
             hist[-1] = entry
         else:
             hist.append(entry)
+        cur["history"] = hist[-MAX_SPRINT_HISTORY:]
+        return cur
+
+    return locking.update_json_locked(path, _updater, default_factory=lambda: None)
+
+
+def fanout_sprint(
+    repo_root: str | Path,
+    sprint_id: str,
+    *,
+    phase: str,
+    department: str | None = None,
+    bots: list[str] | tuple[str, ...],
+    bot_owns: dict[str, list[str] | tuple[str, ...]] | None = None,
+    note: str | None = None,
+    now: datetime | None = None,
+    prev_bots_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a parallel department squad (`1..max_parallel` bots) inside an active sprint."""
+    clean_id = _validate_sprint_id(sprint_id)
+    clean_phase = str(phase or "").strip().upper()
+    if clean_phase not in VALID_SPRINT_PHASES:
+        raise SprintError(f"Invalid sprint phase '{phase}'; expected one of {VALID_SPRINT_PHASES}.", code="invalid_phase")
+    clean_dept = _validate_department(department or PHASE_DEFAULT_DEPARTMENT.get(clean_phase, "build"))
+    if not isinstance(bots, (list, tuple)) or not bots:
+        raise SprintError("fanout requires at least one bot.", code="invalid_bot")
+
+    clean_bots: list[str] = []
+    seen_bots: set[str] = set()
+    for raw_b in bots:
+        cb = _validate_bot_name(raw_b)
+        if cb not in seen_bots:
+            seen_bots.add(cb)
+            clean_bots.append(cb)
+
+    normalized_owns: dict[str, tuple[str, ...]] = {}
+    if bot_owns:
+        for b_name, pats in bot_owns.items():
+            cb = _validate_bot_name(b_name)
+            normalized_owns[cb] = tuple(_validate_own_pattern(p) for p in pats)
+
+    # Concurrent BUILD bots MUST own strictly disjoint paths to prevent worktree write races.
+    if clean_phase == "BUILD" and len(clean_bots) > 1:
+        build_owns = {b: normalized_owns.get(b, ()) for b in clean_bots}
+        check_ownership_disjoint(build_owns)
+
+    clean_note = _clean_single_line(note, max_len=140, field="note")
+    path = _sprint_path(repo_root)
+    iso_now = _iso_utc(now)
+
+    def _updater(existing: Any) -> dict[str, Any]:
+        cur = _sanitize_sprint_record(existing)
+        if cur is None or cur["status"] != "active" or cur["sprint_id"] != clean_id:
+            raise SprintError(f"Active sprint '{clean_id}' not found.", code="sprint_not_active")
+        cap = int(cur.get("max_parallel", DEFAULT_MAX_PARALLEL))
+        if len(clean_bots) > cap:
+            raise SprintError(
+                f"Requested {len(clean_bots)} concurrent bots, exceeding sprint max_parallel ({cap}).",
+                code="parallel_cap_exceeded",
+            )
+        prev_phase = cur["phase"]
+        prev_bot = cur.get("current_bot")
+        prev_active = [s["bot"] for s in (cur.get("active_bots") or [])]
+        if prev_bots_out is not None:
+            prev_bots_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
+            prev_bots_out["prev_department"] = cur.get("active_department")
+        next_loop = int(cur["audit_loop"])
+        audit_seen = bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")
+        prev_idx = _PHASE_ORDER.get(prev_phase, 0)
+        next_idx = _PHASE_ORDER.get(clean_phase, 0)
+        is_backward_or_cycle = (next_idx < prev_idx) or (
+            audit_seen and (clean_phase in _PRE_AUDIT_PHASES or next_idx <= prev_idx)
+        )
+        if is_backward_or_cycle:
+            next_loop += 1
+            if next_loop > int(cur["max_audit_loops"]):
+                raise SprintError(
+                    f"Sprint '{clean_id}' exceeded max_audit_loops ({cur['max_audit_loops']}).",
+                    code="max_audit_loops_exceeded",
+                )
+            audit_seen = clean_phase in ("AUDIT", "TEST")
+        elif clean_phase in ("AUDIT", "TEST"):
+            audit_seen = True
+
+        stage_for_phase = PHASE_STAGE_MAP.get(clean_phase, "scoring")
+        cur["phase"] = clean_phase
+        cur["current_bot"] = clean_bots[0]
+        cur["active_department"] = clean_dept
+        cur["active_bots"] = [
+            {
+                "bot": b,
+                "department": clean_dept,
+                "phase": clean_phase,
+                "stage": stage_for_phase,
+                "owns": list(normalized_owns.get(b, ())),
+                "started_at": iso_now,
+            }
+            for b in clean_bots
+        ]
+        cur["participants"] = _merge_participants(cur.get("participants") or [], *clean_bots)
+        cur["audit_loop"] = next_loop
+        cur["audit_seen_in_cycle"] = audit_seen
+        cur["updated_at"] = iso_now
+        hist = list(cur.get("history") or [])
+        hist.append(
+            {
+                "ts": iso_now,
+                "phase": clean_phase,
+                "bot": clean_bots[0],
+                "note": clean_note or f"Fanout {clean_dept} squad ({len(clean_bots)}): {', '.join(clean_bots)}",
+            }
+        )
+        cur["history"] = hist[-MAX_SPRINT_HISTORY:]
+        return cur
+
+    return locking.update_json_locked(path, _updater, default_factory=lambda: None)
+
+
+def checkin_sprint(
+    repo_root: str | Path,
+    sprint_id: str,
+    *,
+    bot: str,
+    note: str | None = None,
+    now: datetime | None = None,
+    checked_in_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Mark one active squad bot finished and remove it from `active_bots[]`."""
+    clean_id = _validate_sprint_id(sprint_id)
+    clean_bot = _validate_bot_name(bot)
+    clean_note = _clean_single_line(note, max_len=140, field="note")
+    path = _sprint_path(repo_root)
+    iso_now = _iso_utc(now)
+
+    def _updater(existing: Any) -> dict[str, Any]:
+        cur = _sanitize_sprint_record(existing)
+        if cur is None or cur["status"] != "active" or cur["sprint_id"] != clean_id:
+            raise SprintError(f"Active sprint '{clean_id}' not found.", code="sprint_not_active")
+        active = list(cur.get("active_bots") or [])
+        matched = next((s for s in active if s["bot"] == clean_bot), None)
+        if matched is None and cur.get("current_bot") != clean_bot:
+            raise SprintError(
+                f"Bot '{clean_bot}' is not currently active in sprint '{clean_id}'.",
+                code="bot_not_active",
+            )
+        remaining = [s for s in active if s["bot"] != clean_bot]
+        bot_dept = matched["department"] if matched else (cur.get("active_department") or infer_department(clean_bot))
+        if checked_in_out is not None:
+            checked_in_out["department"] = bot_dept
+            checked_in_out["phase"] = matched["phase"] if matched else cur["phase"]
+        cur["active_bots"] = remaining
+        cur["current_bot"] = remaining[0]["bot"] if remaining else None
+        cur["updated_at"] = iso_now
+        hist = list(cur.get("history") or [])
+        hist.append(
+            {
+                "ts": iso_now,
+                "phase": cur["phase"],
+                "bot": clean_bot,
+                "note": clean_note or f"Checked in {clean_bot} ({bot_dept})",
+            }
+        )
         cur["history"] = hist[-MAX_SPRINT_HISTORY:]
         return cur
 
@@ -485,6 +968,7 @@ def finish_sprint(
     proposal_id: str | None = None,
     note: str | None = None,
     now: datetime | None = None,
+    participants_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mark an active sprint `completed` or `aborted`, optionally linking a verified `proposal_id`."""
     if status not in ("completed", "aborted"):
@@ -501,12 +985,23 @@ def finish_sprint(
         clean_pid = _validate_sprint_proposal_id(root, proposal_id)
     path = _sprint_path(root)
     iso_now = _iso_utc(now)
+    terminal_phase = "COMPLETE" if status == "completed" else "ABORT"
 
     def _updater(existing: Any) -> dict[str, Any]:
         cur = _sanitize_sprint_record(existing)
         if cur is None or cur["status"] != "active" or cur["sprint_id"] != clean_id:
             raise SprintError(f"Active sprint '{clean_id}' not found.", code="sprint_not_active")
+        parts = _merge_participants(
+            cur.get("participants") or [],
+            cur.get("current_bot"),
+            *(s["bot"] for s in (cur.get("active_bots") or [])),
+        )
+        if participants_out is not None:
+            participants_out["participants"] = parts
+            participants_out["current_bot"] = cur.get("current_bot")
         cur["status"] = status
+        cur["active_bots"] = []
+        cur["participants"] = parts
         if clean_pid is not None:
             cur["proposal_id"] = clean_pid
         cur["updated_at"] = iso_now
@@ -514,7 +1009,7 @@ def finish_sprint(
         hist.append(
             {
                 "ts": iso_now,
-                "phase": cur["phase"],
+                "phase": terminal_phase,
                 "bot": cur["current_bot"],
                 "note": clean_note or (f"Sprint completed ({clean_pid})" if clean_pid else f"Sprint {status}"),
             }
@@ -525,23 +1020,52 @@ def finish_sprint(
     return locking.update_json_locked(path, _updater, default_factory=lambda: None)
 
 
-def _resolve_sprint_bot_key(repo_root: Path, ledger_path: Path, bot_name: str) -> str:
+def _pending_proposal_bots(repo_root: Path) -> set[str]:
+    """Return bot names that currently own at least one pending bundle under `.bot-proposals/`."""
+    owners: set[str] = set()
+    p_dir = repo_root / ".bot-proposals"
+    if not p_dir.is_dir() or p_dir.is_symlink():
+        return owners
+    for child in p_dir.iterdir():
+        if child.name.startswith(".") or child.name in bundler.RESERVED_PROPOSAL_DIRS or child.is_symlink() or not child.is_dir():
+            continue
+        packet = child / "state-packet.v1.json"
+        if packet.is_file() and not packet.is_symlink():
+            try:
+                data = json.loads(packet.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    raw_bot = data.get("bot_name") or data.get("bot")
+                    if isinstance(raw_bot, str) and raw_bot.strip():
+                        owners.add(raw_bot.strip().split("::")[-1])
+                        continue
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                pass
+        if "-" in child.name:
+            prefix = child.name.rsplit("-", 1)[0]
+            if BOT_NAME_RE.match(prefix):
+                owners.add(prefix)
+    return owners
+
+
+def _resolve_matching_sprint_bot_keys(repo_root: Path, ledger_path: Path, bot_name: str) -> list[str]:
     scoped_key = f"{repo_root.name}::{bot_name}"
     slug_key = f"{derive_repo_slug(repo_root.name)}::{bot_name}"
+    candidates = list(dict.fromkeys([scoped_key, bot_name, slug_key]))
     if ledger_path.exists() and not ledger_path.is_symlink():
         try:
             ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
             bots = ledger.get("bots") if isinstance(ledger, dict) else None
             if isinstance(bots, dict):
-                if scoped_key in bots:
-                    return scoped_key
-                if bot_name in bots:
-                    return bot_name
-                if slug_key in bots:
-                    return slug_key
+                matched = [k for k in candidates if k in bots]
+                if matched:
+                    return matched
         except (json.JSONDecodeError, locking.LockError, OSError):
             pass
-    return scoped_key
+    return [scoped_key]
+
+
+def _resolve_sprint_bot_key(repo_root: Path, ledger_path: Path, bot_name: str) -> str:
+    return _resolve_matching_sprint_bot_keys(repo_root, ledger_path, bot_name)[0]
 
 
 def auto_stage_sprint_transition(
@@ -551,8 +1075,12 @@ def auto_stage_sprint_transition(
     phase: str,
     prev_bot: str | None = None,
     next_bot: str | None = None,
+    outgoing_bots: list[str] | None = None,
+    incoming_bots: list[str] | None = None,
+    settle_participants: list[str] | None = None,
     terminal_status: str | None = None,
     outgoing_stage: str = "ready",
+    outgoing_expected_task_id: str | None = None,
     note: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -566,50 +1094,88 @@ def auto_stage_sprint_transition(
         raise SprintError(f"Ledger path '{ledger_path}' must not be a symlink.", code="symlink_rejected")
 
     clean_note = _clean_single_line(note, max_len=140, field="note")
-    staged: dict[str, Any] = {"outgoing": None, "incoming": None}
+    staged: dict[str, Any] = {"outgoing": None, "incoming": None, "settled_idle": [], "incoming_squad": []}
 
     if terminal_status in ("completed", "aborted"):
-        target_bot = prev_bot or next_bot
-        if target_bot and BOT_NAME_RE.match(target_bot):
-            bot_key = _resolve_sprint_bot_key(root, ledger_path, target_bot)
-            t_stage = "ready" if terminal_status == "completed" else "idle"
-            _, changed = stop_policy.transition_bot_stage_if_active(
-                ledger_path,
-                bot_key,
-                target_stage=t_stage,
-                active_task_id=sprint_id if t_stage != "idle" else None,
-                stage_note=clean_note or f"Sprint {sprint_id} {terminal_status}",
-                now=now,
-            )
-            if changed:
-                staged["outgoing"] = {"bot": target_bot, "bot_key": bot_key, "stage": t_stage}
+        proposal_owners = _pending_proposal_bots(root) if terminal_status == "completed" else set()
+        lead_bot = prev_bot or next_bot
+        all_parts = list(dict.fromkeys([b for b in [*(settle_participants or []), lead_bot] if b and BOT_NAME_RE.match(b)]))
+
+        for part in all_parts:
+            keys = _resolve_matching_sprint_bot_keys(root, ledger_path, part)
+            if terminal_status == "completed" and part in proposal_owners:
+                for bot_key in keys:
+                    _, changed = stop_policy.transition_bot_stage_if_active(
+                        ledger_path,
+                        bot_key,
+                        target_stage="ready",
+                        active_task_id=sprint_id,
+                        stage_note=clean_note or f"Sprint {sprint_id} completed",
+                        now=now,
+                    )
+                    if changed and part == lead_bot and staged["outgoing"] is None:
+                        staged["outgoing"] = {"bot": part, "bot_key": bot_key, "stage": "ready"}
+            else:
+                for bot_key in keys:
+                    _, changed = stop_policy.settle_bot_to_idle_if_not_stuck(
+                        ledger_path,
+                        bot_key,
+                        expected_task_id=sprint_id,
+                        stage_note=clean_note or f"Sprint {sprint_id} {terminal_status} -> Waiting Couch",
+                        now=now,
+                    )
+                    if changed:
+                        staged["settled_idle"].append({"bot": part, "bot_key": bot_key, "stage": "idle"})
+                        if part == lead_bot and staged["outgoing"] is None:
+                            staged["outgoing"] = {"bot": part, "bot_key": bot_key, "stage": "idle"}
         return staged
 
-    if prev_bot and prev_bot != next_bot and BOT_NAME_RE.match(prev_bot):
-        prev_key = _resolve_sprint_bot_key(root, ledger_path, prev_bot)
-        _, changed = stop_policy.transition_bot_stage_if_active(
-            ledger_path,
-            prev_key,
-            target_stage=outgoing_stage,
-            active_task_id=sprint_id if outgoing_stage != "idle" else None,
-            stage_note=f"Sprint {sprint_id} -> {outgoing_stage}" if outgoing_stage == "idle" else f"Handed off {sprint_id} -> {next_bot or phase}",
-            now=now,
-        )
-        if changed:
-            staged["outgoing"] = {"bot": prev_bot, "bot_key": prev_key, "stage": outgoing_stage}
+    in_list = list(dict.fromkeys([b for b in [*(incoming_bots or []), next_bot] if b and BOT_NAME_RE.match(b)]))
+    in_set = set(in_list)
+    out_list = list(dict.fromkeys([b for b in [*(outgoing_bots or []), prev_bot] if b and BOT_NAME_RE.match(b) and b not in in_set]))
 
-    if next_bot and BOT_NAME_RE.match(next_bot):
-        next_stage = PHASE_STAGE_MAP.get(phase, "scoring")
-        next_key = _resolve_sprint_bot_key(root, ledger_path, next_bot)
+    out_expected_tid = outgoing_expected_task_id if outgoing_expected_task_id is not None else sprint_id
+    for out_b in out_list:
+        for out_key in _resolve_matching_sprint_bot_keys(root, ledger_path, out_b):
+            if outgoing_stage == "idle":
+                _, changed = stop_policy.settle_bot_to_idle_if_not_stuck(
+                    ledger_path,
+                    out_key,
+                    expected_task_id=out_expected_tid,
+                    stage_note=clean_note or f"Sprint {sprint_id} -> idle",
+                    now=now,
+                )
+            else:
+                _, changed = stop_policy.transition_bot_stage_if_active(
+                    ledger_path,
+                    out_key,
+                    target_stage=outgoing_stage,
+                    active_task_id=sprint_id,
+                    stage_note=clean_note or f"Handed off {sprint_id} -> {', '.join(in_list) if in_list else phase}",
+                    now=now,
+                )
+            if changed:
+                rec = {"bot": out_b, "bot_key": out_key, "stage": outgoing_stage}
+                if staged["outgoing"] is None:
+                    staged["outgoing"] = rec
+                if outgoing_stage == "idle":
+                    staged["settled_idle"].append(rec)
+
+    next_stage = PHASE_STAGE_MAP.get(phase, "scoring")
+    for in_b in in_list:
+        in_key = _resolve_sprint_bot_key(root, ledger_path, in_b)
         _, changed = stop_policy.record_bot_stage_if_not_stuck(
             ledger_path,
-            next_key,
+            in_key,
             stage=next_stage,
             active_task_id=sprint_id,
             stage_note=clean_note or f"Sprint {sprint_id} ({phase})",
             now=now,
         )
         if changed:
-            staged["incoming"] = {"bot": next_bot, "bot_key": next_key, "stage": next_stage}
+            rec = {"bot": in_b, "bot_key": in_key, "stage": next_stage}
+            staged["incoming_squad"].append(rec)
+            if staged["incoming"] is None:
+                staged["incoming"] = rec
 
     return staged

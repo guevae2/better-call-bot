@@ -35,6 +35,20 @@ VALID_ROLES = frozenset(
         "custom",
     }
 )
+VALID_DEPARTMENTS: tuple[str, ...] = ("command", "research", "build", "audit")
+VALID_DEPARTMENT_SET = frozenset(VALID_DEPARTMENTS)
+NEON_HIGH_BOT_NAMES = frozenset({"project-manager", "planner", "tester", "game-tester"})
+DEFAULT_NEON_MODEL = "gemini-4-neon-high"
+DEFAULT_HYDROGEN_MODEL = "gemini-4-hydrogen-high"
+ANTIGRAVITY_MODEL_PRESETS: tuple[tuple[str, str], ...] = (
+    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen High (Default)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen XHigh"),
+    ("gemini-4-neon-high", "Gemini 4 Neon High (PM / Planner / Tester)"),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
+    ("gemini-decision-1", "Gemini Decision 1 (Router / Triage)"),
+)
+ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+VALID_EMBEDDING_DIMS = frozenset({256, 768, 1536, 3072})
 VALID_MODES = frozenset({"semi", "auto"})
 VALID_TIERS = frozenset({"tier_1_local", "tier_2_balanced", "tier_3_deep"})
 VALID_BACKENDS = frozenset({"local_http", "official_api", "ide"})
@@ -129,6 +143,30 @@ class ResourceLimits:
 
 
 @dataclass(frozen=True)
+class DecisionIntelligenceConfig:
+    enabled: bool = False
+    model: str = "gemini-decision-1"
+    api_key_env: str = "BCB_GEMINI_API_KEY"
+    timeout_seconds: float = 8.0
+    visual_qa_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class MemoryIntelligenceConfig:
+    enabled: bool = False
+    model: str = "gemini-embedding-2"
+    api_key_env: str = "BCB_GEMINI_API_KEY"
+    dimensions: int = 768
+    index_path: str | None = None
+
+
+@dataclass(frozen=True)
+class IntelligenceConfig:
+    decision: DecisionIntelligenceConfig = field(default_factory=DecisionIntelligenceConfig)
+    memory: MemoryIntelligenceConfig = field(default_factory=MemoryIntelligenceConfig)
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     version: int = 1
     default_mode: str | None = None
@@ -139,6 +177,7 @@ class RepoConfig:
     borderline_critique_enabled: bool = False
     github_allow_member: bool = False
     model_tier_map: dict[str, str] = field(default_factory=dict)
+    intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
 
 
 @dataclass(frozen=True)
@@ -161,6 +200,34 @@ class BotSpec:
     manifest_sha256: str
     source_path: Path
     model_name: str | None = None
+    department: str = "build"
+    department_explicit: bool = False
+
+
+def infer_department(name: str, role: str = "custom") -> str:
+    """Deterministically infer a bot's department when omitted in legacy `.bots/*.md` manifests."""
+    clean_name = str(name or "").strip().lower()
+    clean_role = str(role or "custom").strip().lower()
+    tokens = set(clean_name.split("-"))
+    if clean_name in {"project-manager", "planner"} or "manager" in tokens:
+        return "command"
+    if clean_role == "project_researcher" or bool(tokens & {"research", "researcher", "scout"}):
+        return "research"
+    if bool(tokens & {"builder", "designer", "coder", "fixer"}):
+        return "build"
+    if clean_role == "security_hunter" or bool(
+        tokens & {"audit", "auditor", "test", "tester", "qa", "review", "reviewer", "security"}
+    ):
+        return "audit"
+    return "build"
+
+
+def default_model_for_bot(name: str, role: str = "custom") -> str:
+    """Return delegated default model ID: Neon High for PM/Planner/Tester, Hydrogen High otherwise."""
+    clean_name = str(name or "").strip().lower()
+    if clean_name in NEON_HIGH_BOT_NAMES:
+        return DEFAULT_NEON_MODEL
+    return DEFAULT_HYDROGEN_MODEL
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -413,7 +480,12 @@ def _validate_oracle_command(cmd: Any, field_name: str, p: Path, *, allow_empty:
     return list(cmd)
 
 
-def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = None) -> RepoConfig:
+def load_repo_config(
+    config_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    index_repo_root: str | Path | None = None,
+) -> RepoConfig:
     """Load optional `.bcb/config.yaml` repository configuration."""
     p = Path(config_path)
     if p.is_symlink() or p.parent.is_symlink():
@@ -509,6 +581,132 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
                 path=p,
             )
 
+    raw_intel = data.get("intelligence")
+    decision_cfg = DecisionIntelligenceConfig()
+    memory_cfg = MemoryIntelligenceConfig()
+    if raw_intel is not None:
+        if not isinstance(raw_intel, dict):
+            raise BotSpecError("config.intelligence must be a mapping.", line=1, path=p)
+        raw_dec = raw_intel.get("decision")
+        if raw_dec is not None:
+            if not isinstance(raw_dec, dict):
+                raise BotSpecError("config.intelligence.decision must be a mapping.", line=1, path=p)
+            d_enabled = raw_dec.get("enabled", False)
+            if type(d_enabled) is not bool:
+                raise BotSpecError("config.intelligence.decision.enabled must be a boolean.", line=1, path=p)
+            d_model = validate_model_id(
+                raw_dec.get("model", "gemini-decision-1"),
+                field_name="config.intelligence.decision.model",
+                line=1,
+                path=p,
+            )
+            d_env = raw_dec.get("api_key_env", "BCB_GEMINI_API_KEY")
+            if not isinstance(d_env, str) or not ENV_VAR_NAME_RE.match(d_env.strip()):
+                raise BotSpecError(
+                    "config.intelligence.decision.api_key_env must be an uppercase env-var name (never a raw key).",
+                    line=1,
+                    path=p,
+                )
+            d_timeout = raw_dec.get("timeout_seconds", 8.0)
+            if isinstance(d_timeout, bool) or not isinstance(d_timeout, (int, float)) or not (2.0 <= float(d_timeout) <= 20.0):
+                raise BotSpecError("config.intelligence.decision.timeout_seconds must be in [2.0, 20.0].", line=1, path=p)
+            d_visual = raw_dec.get("visual_qa_enabled", False)
+            if type(d_visual) is not bool:
+                raise BotSpecError("config.intelligence.decision.visual_qa_enabled must be a boolean.", line=1, path=p)
+            decision_cfg = DecisionIntelligenceConfig(
+                enabled=d_enabled,
+                model=d_model,
+                api_key_env=d_env.strip(),
+                timeout_seconds=float(d_timeout),
+                visual_qa_enabled=d_visual,
+            )
+
+        raw_mem = raw_intel.get("memory")
+        if raw_mem is not None:
+            if not isinstance(raw_mem, dict):
+                raise BotSpecError("config.intelligence.memory must be a mapping.", line=1, path=p)
+            m_enabled = raw_mem.get("enabled", False)
+            if type(m_enabled) is not bool:
+                raise BotSpecError("config.intelligence.memory.enabled must be a boolean.", line=1, path=p)
+            m_model = validate_model_id(
+                raw_mem.get("model", "gemini-embedding-2"),
+                field_name="config.intelligence.memory.model",
+                line=1,
+                path=p,
+            )
+            m_env = raw_mem.get("api_key_env", "BCB_GEMINI_API_KEY")
+            if not isinstance(m_env, str) or not ENV_VAR_NAME_RE.match(m_env.strip()):
+                raise BotSpecError(
+                    "config.intelligence.memory.api_key_env must be an uppercase env-var name (never a raw key).",
+                    line=1,
+                    path=p,
+                )
+            m_dims = raw_mem.get("dimensions", 768)
+            if isinstance(m_dims, bool) or not isinstance(m_dims, int) or m_dims not in VALID_EMBEDDING_DIMS:
+                raise BotSpecError(
+                    f"config.intelligence.memory.dimensions must be one of {sorted(VALID_EMBEDDING_DIMS)}.",
+                    line=1,
+                    path=p,
+                )
+            m_index_raw = raw_mem.get("index_path")
+            m_index: str | None = None
+            if m_index_raw is not None:
+                if not isinstance(m_index_raw, str) or not m_index_raw.strip() or any(
+                    ord(ch) < 32 or ch in "\x7f\u2028\u2029" for ch in m_index_raw
+                ):
+                    raise BotSpecError("config.intelligence.memory.index_path must be a clean path string.", line=1, path=p)
+                raw_clean = m_index_raw.strip()
+                if ".." in Path(raw_clean).parts:
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must not contain '..' path traversal.",
+                        line=1,
+                        path=p,
+                    )
+                idx_root = index_repo_root if index_repo_root is not None else repo_root
+                cand_p = Path(raw_clean).expanduser()
+                if not cand_p.is_absolute():
+                    if idx_root is None:
+                        raise BotSpecError(
+                            "Relative config.intelligence.memory.index_path requires repo_root containment.",
+                            line=1,
+                            path=p,
+                        )
+                    cand_resolved = (Path(idx_root).resolve() / cand_p).resolve()
+                    allowed_base = (Path(idx_root).resolve() / ".bcb").resolve()
+                    try:
+                        cand_resolved.relative_to(allowed_base)
+                    except ValueError as exc:
+                        raise BotSpecError(
+                            "Relative config.intelligence.memory.index_path must stay inside '.bcb/'.",
+                            line=1,
+                            path=p,
+                        ) from exc
+                    m_index = str(cand_resolved)
+                else:
+                    cand_resolved = cand_p.resolve()
+                    allowed_bases = [(Path.home() / ".config" / "better-call-bot").resolve()]
+                    if idx_root is not None:
+                        allowed_bases.append((Path(idx_root).resolve() / ".bcb").resolve())
+                    env_allowed = os.environ.get("BCB_ALLOWED_ROOT", "").strip()
+                    if env_allowed:
+                        allowed_bases.append(Path(env_allowed).expanduser().resolve())
+                    if not any(
+                        cand_resolved == base or base in cand_resolved.parents for base in allowed_bases
+                    ):
+                        raise BotSpecError(
+                            "Absolute config.intelligence.memory.index_path must reside under ~/.config/better-call-bot/ or .bcb/.",
+                            line=1,
+                            path=p,
+                        )
+                    m_index = str(cand_resolved)
+            memory_cfg = MemoryIntelligenceConfig(
+                enabled=m_enabled,
+                model=m_model,
+                api_key_env=m_env.strip(),
+                dimensions=m_dims,
+                index_path=m_index,
+            )
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
@@ -519,6 +717,7 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         borderline_critique_enabled=critique,
         github_allow_member=raw_allow_member,
         model_tier_map=tier_map,
+        intelligence=IntelligenceConfig(decision=decision_cfg, memory=memory_cfg),
     )
 
 
@@ -908,6 +1107,18 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
             path=resolved_path,
         )
 
+    raw_department = data.get("department")
+    explicit_department: str | None = None
+    if raw_department is not None:
+        if not isinstance(raw_department, str) or raw_department.strip().lower() not in VALID_DEPARTMENT_SET:
+            raise BotSpecError(
+                f"Field 'department' must be one of {list(VALID_DEPARTMENTS)}.",
+                line=line_of("department"),
+                path=resolved_path,
+            )
+        explicit_department = raw_department.strip().lower()
+    department = explicit_department or infer_department(name, role)
+
     mode = data.get("mode")
     if not isinstance(mode, str) or mode not in VALID_MODES:
         raise BotSpecError(
@@ -1053,7 +1264,17 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
                 line=t_line,
                 path=resolved_path,
             )
+        if tool in WORKTREE_WRITE_TOOLS and explicit_department in ("research", "audit"):
+            raise BotSpecError(
+                f"Tool '{tool}' is forbidden in department '{explicit_department}' (read-only department).",
+                line=t_line,
+                path=resolved_path,
+            )
         cleaned_tools.append(tool)
+
+    # Legacy auto-mode code-editing bots (e.g. security-hunter without explicit department) belong to build department.
+    if explicit_department is None and "write_worktree_file" in cleaned_tools and department in ("research", "audit"):
+        department = "build"
 
     raw_forbidden_paths = data.get("forbidden_paths")
     if raw_forbidden_paths is None:
@@ -1249,6 +1470,8 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         manifest_sha256=manifest_sha256,
         source_path=resolved_path,
         model_name=model_name,
+        department=department,
+        department_explicit=explicit_department is not None,
     )
 
 
