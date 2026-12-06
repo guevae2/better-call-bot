@@ -705,7 +705,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.8\.0"/);
+  assert.match(appSrc, /version: "1\.8\.1"/);
   // Workshop onRunBot must NOT kick user to Fleet tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -846,4 +846,163 @@ test("FR-P13: departments, model preset dropdown, multi-bot sprint strip, and bu
   assert.match(appSrc, /No bots in the \$\{activeDeptFilter\} department/);
   assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(appSrc), false);
   assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(deptSrc), false);
+});
+
+test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger prompt, and static security", async () => {
+  const {
+    BOT_QUICK_TEMPLATES,
+    DEPARTMENT_LABELS,
+    FIELD_HELP_TIPS,
+    SCHEDULE_PRESETS,
+    THINKING_EFFORT_OPTIONS,
+    WATCH_FILE_PRESETS,
+    WORKSHOP_ROOM_GUIDE,
+    buildTeamTriggerPrompt,
+    canonicalWatchPresetValue,
+    countEnabledBotsByDepartment,
+    formatPlainMode,
+    formatPlainStage,
+    formatPlainTrigger,
+    formatRelativeTime,
+    formatThinkingEffort,
+    isBotDraftDirty,
+    isCustomScheduleValue,
+    isCustomWatchValue,
+    isRepoConfigDraftDirty,
+    normalizeWatchPresetKey,
+    serializeBotDraft,
+    serializeRepoConfigDraft,
+  } = await import("./src/departments.ts");
+
+  assert.equal(DEPARTMENT_LABELS.command, "Command");
+  assert.equal(DEPARTMENT_LABELS.audit, "Audit");
+  assert.deepEqual(THINKING_EFFORT_OPTIONS.map(([k]) => k), ["tier_1_local", "tier_2_balanced", "tier_3_deep"]);
+  assert.equal(formatThinkingEffort("tier_1_local"), "Low (Fast)");
+  assert.equal(formatThinkingEffort("tier_2_balanced"), "Medium (Balanced)");
+  assert.equal(formatThinkingEffort("tier_3_deep"), "High (Deep)");
+  assert.equal(formatPlainMode("semi"), "Review First");
+  assert.equal(formatPlainMode("auto"), "Full Auto");
+
+  assert.ok(BOT_QUICK_TEMPLATES.length >= 4);
+  assert.ok(WORKSHOP_ROOM_GUIDE.length >= 7);
+  assert.ok(Object.keys(FIELD_HELP_TIPS).length >= 18);
+
+  // Schedule & Watch Files preset detection
+  assert.equal(isCustomScheduleValue(""), false);
+  assert.equal(isCustomScheduleValue(SCHEDULE_PRESETS[0][0]), false);
+  assert.equal(isCustomScheduleValue("7 3 * * *"), true);
+  assert.equal(normalizeWatchPresetKey(" ui/** ,  src/**/*.ts "), "ui/**, src/**/*.ts");
+  assert.equal(isCustomWatchValue(WATCH_FILE_PRESETS[1][0]), false);
+  assert.equal(isCustomWatchValue("custom/**/*.rs"), true);
+  assert.equal(canonicalWatchPresetValue("ui/**,src/**/*.ts,src/**/*.tsx,src/**/*.css"), WATCH_FILE_PRESETS[1][0]);
+
+  assert.equal(formatPlainTrigger("manual", null, []), "Manual");
+  assert.equal(formatPlainTrigger("schedule", "0 * * * *", []), "Every hour");
+  assert.equal(formatPlainTrigger("schedule", "5 4 * * *", []), "Schedule (5 4 * * *)");
+  assert.equal(formatPlainTrigger("event", null, ["tests/**", "**/*.test.*"]), "Tests only");
+  assert.equal(formatPlainTrigger("event", null, ["a.py", "b.py"]), "On edit (2)");
+
+  // Plain Workshop stages & relative time
+  assert.equal(formatPlainStage("idle", "idle"), "Waiting on couch");
+  assert.equal(formatPlainStage("pulling_inbox", "ok"), "Reading task");
+  assert.equal(formatPlainStage("worktree", "ok"), "Writing code");
+  assert.equal(formatPlainStage("running_tests", "ok"), "Running checks");
+  assert.equal(formatPlainStage("scoring", "ok"), "Scoring changes");
+  assert.equal(formatPlainStage("ready", "ok"), "Ready for review");
+  assert.equal(formatPlainStage("idle", "STUCK"), "Needs attention");
+
+  const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+  assert.equal(formatRelativeTime(null, now), "Never");
+  assert.equal(formatRelativeTime("2026-12-06T11:59:45Z", now), "Just now");
+  assert.equal(formatRelativeTime("2026-12-06T11:55:00Z", now), "5m ago");
+  assert.equal(formatRelativeTime("2026-12-06T09:00:00Z", now), "3h ago");
+  assert.equal(formatRelativeTime("2026-12-05T12:00:00Z", now), "Yesterday");
+  assert.equal(formatRelativeTime("2026-12-02T12:00:00Z", now), "4d ago");
+
+  // Team trigger prompt helper
+  const prompt = buildTeamTriggerPrompt("audit", "/tmp/demo", [
+    { bot_key: "demo::auditor", name: "auditor", department: "audit", role: "security_hunter", enabled: true, status: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "demo::paused", name: "paused-audit", department: "audit", role: "custom", enabled: false, status: "idle", runs_today: 0, last_run_at: null },
+  ]);
+  assert.match(prompt, /\/bcb trigger the audit team/);
+  assert.match(prompt, /Enabled Audit bots: auditor\./);
+  assert.match(prompt, /--department audit --auto-stage/);
+
+  // Enabled-only department counts for Trigger <Team> Team
+  const enabledCounts = countEnabledBotsByDepartment([
+    { bot_key: "demo::a1", name: "a1", department: "audit", role: "custom", enabled: false, status: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "demo::b1", name: "b1", department: "build", role: "custom", enabled: true, status: "idle", runs_today: 0, last_run_at: null },
+  ]);
+  assert.deepEqual(enabledCounts, { all: 1, command: 0, research: 0, build: 1, audit: 0 });
+
+  // Dirty draft guards (bot & repo_config, including manual round-trip cleanliness)
+  const baseBotDraft = {
+    createOnly: true,
+    name: "ui-designer",
+    role: "custom",
+    department: "build",
+    mode: "semi",
+    llm_backend: "ide",
+    llm_endpoint: "",
+    model_tier: "tier_2_balanced",
+    model_name: "gemini-4-hydrogen-high",
+    goal: "Improve UI",
+    instructions: "",
+    trigger_type: "manual",
+    cron: "",
+    watch_globs: "",
+    cooldown_seconds: "300",
+    enabled: true,
+    autoSwitchHint: false,
+    customModelMode: false,
+    customCronMode: false,
+    customWatchMode: false,
+    showAdvanced: false,
+    departmentTouched: false,
+    modelTouched: false,
+    initialSignature: "",
+    confirmDiscardClose: false,
+  };
+  baseBotDraft.initialSignature = serializeBotDraft(baseBotDraft);
+  assert.equal(isBotDraftDirty(baseBotDraft), false);
+  assert.equal(isBotDraftDirty({ ...baseBotDraft, goal: "Changed goal" }), true);
+  assert.equal(isBotDraftDirty({ ...baseBotDraft, trigger_type: "manual", cron: "0 * * * *", watch_globs: "src/**" }), false);
+
+  const baseRepoDraft = {
+    default_mode: "",
+    min_oracle_score: "0.75",
+    test_command: "pytest -q",
+    lint_command: "",
+    tier_1_local: "",
+    tier_2_balanced: "",
+    tier_3_deep: "",
+    customTierModes: { tier_1_local: false, tier_2_balanced: false, tier_3_deep: false },
+    decision_enabled: false,
+    visual_qa_enabled: false,
+    memory_enabled: false,
+    showAdvanced: false,
+    initialSignature: "",
+    confirmDiscardClose: false,
+  };
+  baseRepoDraft.initialSignature = serializeRepoConfigDraft(baseRepoDraft);
+  assert.equal(isRepoConfigDraftDirty(baseRepoDraft), false);
+  assert.equal(isRepoConfigDraftDirty({ ...baseRepoDraft, decision_enabled: true }), true);
+
+  // Verify v1.8.1 UI markers & strict DOM security across all TS sources
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
+  const ctrlSrc = fs.readFileSync(path.resolve(__dirname, "./src/workshop/controller.ts"), "utf-8");
+  const cssSrc = fs.readFileSync(path.resolve(__dirname, "./src/styles.css"), "utf-8");
+  assert.match(appSrc, /bcb-tip-btn/);
+  assert.match(appSrc, /bcb-tpl-bar/);
+  assert.match(appSrc, /bcb-adv-toggle/);
+  assert.match(appSrc, /bcb-intel-box/);
+  assert.match(appSrc, /bcb-unsaved-bar/);
+  assert.match(appSrc, /Trigger \$\{DEPARTMENT_LABELS\[activeDept\]\} Team/);
+  assert.match(ctrlSrc, /bcb-workshop-room-guide/);
+  assert.match(ctrlSrc, /\? Rooms/);
+  assert.match(cssSrc, /\.bcb-tip-pop/);
+  for (const rel of ["./src/app.ts", "./src/departments.ts", "./src/workshop/controller.ts", "./src/types.ts"]) {
+    const src = fs.readFileSync(path.resolve(__dirname, rel), "utf-8");
+    assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(src), false, `Forbidden API in ${rel}`);
+  }
 });

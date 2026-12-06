@@ -298,15 +298,15 @@ def test_p12_skills_and_v1_7_0_parity(capsys: pytest.CaptureFixture[str]) -> Non
         assert len(text.encode("utf-8")) <= MAX_NOTE_BYTES
         validate_markdown_note(text, field_name=skill_path.name, check_banned_prose=True)
 
-    assert __version__ == "1.8.0"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.0"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.0"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.0"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.0"
+    assert __version__ == "1.8.1"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.1"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.1"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.1"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.1"
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.8.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
 
     async def _list_tools() -> list[str]:
         async with Client(mcp_server.mcp) as client:

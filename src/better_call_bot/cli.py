@@ -3442,8 +3442,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fan = sp_sub.add_parser("fanout", help="Dispatch a parallel department squad (1..max_parallel bots).")
     sp_fan.add_argument("sprint_id", help="Active sprint identifier.")
     sp_fan.add_argument("--repo", default=".", help="Target repository path.")
-    sp_fan.add_argument("--phase", required=True, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Target sprint phase.")
-    sp_fan.add_argument("--department", default=None, choices=list(sprint.VALID_DEPARTMENTS), help="Department executing this squad.")
+    sp_fan.add_argument("--phase", default=None, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Target sprint phase (defaults from --department).")
+    sp_fan.add_argument("--department", default=None, type=lambda s: s.strip().lower(), choices=list(sprint.VALID_DEPARTMENTS), help="Department executing this squad (selects enabled team bots if --bots omitted).")
     sp_fan.add_argument("--bots", default=None, help="Comma-separated list of concurrent bot names (e.g. logic-auditor,security-auditor,ux-qa-auditor).")
     sp_fan.add_argument("--bot-owns", action="append", default=[], help="Concurrent BUILD ownership mapping '<bot>=<glob1>,<glob2>' (repeatable).")
     sp_fan.add_argument("--note", default=None, help="Optional squad dispatch note.")
@@ -3597,6 +3597,21 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     note=args.note or f"Sprint {state['sprint_id']} ({state['phase']})",
                 )
         elif action == "fanout":
+            dept_default_phase = {
+                "command": "PLAN",
+                "research": "RESEARCH",
+                "build": "BUILD",
+                "audit": "AUDIT",
+            }
+            target_dept = getattr(args, "department", None)
+            resolved_phase = getattr(args, "phase", None) or (
+                dept_default_phase.get(target_dept) if target_dept else None
+            )
+            if not resolved_phase:
+                raise sprint.SprintError(
+                    "Provide --phase or --department for sprint fanout.",
+                    code="invalid_phase",
+                )
             bots_list: list[str] = []
             bot_owns: dict[str, list[str]] = {}
             if getattr(args, "bots", None):
@@ -3613,11 +3628,77 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 if clean_b not in bots_list:
                     bots_list.append(clean_b)
                 bot_owns.setdefault(clean_b, []).extend(pats)
+            if not bots_list and target_dept:
+                clean_id = sprint._validate_sprint_id(args.sprint_id)
+                existing_sp = sprint.load_sprint_state(repo)
+                if (
+                    existing_sp is None
+                    or existing_sp.get("status") != "active"
+                    or existing_sp.get("sprint_id") != clean_id
+                ):
+                    raise sprint.SprintError(
+                        f"Active sprint '{clean_id}' not found.",
+                        code="sprint_not_active",
+                    )
+                bots_dir = repo / ".bots"
+                if bots_dir.is_symlink():
+                    raise sprint.SprintError(
+                        f"Bots directory '{bots_dir}' must not be a symlink.",
+                        code="symlink_rejected",
+                    )
+                if not bots_dir.is_dir():
+                    raise sprint.SprintError(
+                        f"No enabled bots found in department '{target_dept}'.",
+                        code="empty_department_squad",
+                    )
+                ledger_path = _state_dir(repo) / "bot-ledger.json"
+                if ledger_path.is_symlink():
+                    raise sprint.SprintError(
+                        f"Ledger path '{ledger_path}' must not be a symlink.",
+                        code="symlink_rejected",
+                    )
+                ledger_bots: dict[str, Any] = {}
+                if ledger_path.is_file():
+                    raw_ledger = locking.read_json_locked(
+                        ledger_path, default=lambda: {"version": 1, "bots": {}}
+                    )
+                    if isinstance(raw_ledger, Mapping) and isinstance(raw_ledger.get("bots"), Mapping):
+                        ledger_bots = dict(raw_ledger["bots"])
+                max_par = int(existing_sp.get("max_parallel", sprint.DEFAULT_MAX_PARALLEL))
+                max_par = max(1, min(sprint.MAX_PARALLEL_LIMIT, max_par))
+                dept_cands: list[str] = []
+                for md in sorted(bots_dir.glob("*.md")):
+                    if md.is_symlink() or not md.is_file():
+                        continue
+                    try:
+                        cand_spec = load_bot_spec(md, bots_dir)
+                    except (BotSpecError, OSError):
+                        continue
+                    if not (cand_spec.enabled and cand_spec.department == target_dept):
+                        continue
+                    scoped_key = f"{repo.name}::{cand_spec.name}"
+                    l_entry = ledger_bots.get(scoped_key)
+                    if not isinstance(l_entry, Mapping):
+                        l_entry = ledger_bots.get(cand_spec.name)
+                    if isinstance(l_entry, Mapping):
+                        if l_entry.get("enabled") is False:
+                            continue
+                        l_status = str(l_entry.get("status") or "").strip().upper()
+                        l_stage = str(l_entry.get("stage") or "").strip().lower()
+                        if l_status in ("STUCK", "ERROR") or l_stage == "stuck":
+                            continue
+                    dept_cands.append(cand_spec.name)
+                bots_list = sorted(dict.fromkeys(dept_cands))[:max_par]
+                if not bots_list:
+                    raise sprint.SprintError(
+                        f"No enabled bots found in department '{target_dept}'.",
+                        code="empty_department_squad",
+                    )
             state = sprint.fanout_sprint(
                 repo,
                 args.sprint_id,
-                phase=args.phase,
-                department=getattr(args, "department", None),
+                phase=resolved_phase,
+                department=target_dept,
                 bots=bots_list,
                 bot_owns=bot_owns or None,
                 note=args.note,
@@ -3707,6 +3788,8 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 "ownership_conflict",
                 "invalid_ownership",
                 "invalid_department",
+                "invalid_phase",
+                "empty_department_squad",
                 "bot_not_active",
                 "worktree_escape",
                 "worktree_depth",

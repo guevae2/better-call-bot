@@ -104,7 +104,10 @@ ALLOWED_UPSERT_BOT_KEYS = frozenset(
     }
 )
 ALLOWED_REPO_CONFIG_KEYS = frozenset(
-    {"default_mode", "min_oracle_score", "test_command", "lint_command", "model_tier_map"}
+    {"default_mode", "min_oracle_score", "test_command", "lint_command", "model_tier_map", "intelligence"}
+)
+ALLOWED_REPO_INTELLIGENCE_KEYS = frozenset(
+    {"decision_enabled", "visual_qa_enabled", "memory_enabled"}
 )
 ALLOWED_QUEUE_TASK_KEYS = frozenset({"bot_name", "goal", "body", "target_files", "run_now"})
 ALLOWED_CLEAR_STUCK_KEYS = frozenset({"bot_key"})
@@ -1168,13 +1171,19 @@ def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
 
 
 def _intelligence_config_summary(cfg: RepoConfig) -> dict[str, Any]:
+    d_env = cfg.intelligence.decision.api_key_env
+    m_env = cfg.intelligence.memory.api_key_env
     return {
         "decision_enabled": bool(cfg.intelligence.decision.enabled),
         "decision_model": cfg.intelligence.decision.model,
+        "decision_api_key_env": d_env,
+        "decision_api_key_detected": bool(os.environ.get(d_env, "").strip()),
         "visual_qa_enabled": bool(cfg.intelligence.decision.visual_qa_enabled),
         "memory_enabled": bool(cfg.intelligence.memory.enabled),
         "memory_model": cfg.intelligence.memory.model,
         "memory_dimensions": int(cfg.intelligence.memory.dimensions),
+        "memory_api_key_env": m_env,
+        "memory_api_key_detected": bool(os.environ.get(m_env, "").strip()),
     }
 
 
@@ -2122,6 +2131,55 @@ def preview_update_repo_config(
         judge_sec["min_oracle_score"] = round(score_val, 4)
         judge_sec.setdefault("borderline_critique_enabled", existing_cfg.borderline_critique_enabled)
         updated_cfg["judge"] = judge_sec
+
+        if "intelligence" in payload:
+            raw_intel = payload["intelligence"]
+            if not isinstance(raw_intel, Mapping):
+                raise ActionError("Field 'intelligence' must be a mapping.")
+            extra_intel = sorted(set(raw_intel.keys()) - ALLOWED_REPO_INTELLIGENCE_KEYS)
+            if extra_intel:
+                raise ActionError(
+                    f"Unexpected keys under intelligence: {', '.join(extra_intel)}"
+                )
+            for ik, iv in raw_intel.items():
+                if type(iv) is not bool:
+                    raise ActionError(f"Field 'intelligence.{ik}' must be a boolean.")
+            intel_sec = (
+                dict(updated_cfg["intelligence"])
+                if isinstance(updated_cfg.get("intelligence"), dict)
+                else {}
+            )
+            dec_sec = (
+                dict(intel_sec["decision"])
+                if isinstance(intel_sec.get("decision"), dict)
+                else {}
+            )
+            mem_sec = (
+                dict(intel_sec["memory"])
+                if isinstance(intel_sec.get("memory"), dict)
+                else {}
+            )
+            dec_changed = False
+            mem_changed = False
+            if "decision_enabled" in raw_intel:
+                dec_sec["enabled"] = bool(raw_intel["decision_enabled"])
+                dec_changed = True
+            if "visual_qa_enabled" in raw_intel:
+                dec_sec["visual_qa_enabled"] = bool(raw_intel["visual_qa_enabled"])
+                dec_changed = True
+            if "memory_enabled" in raw_intel:
+                mem_sec["enabled"] = bool(raw_intel["memory_enabled"])
+                mem_changed = True
+            if dec_changed or dec_sec:
+                dec_sec.setdefault("model", existing_cfg.intelligence.decision.model)
+                dec_sec.setdefault("api_key_env", existing_cfg.intelligence.decision.api_key_env)
+                intel_sec["decision"] = dec_sec
+            if mem_changed or mem_sec:
+                mem_sec.setdefault("model", existing_cfg.intelligence.memory.model)
+                mem_sec.setdefault("api_key_env", existing_cfg.intelligence.memory.api_key_env)
+                mem_sec.setdefault("dimensions", int(existing_cfg.intelligence.memory.dimensions))
+                intel_sec["memory"] = mem_sec
+            updated_cfg["intelligence"] = intel_sec
 
         rendered_config = yaml.safe_dump(updated_cfg, sort_keys=False, allow_unicode=True)
         check_no_secrets(rendered_config, field_name="config.yaml")

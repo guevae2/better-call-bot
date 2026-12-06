@@ -14,10 +14,11 @@ This is the short alias for the **Better Call Bot (`better-call-bot`)** skill.
 ## Fast Window Actions
 
 1. **Open Workshop / Morning Review UI:** Call MCP tool `open_bcb_dashboard` (`tab="workshop"` or `tab="morning_review"`).
-2. **Run a Parallel Department Sprint (`v1.8.0`):**
-   - Start a bounded sprint with `--auto-stage` (default `max_parallel=3`):
-     - `bcb sprint init <sprint-id> --repo . --goal "<goal>" --max-loops 3 --max-parallel 3 --auto-stage --json`
-   - Fan out a parallel read-only **Research** or 3-way **Audit** squad (`logic-auditor`, `security-auditor`, `ux-qa-auditor`):
+2. **Run a Parallel Department Sprint (`v1.8.1`):**
+   - **Single-Team Trigger shortcut** (e.g. `"/bcb trigger the audit team"`):
+     - `bcb sprint init <sprint-id> --repo . --goal "<goal>" --max-loops 3 --auto-stage --json`
+     - `bcb sprint fanout <sprint-id> --repo . --department <command|research|build|audit> --auto-stage --json` *(automatically selects up to `max_parallel` enabled bots from that team and defaults `--phase`; concurrent `BUILD` with 2+ bots still requires disjoint `--bot-owns` globs)*
+   - Or fan out explicit bots inside a 3-way **Audit** squad (`logic-auditor`, `security-auditor`, `ux-qa-auditor`):
      - `bcb sprint fanout <sprint-id> --repo . --phase AUDIT --department audit --bots logic-auditor,security-auditor,ux-qa-auditor --auto-stage --json`
    - Fan out a parallel **Build** squad inside one shared worktree using strictly disjoint `--bot-owns` globs:
      - `bcb worktree builder --repo . --json` (exposes both `worktree` and `worktree_path`)

@@ -26,15 +26,35 @@ import {
 } from "./optimistic";
 import {
   BOT_DEPARTMENTS,
+  BOT_QUICK_TEMPLATES,
   CUSTOM_MODEL_SENTINEL,
+  CUSTOM_PRESET_SENTINEL,
+  DEPARTMENT_LABELS,
+  FIELD_HELP_TIPS,
   GEMINI_MODEL_PRESETS,
+  SCHEDULE_PRESETS,
+  THINKING_EFFORT_OPTIONS,
+  WATCH_FILE_PRESETS,
+  buildTeamTriggerPrompt,
+  canonicalWatchPresetValue,
   countBotsByDepartment,
+  countEnabledBotsByDepartment,
   defaultModelForBotName,
   filterFleetBots,
+  formatPlainMode,
+  formatPlainTrigger,
+  formatRelativeTime,
   formatSprintSquadLabel,
+  formatThinkingEffort,
   inferDepartmentUi,
+  isBotDraftDirty,
   isCustomModelValue,
+  isCustomScheduleValue,
+  isCustomWatchValue,
+  isRepoConfigDraftDirty,
   resolveBotDepartment,
+  serializeBotDraft,
+  serializeRepoConfigDraft,
 } from "./departments";
 import "./styles.css";
 import { createWorkshopController } from "./workshop/controller";
@@ -54,6 +74,7 @@ import type {
   DashboardTab,
   ExceptionItem,
   HostCapabilityFlags,
+  IntelligenceConfigSummary,
   LlmBackend,
   PendingConfirmation,
   PreviewActionResponse,
@@ -86,6 +107,7 @@ interface AppStore {
   bots: BotFleetItem[];
   rawBots: BotFleetItem[];
   repoConfig: RepoConfigSummary | null;
+  intelligenceConfig: IntelligenceConfigSummary | null;
   scheduleStatus: ScheduleStatusSummary | null;
   sprintState: SprintStateSummary | null;
   workspaces: WorkspaceEntry[];
@@ -95,6 +117,7 @@ interface AppStore {
   uiState: UiState;
   capabilities: HostCapabilityFlags;
   banner: BannerNotice | null;
+  savedToast: { text: string; untilMs: number } | null;
   pendingConfirm: PendingConfirmation | null;
   activeDrawer: ActiveDrawer | null;
   actionBusyProposalId: string | null;
@@ -136,11 +159,10 @@ const BOT_ROLES = [
   "recursive_improver",
   "custom",
 ] as const;
-const MODEL_TIERS = ["tier_1_local", "tier_2_balanced", "tier_3_deep"] as const;
 const BACKEND_DESCRIPTIONS: Record<LlmBackend, string> = {
-  ide: "Host IDE Session (mode: semi only, uses active IDE quota)",
-  local_http: "Loopback (127.0.0.1/::1, $0.00/mo)",
-  official_api: "Metered HTTPS API (reads credential strictly from host BCB_API_KEY env var)",
+  ide: "Antigravity IDE (uses active IDE chat session — Review First mode only)",
+  local_http: "Local AI Server (loopback 127.0.0.1 / ::1 — $0.00/mo)",
+  official_api: "Cloud API (reads secret strictly from host BCB_API_KEY env var — 0 UI secrets)",
 };
 const POLL_ACTIVE_MS = 2500;
 const POLL_IDLE_MS = 6000;
@@ -398,9 +420,74 @@ function renderQGauge(rawQ: number): HTMLElement {
 const fmtCmd = (a?: readonly string[]) =>
   Array.isArray(a) ? a.map((t) => (/[\s]/.test(t) ? JSON.stringify(t) : t)).join(" ") : "";
 
-function fld(label: string, ctrl: HTMLElement, full = false, hint?: HTMLElement): HTMLElement {
-  if (!ctrl.dataset.focusKey) ctrl.dataset.focusKey = `drawer:${label}`;
-  return el("label", { className: full ? "bcb-f bcb-ff" : "bcb-f" }, el("span", { className: "bcb-fl" }, label), ctrl, hint);
+function closeAllHelpTips(blurIfButton = false): void {
+  if (typeof document === "undefined") return;
+  for (const node of Array.from(document.querySelectorAll<HTMLElement>('.bcb-tip-btn[aria-expanded="true"]'))) {
+    node.setAttribute("aria-expanded", "false");
+  }
+  if (blurIfButton && document.activeElement instanceof HTMLElement && document.activeElement.classList.contains("bcb-tip-btn")) {
+    document.activeElement.blur();
+  }
+}
+
+function renderHelpTip(tipKey?: string): HTMLElement[] {
+  const tipText = tipKey && Object.hasOwn(FIELD_HELP_TIPS, tipKey) ? FIELD_HELP_TIPS[tipKey] : "";
+  if (!tipText) return [];
+  const tipId = `bcb-tip-${tipKey}`;
+  const btn = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-tip-btn",
+      ariaLabel: "Field help",
+      attrs: { "aria-describedby": tipId, "aria-expanded": "false" },
+      onClick: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const curBtn = ev.currentTarget as HTMLButtonElement | null;
+        if (!curBtn) return;
+        const wasOpen = curBtn.getAttribute("aria-expanded") === "true";
+        closeAllHelpTips(false);
+        if (wasOpen) {
+          curBtn.setAttribute("aria-expanded", "false");
+          curBtn.blur();
+        } else {
+          curBtn.setAttribute("aria-expanded", "true");
+        }
+      },
+    },
+    "?",
+  );
+  const pop = el("span", { id: tipId, role: "tooltip", className: "bcb-tip-pop" }, tipText);
+  return [btn, pop];
+}
+
+function fld(
+  label: string,
+  ctrl: HTMLElement,
+  full = false,
+  hint?: HTMLElement,
+  tipKey?: string,
+  focusKey?: string,
+): HTMLElement {
+  const resolvedFocusKey = focusKey || ctrl.dataset.focusKey || `drawer:${label}`;
+  if (!ctrl.dataset.focusKey) ctrl.dataset.focusKey = resolvedFocusKey;
+  if (
+    (ctrl instanceof HTMLInputElement ||
+      ctrl instanceof HTMLSelectElement ||
+      ctrl instanceof HTMLTextAreaElement) &&
+    !ctrl.getAttribute("aria-label")
+  ) {
+    ctrl.setAttribute("aria-label", label);
+  }
+  const tipNodes = renderHelpTip(tipKey);
+  return el(
+    "div",
+    { className: full ? "bcb-f bcb-ff" : "bcb-f" },
+    el("div", { className: "bcb-fl-row" }, el("span", { className: "bcb-fl" }, label), ...tipNodes),
+    ctrl,
+    hint,
+  );
 }
 
 function sel(
@@ -497,6 +584,7 @@ function renderStageTrack(
               {
                 type: "button",
                 className: "bcb-thread-chip",
+                dataset: { focusKey: `bot:thread:${bot.bot_key}` },
                 title: `Copy thread ID ${summonedThread.conversationId}`,
                 onClick: () => onCopyThread(summonedThread.conversationId),
               },
@@ -524,6 +612,8 @@ function renderDrawerView(
   onSummonChat?: () => void,
   onOpenRepoPath?: (repoPath: string) => void,
   canSummonChat = true,
+  intelligenceConfig?: IntelligenceConfigSummary | null,
+  onForceClose?: () => void,
 ): HTMLElement {
   const busy = drawer.submitting;
   const mono = "bcb-input bcb-mono";
@@ -531,14 +621,16 @@ function renderDrawerView(
   let title: string;
   let fields: HTMLElement[];
   const actions: HTMLElement[] = [];
+  let unsavedBar: HTMLElement | null = null;
 
   if (drawer.kind === "bot") {
     const d = drawer.draft;
-    title = d.createOnly ? "+ Add Bot (.bots/<name>.md)" : `Configure ${d.name}`;
+    title = d.createOnly ? "+ Add Bot" : `Configure ${d.name}`;
     const syncMB = (m: BotMode, b: LlmBackend) => {
       d.mode = m;
       d.autoSwitchHint = m === "auto" && b === "ide";
       d.llm_backend = d.autoSwitchHint ? "local_http" : b;
+      if (d.llm_backend !== "ide") d.showAdvanced = true;
       onDraftEdit();
       onRender();
     };
@@ -546,12 +638,12 @@ function renderDrawerView(
       "span",
       { className: d.autoSwitchHint ? "bcb-confirm-detail bcb-fhw" : "bcb-confirm-detail" },
       d.autoSwitchHint
-        ? "Switched to local_http: auto requires local_http or official_api."
+        ? "Switched to Local AI Server: Full Auto requires local_http or official_api."
         : BACKEND_DESCRIPTIONS[d.llm_backend],
     );
     const endpointPlaceholder =
       d.llm_backend === "ide"
-        ? "(Unused for ide)"
+        ? "(Unused for Antigravity IDE)"
         : d.llm_backend === "official_api"
           ? "https://api.openai.com/v1/chat/completions"
           : "http://127.0.0.1:11434/v1/chat/completions";
@@ -564,6 +656,7 @@ function renderDrawerView(
       placeholder: string,
       onUpdate: (nextVal: string, nextCustomMode: boolean) => void,
       fullWidth = false,
+      tipKey?: string,
     ): HTMLElement => {
       const selectVal = customMode ? CUSTOM_MODEL_SENTINEL : val.trim();
       const opts: Array<[string, string]> = [
@@ -594,7 +687,7 @@ function renderDrawerView(
       return el(
         "div",
         { className: fullWidth ? "bcb-f bcb-ff" : "bcb-f" },
-        el("span", { className: "bcb-fl" }, labelText),
+        el("div", { className: "bcb-fl-row" }, el("span", { className: "bcb-fl" }, labelText), ...renderHelpTip(tipKey)),
         el(
           "div",
           { className: "bcb-f", attrs: { style: "flex-direction:column;align-items:stretch;gap:6px" } },
@@ -603,8 +696,61 @@ function renderDrawerView(
         ),
       );
     };
-    fields = [
-      fld("Name", inp(d.name, !d.createOnly || busy, (v) => {
+
+    const deptOpts: Array<[string, string]> = BOT_DEPARTMENTS.map((dept) => [
+      dept,
+      DEPARTMENT_LABELS[dept],
+    ]);
+    const roleOptions = toOpts(Array.from(new Set([...BOT_ROLES, d.role].filter(Boolean))));
+    const effortOptions: Array<[string, string]> = [...THINKING_EFFORT_OPTIONS];
+    if (d.model_tier && !effortOptions.some(([k]) => k === d.model_tier)) {
+      effortOptions.push([d.model_tier, formatThinkingEffort(d.model_tier)]);
+    }
+
+    fields = [];
+    if (d.createOnly) {
+      fields.push(
+        el(
+          "div",
+          { className: "bcb-f bcb-ff bcb-tpl-bar" },
+          el("span", { className: "bcb-fl" }, "Quick-Start Templates"),
+          el(
+            "div",
+            { className: "bcb-actions-group" },
+            ...BOT_QUICK_TEMPLATES.map((tpl) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: `bcb-btn bcb-btn-sm bcb-tpl-chip${d.name.trim() === tpl.name ? " bcb-btn-primary" : ""}`,
+                  disabled: busy,
+                  dataset: { focusKey: `drawer:tpl:${tpl.id}` },
+                  onClick: () => {
+                    d.name = tpl.name;
+                    d.department = tpl.department;
+                    d.role = tpl.role;
+                    d.model_name = tpl.model_name;
+                    d.model_tier = tpl.model_tier;
+                    d.goal = tpl.goal;
+                    d.instructions = tpl.instructions;
+                    d.customModelMode = false;
+                    d.departmentTouched = true;
+                    d.modelTouched = true;
+                    d.confirmDiscardClose = false;
+                    onDraftEdit();
+                    onRender();
+                  },
+                },
+                tpl.label,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    fields.push(
+      fld("Bot Name", inp(d.name, !d.createOnly || busy, (v) => {
         d.name = v;
         let syncedSelects = false;
         if (d.createOnly) {
@@ -625,52 +771,169 @@ function renderDrawerView(
         }
         onDraftEdit();
         if (syncedSelects) onRender();
-      }, "text", mono, "ui-designer")),
-      fld("Department", sel(d.department, toOpts([...BOT_DEPARTMENTS]), busy, (v) => {
+      }, "text", mono, "ui-designer"), false, undefined, "name", "drawer:Name"),
+      fld("Team", sel(d.department, deptOpts, busy, (v) => {
         d.department = v as BotDepartment;
         d.departmentTouched = true;
         onDraftEdit();
-      })),
-      fld("Role", sel(d.role, toOpts(Array.from(new Set([...BOT_ROLES, d.role].filter(Boolean)))), busy, (v) => {
-        d.role = v;
-        let syncedDept = false;
-        if (d.createOnly && !d.departmentTouched) {
-          const nextDept = inferDepartmentUi(d.name, v);
-          if (nextDept !== d.department) {
-            d.department = nextDept;
-            syncedDept = true;
-          }
-        }
-        onDraftEdit();
-        if (syncedDept) onRender();
-      })),
-      fld("Mode", sel(d.mode, [["semi", "semi (Morning Review)"], ["auto", "auto (Autonomous)"]], busy, (v) => syncMB(v as BotMode, d.llm_backend)), false, el("span", { className: "bcb-confirm-detail" }, "semi mode forbids write_worktree_file in manifest; max_turns is 1..15.")),
-      fld("LLM Backend (0 UI secrets)", sel(d.llm_backend, toOpts(["ide", "local_http", "official_api"]), busy, (v) => syncMB(d.mode, v as LlmBackend)), false, hint),
-      fld("LLM Endpoint", inp(d.llm_endpoint, busy, (v) => { d.llm_endpoint = v; onDraftEdit(); }, "text", mono, endpointPlaceholder)),
-      fld("Model Tier", sel(d.model_tier, toOpts(Array.from(new Set([...MODEL_TIERS, d.model_tier].filter(Boolean)))), busy, (v) => { d.model_tier = v; onDraftEdit(); })),
+      }), false, undefined, "department", "drawer:Department"),
+      fld(
+        "Approval Mode",
+        sel(d.mode, [["semi", "Review First (Morning Review)"], ["auto", "Full Auto (Apply if checks pass)"]], busy, (v) => syncMB(v as BotMode, d.llm_backend)),
+        false,
+        el("span", { className: "bcb-confirm-detail" }, d.mode === "semi" ? "Safe: proposes changes for your approval first." : "Applies automatically when all safety gates pass."),
+        "mode",
+        "drawer:Mode",
+      ),
       renderModelField(
-        "Gemini / Model Name",
+        "AI Model",
         "bot-model",
         d.model_name,
         d.customModelMode,
-        "(Tier default)",
+        "(Use Thinking Effort default)",
         "e.g. local-coder:32b",
         (nextVal, nextCustom) => {
           d.model_name = nextVal;
           d.customModelMode = nextCustom;
           d.modelTouched = true;
         },
+        false,
+        "model_name",
       ),
-      fld("Trigger", sel(d.trigger_type, toOpts(["manual", "schedule", "event"]), busy, (v) => { d.trigger_type = v as TriggerType; onDraftEdit(); onRender(); })),
-      fld("Cron", inp(d.cron, busy, (v) => { d.cron = v; onDraftEdit(); }, "text", mono, "*/15 * * * *")),
-      fld("Cooldown (s)", inp(d.cooldown_seconds, busy, (v) => { d.cooldown_seconds = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: 60, step: 1 })),
-      fld("Watch Globs (event trigger)", inp(d.watch_globs, busy, (v) => { d.watch_globs = v; onDraftEdit(); }, "text", mono, "src/**/*.py, tests/**/*.py"), true),
-      fld("Goal", inp(d.goal, busy, (v) => { d.goal = v; onDraftEdit(); }, "text", "bcb-input", "Bot goal"), true),
+      fld(
+        "When to Run",
+        sel(
+          d.trigger_type,
+          [
+            ["manual", "Manual (only when I ask)"],
+            ["schedule", "On a Schedule (timer)"],
+            ["event", "When Files Change"],
+          ],
+          busy,
+          (v) => {
+            const nextTrig = v as TriggerType;
+            d.trigger_type = nextTrig;
+            if (nextTrig === "manual") {
+              d.cron = "";
+              d.watch_globs = "";
+              d.customCronMode = false;
+              d.customWatchMode = false;
+            } else if (nextTrig === "schedule") {
+              d.watch_globs = "";
+              d.customWatchMode = false;
+              if (!d.cron.trim() && !d.customCronMode) {
+                d.cron = "0 * * * *";
+              }
+            } else if (nextTrig === "event") {
+              d.cron = "";
+              d.customCronMode = false;
+              if (!d.watch_globs.trim() && !d.customWatchMode) {
+                d.watch_globs = "src/**, tests/**";
+              }
+            }
+            onDraftEdit();
+            onRender();
+          },
+        ),
+        false,
+        undefined,
+        "trigger_type",
+        "drawer:Trigger",
+      ),
+    );
+
+    if (d.trigger_type === "schedule") {
+      const schedCustomActive = d.customCronMode || isCustomScheduleValue(d.cron);
+      const schedOpts: Array<[string, string]> = [
+        ...(!d.cron.trim() && !schedCustomActive ? [["", "Choose a schedule..."] as [string, string]] : []),
+        ...SCHEDULE_PRESETS,
+        [CUSTOM_PRESET_SENTINEL, "Custom schedule..."],
+      ];
+      const schedSelectVal = schedCustomActive ? CUSTOM_PRESET_SENTINEL : d.cron.trim();
+      const schedSelect = sel(schedSelectVal, schedOpts, busy, (nextSel) => {
+        if (nextSel === CUSTOM_PRESET_SENTINEL) {
+          d.customCronMode = true;
+        } else {
+          d.customCronMode = false;
+          d.cron = nextSel;
+        }
+        onDraftEdit();
+        onRender();
+      });
+      schedSelect.dataset.focusKey = "drawer:cron-select";
+      schedSelect.setAttribute("aria-label", "Schedule");
+      const schedCustom = schedCustomActive
+        ? inp(d.cron, busy, (v) => { d.cron = v; onDraftEdit(); }, "text", mono, "*/15 * * * *")
+        : null;
+      if (schedCustom) {
+        schedCustom.dataset.focusKey = "drawer:cron-custom";
+        schedCustom.setAttribute("aria-label", "Custom cron schedule");
+      }
+      fields.push(
+        el(
+          "div",
+          { className: "bcb-f" },
+          el("div", { className: "bcb-fl-row" }, el("span", { className: "bcb-fl" }, "Schedule"), ...renderHelpTip("cron")),
+          el(
+            "div",
+            { className: "bcb-f", attrs: { style: "flex-direction:column;align-items:stretch;gap:6px" } },
+            schedSelect,
+            schedCustom,
+          ),
+        ),
+      );
+    }
+
+    if (d.trigger_type === "event") {
+      const canonicalWatch = canonicalWatchPresetValue(d.watch_globs);
+      const watchCustomActive = d.customWatchMode || isCustomWatchValue(d.watch_globs);
+      const watchOpts: Array<[string, string]> = [
+        ...(!canonicalWatch && !watchCustomActive ? [["", "Choose files to watch..."] as [string, string]] : []),
+        ...WATCH_FILE_PRESETS,
+        [CUSTOM_PRESET_SENTINEL, "Custom file patterns..."],
+      ];
+      const watchSelectVal = watchCustomActive ? CUSTOM_PRESET_SENTINEL : canonicalWatch;
+      const watchSelect = sel(watchSelectVal, watchOpts, busy, (nextSel) => {
+        if (nextSel === CUSTOM_PRESET_SENTINEL) {
+          d.customWatchMode = true;
+        } else {
+          d.customWatchMode = false;
+          d.watch_globs = nextSel;
+        }
+        onDraftEdit();
+        onRender();
+      });
+      watchSelect.dataset.focusKey = "drawer:watch-select";
+      watchSelect.setAttribute("aria-label", "Watch Files");
+      const watchCustom = watchCustomActive
+        ? inp(d.watch_globs, busy, (v) => { d.watch_globs = v; onDraftEdit(); }, "text", mono, "src/**/*.py, tests/**/*.py")
+        : null;
+      if (watchCustom) {
+        watchCustom.dataset.focusKey = "drawer:watch-custom";
+        watchCustom.setAttribute("aria-label", "Custom watch file patterns");
+      }
+      fields.push(
+        el(
+          "div",
+          { className: "bcb-f bcb-ff" },
+          el("div", { className: "bcb-fl-row" }, el("span", { className: "bcb-fl" }, "Watch Files"), ...renderHelpTip("watch_globs")),
+          el(
+            "div",
+            { className: "bcb-f", attrs: { style: "flex-direction:column;align-items:stretch;gap:6px" } },
+            watchSelect,
+            watchCustom,
+          ),
+        ),
+      );
+    }
+
+    fields.push(
+      fld("Goal", inp(d.goal, busy, (v) => { d.goal = v; onDraftEdit(); }, "text", "bcb-input", "What should this bot do?"), true, undefined, "goal", "drawer:Goal"),
       fld(
         "Instructions",
         el("textarea", {
           className: "bcb-input bcb-ta",
-          placeholder: "Worker instructions",
+          placeholder: "Rules or style notes for this bot",
           value: d.instructions,
           disabled: busy,
           attrs: { rows: 3 },
@@ -680,8 +943,110 @@ function renderDrawerView(
           },
         }),
         true,
+        undefined,
+        "instructions",
+        "drawer:Instructions",
       ),
-    ];
+      el(
+        "button",
+        {
+          type: "button",
+          className: "bcb-btn bcb-btn-ghost bcb-btn-sm bcb-ff bcb-adv-toggle",
+          ariaExpanded: String(d.showAdvanced),
+          dataset: { focusKey: "drawer:adv-toggle" },
+          onClick: () => {
+            d.showAdvanced = !d.showAdvanced;
+            onRender();
+          },
+        },
+        d.showAdvanced
+          ? "\u25be Hide Advanced Options"
+          : "\u25b8 Show Advanced Options (Where it runs, Effort, Role)",
+      ),
+    );
+
+    if (d.showAdvanced) {
+      fields.push(
+        fld(
+          "Thinking Effort",
+          sel(d.model_tier, effortOptions, busy, (v) => { d.model_tier = v; onDraftEdit(); }),
+          false,
+          undefined,
+          "model_tier",
+          "drawer:Model Tier",
+        ),
+        fld(
+          "Where It Runs (0 UI secrets)",
+          sel(
+            d.llm_backend,
+            [
+              ["ide", "Antigravity IDE (Current session)"],
+              ["local_http", "Local AI Server ($0 local)"],
+              ["official_api", "Cloud API (BCB_API_KEY env)"],
+            ],
+            busy,
+            (v) => syncMB(d.mode, v as LlmBackend),
+          ),
+          false,
+          hint,
+          "llm_backend",
+          "drawer:LLM Backend",
+        ),
+        ...(d.llm_backend !== "ide"
+          ? [fld("Server URL", inp(d.llm_endpoint, busy, (v) => { d.llm_endpoint = v; onDraftEdit(); }, "text", mono, endpointPlaceholder), false, undefined, "llm_endpoint", "drawer:LLM Endpoint")]
+          : []),
+        fld("Role Template", sel(d.role, roleOptions, busy, (v) => {
+          d.role = v;
+          let syncedDept = false;
+          if (d.createOnly && !d.departmentTouched) {
+            const nextDept = inferDepartmentUi(d.name, v);
+            if (nextDept !== d.department) {
+              d.department = nextDept;
+              syncedDept = true;
+            }
+          }
+          onDraftEdit();
+          if (syncedDept) onRender();
+        }), false, undefined, "role", "drawer:Role"),
+        fld("Rest Time (seconds)", inp(d.cooldown_seconds, busy, (v) => { d.cooldown_seconds = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: 60, step: 1 }), false, undefined, "cooldown_seconds", "drawer:Cooldown (s)"),
+      );
+    }
+
+    if (d.confirmDiscardClose) {
+      unsavedBar = el(
+        "div",
+        { className: "bcb-unsaved-bar", role: "alert" },
+        el("span", {}, "You have unsaved changes. Discard them?"),
+        el(
+          "div",
+          { className: "bcb-actions-group" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-sm",
+              dataset: { focusKey: "drawer:close-keep" },
+              onClick: () => {
+                d.confirmDiscardClose = false;
+                onRender();
+              },
+            },
+            "Keep Editing",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-danger bcb-btn-sm",
+              dataset: { focusKey: "drawer:close-discard" },
+              onClick: () => (onForceClose ? onForceClose() : onClose()),
+            },
+            "Discard Changes",
+          ),
+        ),
+      );
+    }
+
     actions.push(
       el(
         "label",
@@ -698,7 +1063,7 @@ function renderDrawerView(
         }),
         "Enabled",
       ),
-      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: busy, onClick: onPreview }, busy ? "Previewing..." : "Preview Diff"),
+      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: busy, onClick: onPreview }, busy ? "Previewing..." : "Preview Changes"),
     );
   } else if (drawer.kind === "run_task") {
     const d = drawer.draft;
@@ -790,7 +1155,24 @@ function renderDrawerView(
     actions.push(openBtn);
   } else {
     const d = drawer.draft;
-    title = "Workspace Settings (.bcb/config.yaml)";
+    title = "Workspace Settings";
+    const dEnv = intelligenceConfig?.decision_api_key_env || "BCB_GEMINI_API_KEY";
+    const mEnv = intelligenceConfig?.memory_api_key_env || "BCB_GEMINI_API_KEY";
+    const dReady = Boolean(intelligenceConfig?.decision_api_key_detected);
+    const mReady = Boolean(intelligenceConfig?.memory_api_key_detected);
+    const keyDetected = dEnv === mEnv ? (dReady || mReady) : (dReady && mReady);
+    const keyBadgeLabel =
+      dEnv === mEnv
+        ? keyDetected
+          ? `${dEnv} ready`
+          : `${dEnv} not set`
+        : `${dEnv}: ${dReady ? "ready" : "not set"} \u00b7 ${mEnv}: ${mReady ? "ready" : "not set"}`;
+    const keyBadgeTitle =
+      dEnv === mEnv
+        ? keyDetected
+          ? `${dEnv} is exported in the host environment.`
+          : `Export ${dEnv} in your shell to enable cloud calls.`
+        : `Decision uses ${dEnv}; Memory uses ${mEnv}.`;
     const renderTierModelField = (
       labelText: string,
       tierKey: "tier_1_local" | "tier_2_balanced" | "tier_3_deep",
@@ -801,7 +1183,7 @@ function renderDrawerView(
       const customMode = d.customTierModes[tierKey];
       const selectVal = customMode ? CUSTOM_MODEL_SENTINEL : val.trim();
       const opts: Array<[string, string]> = [
-        ["", "(Unset / Tier fallback)"],
+        ["", "(Use built-in effort default)"],
         ...GEMINI_MODEL_PRESETS,
         [CUSTOM_MODEL_SENTINEL, "Custom / Local model..."],
       ];
@@ -839,23 +1221,175 @@ function renderDrawerView(
         ),
       );
     };
+
+    const renderIntelSwitchRow = (
+      labelText: string,
+      tipKey: "decision_enabled" | "visual_qa_enabled" | "memory_enabled",
+      checked: boolean,
+      focusKey: string,
+      subText: string,
+      onToggle: (nextVal: boolean) => void,
+    ): HTMLElement =>
+      el(
+        "div",
+        { className: "bcb-intel-row" },
+        el(
+          "div",
+          { className: "bcb-intel-meta" },
+          el("div", { className: "bcb-fl-row" }, el("strong", {}, labelText), ...renderHelpTip(tipKey)),
+          el("span", { className: "bcb-confirm-detail" }, subText),
+        ),
+        el(
+          "label",
+          { className: "bcb-switch" },
+          el("input", {
+            type: "checkbox",
+            checked,
+            disabled: busy,
+            ariaLabel: labelText,
+            dataset: { focusKey },
+            onChange: (ev) => {
+              onToggle((ev.target as HTMLInputElement).checked);
+              onDraftEdit();
+              onRender();
+            },
+          }),
+          checked ? "ON" : "OFF",
+        ),
+      );
+
     fields = [
-      fld("Default Mode", sel(d.default_mode, [["", "(Inherit manifest)"], ["semi", "semi"], ["auto", "auto"]], busy, (v) => { d.default_mode = v as "" | BotMode; onDraftEdit(); })),
-      fld("Min Oracle Score (0.50–1.00)", inp(d.min_oracle_score, busy, (v) => { d.min_oracle_score = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: "0.50", max: "1.00", step: "0.01" })),
-      fld("Test Command", inp(d.test_command, busy, (v) => { d.test_command = v; onDraftEdit(); }, "text", mono, "pytest -q"), true),
-      fld("Lint Command", inp(d.lint_command, busy, (v) => { d.lint_command = v; onDraftEdit(); }, "text", mono, "ruff check ."), true),
-      renderTierModelField("tier_1_local Model", "tier_1_local", "local-fast:8b"),
-      renderTierModelField("tier_2_balanced Model", "tier_2_balanced", "local-coder:32b"),
-      renderTierModelField("tier_3_deep Model", "tier_3_deep", "api-reasoning-model", true),
+      fld(
+        "Default Approval Mode",
+        sel(
+          d.default_mode,
+          [["", "(Let each bot decide)"], ["semi", "Review First (Recommended)"], ["auto", "Full Auto"]],
+          busy,
+          (v) => { d.default_mode = v as "" | BotMode; onDraftEdit(); },
+        ),
+        false,
+        undefined,
+        "default_mode",
+        "drawer:Default Mode",
+      ),
+      fld(
+        "Quality Threshold (0.50–1.00)",
+        inp(d.min_oracle_score, busy, (v) => { d.min_oracle_score = v; onDraftEdit(); }, "number", "bcb-input", undefined, { min: "0.50", max: "1.00", step: "0.01" }),
+        false,
+        undefined,
+        "min_oracle_score",
+        "drawer:Min Oracle Score (0.50–1.00)",
+      ),
+      fld("Test Command", inp(d.test_command, busy, (v) => { d.test_command = v; onDraftEdit(); }, "text", mono, "pytest -q"), true, undefined, "test_command", "drawer:Test Command"),
+      fld("Lint Command", inp(d.lint_command, busy, (v) => { d.lint_command = v; onDraftEdit(); }, "text", mono, "ruff check ."), true, undefined, "lint_command", "drawer:Lint Command"),
+      el(
+        "div",
+        { className: "bcb-f bcb-ff bcb-intel-box" },
+        el(
+          "div",
+          { className: "bcb-fleet-top" },
+          el("strong", {}, "Optional Smart Features ($0 when OFF)"),
+          el(
+            "span",
+            {
+              className: `bcb-badge ${keyDetected ? "bcb-badge-success" : "bcb-badge-neutral"}`,
+              title: keyBadgeTitle,
+            },
+            keyBadgeLabel,
+          ),
+        ),
+        renderIntelSwitchRow(
+          "Smart Routing (gemini-decision-1)",
+          "decision_enabled",
+          d.decision_enabled,
+          "drawer:intel-decision",
+          "Picks the best bot for a task and ranks proposals.",
+          (v) => { d.decision_enabled = v; },
+        ),
+        renderIntelSwitchRow(
+          "Visual Screenshot QA",
+          "visual_qa_enabled",
+          d.visual_qa_enabled,
+          "drawer:intel-visual",
+          "Inspects UI screenshots alongside Smart Routing.",
+          (v) => { d.visual_qa_enabled = v; },
+        ),
+        renderIntelSwitchRow(
+          "Project Memory (gemini-embedding-2)",
+          "memory_enabled",
+          d.memory_enabled,
+          "drawer:intel-memory",
+          "Saves lessons locally in SQLite so bots recall past fixes.",
+          (v) => { d.memory_enabled = v; },
+        ),
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "bcb-btn bcb-btn-ghost bcb-btn-sm bcb-ff bcb-adv-toggle",
+          ariaExpanded: String(d.showAdvanced),
+          dataset: { focusKey: "drawer:cfg-adv-toggle" },
+          onClick: () => {
+            d.showAdvanced = !d.showAdvanced;
+            onRender();
+          },
+        },
+        d.showAdvanced
+          ? "\u25be Hide Advanced Effort Defaults"
+          : "\u25b8 Show Advanced: Models per Effort",
+      ),
     ];
+    if (d.showAdvanced) {
+      fields.push(
+        renderTierModelField("Low (Fast) Effort Model", "tier_1_local", "local-fast:8b"),
+        renderTierModelField("Medium (Balanced) Effort Model", "tier_2_balanced", "local-coder:32b"),
+        renderTierModelField("High (Deep) Effort Model", "tier_3_deep", "api-reasoning-model", true),
+      );
+    }
+    if (d.confirmDiscardClose) {
+      unsavedBar = el(
+        "div",
+        { className: "bcb-unsaved-bar", role: "alert" },
+        el("span", {}, "You have unsaved settings changes. Discard them?"),
+        el(
+          "div",
+          { className: "bcb-actions-group" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-sm",
+              dataset: { focusKey: "drawer:close-keep" },
+              onClick: () => {
+                d.confirmDiscardClose = false;
+                onRender();
+              },
+            },
+            "Keep Editing",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-danger bcb-btn-sm",
+              dataset: { focusKey: "drawer:close-discard" },
+              onClick: () => (onForceClose ? onForceClose() : onClose()),
+            },
+            "Discard Changes",
+          ),
+        ),
+      );
+    }
     actions.push(
-      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: busy, onClick: onPreview }, busy ? "Previewing..." : "Preview Diff"),
+      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: busy, onClick: onPreview }, busy ? "Previewing..." : "Preview Changes"),
     );
   }
   return el(
     "section",
     { className: "bcb-card bcb-drawer", ariaLabel: title },
-    el("div", { className: "bcb-fleet-top" }, el("strong", {}, title), el("button", { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", disabled: busy, onClick: onClose }, "Close")),
+    el("div", { className: "bcb-fleet-top" }, el("strong", {}, title), el("button", { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", disabled: busy, onClick: () => onClose() }, "Close")),
+    unsavedBar,
     el("div", { className: "bcb-fg" }, ...fields),
     el("div", { className: "bcb-confirm-buttons", attrs: { style: "justify-content:flex-end" } }, ...actions),
     pendingNode,
@@ -879,17 +1413,23 @@ function buildDrawerPayload(
     const d = drawer.draft;
     const name = d.name.trim();
     const cooldown = d.cooldown_seconds.trim() === "" ? 300 : Number(d.cooldown_seconds);
-    const watchGlobs = parseWatchGlobsInput(d.watch_globs);
+    const watchGlobs = parseWatchGlobsInput(canonicalWatchPresetValue(d.watch_globs));
     if (!name || !Number.isInteger(cooldown) || cooldown < 60) {
       return {
         errorTitle: name ? "Invalid cooldown" : "Bot name required",
-        errorDetail: name ? "cooldown_seconds must be >= 60." : "Provide a lowercase bot name.",
+        errorDetail: name ? "Rest time must be >= 60 seconds." : "Provide a lowercase bot name (e.g. ui-designer).",
+      };
+    }
+    if (d.trigger_type === "schedule" && !d.cron.trim()) {
+      return {
+        errorTitle: "Schedule required",
+        errorDetail: "Choose a schedule preset or enter a 5-field cron expression (e.g. */15 * * * *).",
       };
     }
     if (d.trigger_type === "event" && watchGlobs.length === 0) {
       return {
-        errorTitle: "Watch globs required",
-        errorDetail: "trigger.type: event requires at least one watch glob (e.g. src/**/*.py).",
+        errorTitle: "Watch files required",
+        errorDetail: "When Files Change requires at least one file pattern (or choose a Watch Files preset).",
       };
     }
     return {
@@ -906,9 +1446,9 @@ function buildDrawerPayload(
         goal: d.goal.trim(),
         instructions: d.instructions.trim(),
         trigger_type: d.trigger_type,
-        cron: d.cron.trim() || null,
+        cron: d.trigger_type === "schedule" ? (d.cron.trim() || null) : null,
         cooldown_seconds: cooldown,
-        watch_globs: watchGlobs,
+        watch_globs: d.trigger_type === "event" ? watchGlobs : [],
         enabled: d.enabled,
         create_only: d.createOnly,
       },
@@ -958,6 +1498,11 @@ function buildDrawerPayload(
       test_command: testCommand,
       lint_command: parseCmd(d.lint_command),
       model_tier_map: modelTierMap,
+      intelligence: {
+        decision_enabled: Boolean(d.decision_enabled),
+        visual_qa_enabled: Boolean(d.visual_qa_enabled),
+        memory_enabled: Boolean(d.memory_enabled),
+      },
     },
   };
 }
@@ -991,7 +1536,7 @@ function renderFleetGridView(
               { className: "bcb-actions-group", attrs: { style: "justify-content:center;margin-top:10px" } },
               el(
                 "button",
-                { type: "button", className: "bcb-btn bcb-btn-sm", onClick: onResetFilter },
+                { type: "button", className: "bcb-btn bcb-btn-sm", dataset: { focusKey: "fleet:show-all" }, onClick: onResetFilter },
                 "Show All Bots",
               ),
             )
@@ -1009,7 +1554,7 @@ function renderFleetGridView(
             { className: "bcb-actions-group", attrs: { style: "justify-content:center;margin-top:10px" } },
             el(
               "button",
-              { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", onClick: onInitRepo },
+              { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", dataset: { focusKey: "fleet:init-repo" }, onClick: onInitRepo },
               "Initialize BCB in this repo",
             ),
           )
@@ -1027,15 +1572,18 @@ function renderFleetGridView(
       const statusCls = isStuck ? "bcb-badge-danger" : bot.enabled ? "bcb-badge-success" : "bcb-badge-neutral";
       const cardMod = isStuck ? " bcb-fleet-card-stuck" : bot.enabled ? " bcb-fleet-card-active" : "";
       const displayName = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
-      const modelLabel = bot.model_name ? `${bot.model_tier || "tier"}:${bot.model_name}` : bot.model_tier;
-      const modelBackend = [modelLabel, bot.llm_backend].filter(Boolean).join(" \u00b7 ");
+      const deptKey = resolveBotDepartment(bot);
+      const deptLabel = DEPARTMENT_LABELS[deptKey] ?? deptKey;
+      const modeLabel = formatPlainMode(bot.mode);
+      const modelChip = bot.model_name ? bot.model_name : formatThinkingEffort(bot.model_tier);
       const globs = Array.isArray(bot.watch_globs) ? bot.watch_globs : [];
-      const triggerBadge =
+      const triggerBadge = formatPlainTrigger(bot.trigger_type, bot.cron, globs);
+      const triggerTip =
         bot.trigger_type === "event" && globs.length > 0
-          ? `event (${globs.length})`
+          ? globs.join(", ")
           : bot.trigger_type === "schedule" && bot.cron
-            ? `sched: ${bot.cron}`
-            : bot.trigger_type;
+            ? bot.cron
+            : undefined;
       return el(
         "article",
         { className: `bcb-fleet-card${cardMod}` },
@@ -1048,20 +1596,20 @@ function renderFleetGridView(
             el("span", { className: "bcb-bot-name bcb-mono", title: bot.bot_key }, displayName),
             el(
               "span",
-              { className: "bcb-badge bcb-badge-info bcb-mono" },
-              resolveBotDepartment(bot),
+              { className: "bcb-badge bcb-badge-info" },
+              deptLabel,
             ),
-            bot.role ? el("span", { className: "bcb-bot-role-sub bcb-mono" }, bot.role) : null,
+            bot.role && bot.role !== "custom" ? el("span", { className: "bcb-bot-role-sub bcb-mono" }, bot.role) : null,
           ),
           el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, dataset: { focusKey: `toggle:${bot.bot_key}` }, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "Enabled" : "Paused"),
         ),
         el(
           "div",
           { className: "bcb-card-metrics" },
-          el("span", { className: `bcb-badge ${statusCls}` }, statusUpper),
-          bot.mode ? el("span", { className: "bcb-badge bcb-badge-neutral" }, bot.mode) : null,
-          modelBackend ? el("span", { className: "bcb-badge bcb-badge-info bcb-mono" }, modelBackend) : null,
-          triggerBadge ? el("span", { className: "bcb-badge bcb-badge-neutral bcb-mono", title: globs.join(", ") || undefined }, triggerBadge) : null,
+          el("span", { className: `bcb-badge ${statusCls}` }, statusUpper === "STUCK" || statusUpper === "ERROR" ? "Needs Attention" : bot.enabled ? "Ready" : "Paused"),
+          el("span", { className: "bcb-badge bcb-badge-neutral" }, modeLabel),
+          modelChip ? el("span", { className: "bcb-badge bcb-badge-info bcb-mono" }, modelChip) : null,
+          triggerBadge ? el("span", { className: "bcb-badge bcb-badge-neutral", title: triggerTip }, triggerBadge) : null,
           el("span", { className: "bcb-badge bcb-badge-neutral" }, `${bot.runs_today ?? 0} run${bot.runs_today === 1 ? "" : "s"} today`),
         ),
         bot.goal ? el("p", { className: "bcb-bot-goal", title: bot.goal }, bot.goal) : null,
@@ -1074,12 +1622,12 @@ function renderFleetGridView(
         el(
           "div",
           { className: "bcb-actions-row" },
-          el("span", { className: "bcb-confirm-detail" }, `Last run: ${formatShortTime(bot.last_run_at)}`),
+          el("span", { className: "bcb-confirm-detail", title: formatShortTime(bot.last_run_at) }, `Last run: ${formatRelativeTime(bot.last_run_at)}`),
           el(
             "div",
             { className: "bcb-actions-group" },
             canClearStuck
-              ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", onClick: () => onClearStuck(bot) }, "Clear STUCK")
+              ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", dataset: { focusKey: `bot:clear-stuck:${bot.bot_key}` }, onClick: () => onClearStuck(bot) }, "Clear STUCK")
               : null,
             (() => {
               const isWorking = ACTIVE_STAGES.has(stage) || Boolean(bootingBotKeys?.has(bot.bot_key));
@@ -1088,6 +1636,7 @@ function renderFleetGridView(
                 {
                   type: "button",
                   className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+                  dataset: { focusKey: `bot:run:${bot.bot_key}` },
                   disabled: !bot.enabled || isStuck || isWorking,
                   title: isWorking
                     ? "Worker is already running in background"
@@ -1105,7 +1654,7 @@ function renderFleetGridView(
                 isWorking ? "Working..." : bot.llm_backend === "ide" ? "Summon" : "Run",
               );
             })(),
-            el("button", { type: "button", className: "bcb-btn bcb-btn-sm", onClick: () => onConfigure(bot) }, "Configure"),
+            el("button", { type: "button", className: "bcb-btn bcb-btn-sm", dataset: { focusKey: `bot:config:${bot.bot_key}` }, onClick: () => onConfigure(bot) }, "Configure"),
           ),
         ),
       );
@@ -1113,7 +1662,7 @@ function renderFleetGridView(
   );
 }
 
-function createBotDraft(bot?: BotFleetItem): BotFormDraft {
+function createBotDraft(bot?: BotFleetItem, overrideEnabled?: boolean): BotFormDraft {
   const mode: BotMode = bot?.mode === "auto" ? "auto" : "semi";
   let backend: LlmBackend =
     bot?.llm_backend === "local_http" || bot?.llm_backend === "official_api" || bot?.llm_backend === "ide"
@@ -1132,7 +1681,10 @@ function createBotDraft(bot?: BotFleetItem): BotFormDraft {
       ? (rawDept as BotDepartment)
       : inferDepartmentUi(initName, initRole);
   const initModelName = bot ? (bot.model_name || "") : defaultModelForBotName(initName);
-  return {
+  const initCron = bot?.cron || "";
+  const initWatch = Array.isArray(bot?.watch_globs) ? bot.watch_globs.join(", ") : "";
+  const showAdvanced = Boolean(bot && (backend !== "ide" || (bot.llm_endpoint && bot.llm_endpoint.trim())));
+  const draft: BotFormDraft = {
     createOnly: !bot,
     name: initName,
     role: initRole,
@@ -1145,15 +1697,22 @@ function createBotDraft(bot?: BotFleetItem): BotFormDraft {
     goal: bot?.goal || "",
     instructions: bot?.instructions || "",
     trigger_type: trigger,
-    cron: bot?.cron || "",
+    cron: initCron,
     cooldown_seconds: String(bot?.cooldown_seconds ?? 300),
-    watch_globs: Array.isArray(bot?.watch_globs) ? bot.watch_globs.join(", ") : "",
-    enabled: bot ? bot.enabled : true,
+    watch_globs: initWatch,
+    enabled: typeof overrideEnabled === "boolean" ? overrideEnabled : (bot ? bot.enabled : true),
     autoSwitchHint: false,
     customModelMode: isCustomModelValue(initModelName),
+    customCronMode: isCustomScheduleValue(initCron),
+    customWatchMode: isCustomWatchValue(initWatch),
+    showAdvanced,
     departmentTouched: Boolean(bot),
     modelTouched: Boolean(bot),
+    initialSignature: "",
+    confirmDiscardClose: false,
   };
+  draft.initialSignature = serializeBotDraft(draft);
+  return draft;
 }
 
 function createRunTaskDraft(bot: BotFleetItem): RunTaskDraft {
@@ -1174,12 +1733,15 @@ function createRunTaskDraft(bot: BotFleetItem): RunTaskDraft {
   };
 }
 
-function createRepoConfigDraft(cfg?: RepoConfigSummary | null): RepoConfigDraft {
+function createRepoConfigDraft(
+  cfg?: RepoConfigSummary | null,
+  intel?: IntelligenceConfigSummary | null,
+): RepoConfigDraft {
   const tierMap = cfg?.model_tier_map ?? {};
   const t1 = tierMap.tier_1_local ?? "";
   const t2 = tierMap.tier_2_balanced ?? "";
   const t3 = tierMap.tier_3_deep ?? "";
-  return {
+  const draft: RepoConfigDraft = {
     default_mode: cfg?.default_mode === "semi" || cfg?.default_mode === "auto" ? cfg.default_mode : "",
     min_oracle_score: Number(cfg?.min_oracle_score ?? 0.75).toFixed(2),
     test_command: fmtCmd(cfg?.test_command ?? ["pytest", "-q"]),
@@ -1192,7 +1754,15 @@ function createRepoConfigDraft(cfg?: RepoConfigSummary | null): RepoConfigDraft 
       tier_2_balanced: isCustomModelValue(t2),
       tier_3_deep: isCustomModelValue(t3),
     },
+    decision_enabled: Boolean(intel?.decision_enabled),
+    visual_qa_enabled: Boolean(intel?.visual_qa_enabled),
+    memory_enabled: Boolean(intel?.memory_enabled),
+    showAdvanced: Boolean(t1 || t2 || t3),
+    initialSignature: "",
+    confirmDiscardClose: false,
   };
+  draft.initialSignature = serializeRepoConfigDraft(draft);
+  return draft;
 }
 
 function formatCountdown(expiresAtMs: number): { text: string; expired: boolean } {
@@ -1205,11 +1775,13 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 async function startDashboard(root: HTMLElement): Promise<void> {
-  const app = new App({ name: "Better Call Bot", version: "1.8.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Better Call Bot", version: "1.8.1" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
+  let savedToastTimer: number | null = null;
   let refreshInFlight = false;
+  let triggerTeamInFlight = false;
   let activeLoad: Promise<void> | null = null;
   let queuedForceIsRefresh: boolean | null = null;
   let loadSeq = 0;
@@ -1272,13 +1844,91 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     attributeFilter: ["data-theme"],
   });
 
+  function clearSavedToast(): void {
+    if (savedToastTimer !== null) {
+      window.clearTimeout(savedToastTimer);
+      savedToastTimer = null;
+    }
+    s.savedToast = null;
+  }
+
+  function showSavedToast(text: string): void {
+    clearSavedToast();
+    s.savedToast = { text, untilMs: Date.now() + 4500 };
+    savedToastTimer = window.setTimeout(() => {
+      savedToastTimer = null;
+      s.savedToast = null;
+      if (disposed) return;
+      const toolbarEl = document.getElementById("bcb-fleet-toolbar");
+      if (toolbarEl) {
+        const hadToolbarFocus = Boolean(document.activeElement && toolbarEl.contains(document.activeElement));
+        const savedFocus = hadToolbarFocus ? captureFocusState() : null;
+        toolbarEl.replaceWith(renderFleetToolbar());
+        if (savedFocus) restoreFocusState(savedFocus);
+      }
+    }, 4500);
+  }
+
+  function hasUnsavedDrawerEdits(): boolean {
+    if (!s.activeDrawer) return false;
+    if (s.activeDrawer.kind === "bot") return isBotDraftDirty(s.activeDrawer.draft);
+    if (s.activeDrawer.kind === "repo_config") return isRepoConfigDraftDirty(s.activeDrawer.draft);
+    return false;
+  }
+
+  function promptUnsavedDrawerGuard(reason: string): void {
+    if (s.activeDrawer && (s.activeDrawer.kind === "bot" || s.activeDrawer.kind === "repo_config")) {
+      s.activeDrawer.draft.confirmDiscardClose = true;
+    }
+    s.banner = {
+      kind: "warning",
+      title: "Unsaved changes in open form",
+      detail: reason,
+    };
+    render();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const bar = root.querySelector<HTMLElement>(".bcb-unsaved-bar") || root.querySelector<HTMLElement>(".bcb-drawer");
+        if (bar && typeof bar.scrollIntoView === "function") {
+          bar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+    }
+  }
+
+  function onDocumentPointerDown(ev: Event): void {
+    const t = ev.target;
+    if (!(t instanceof Element) || (!t.closest(".bcb-tip-btn") && !t.closest(".bcb-tip-pop"))) {
+      closeAllHelpTips(false);
+    }
+  }
+
+  function onDocumentKeyDown(ev: KeyboardEvent): void {
+    if (disposed || ev.key !== "Escape") return;
+    const hasExpandedTip = Boolean(document.querySelector('.bcb-tip-btn[aria-expanded="true"]'));
+    const activeIsTip = document.activeElement instanceof HTMLElement && document.activeElement.classList.contains("bcb-tip-btn");
+    if (hasExpandedTip || activeIsTip) {
+      closeAllHelpTips(true);
+      return;
+    }
+    if (s.activeDrawer && !s.activeDrawer.submitting && !s.pendingConfirm?.submitting) {
+      closeDrawer(false);
+    }
+  }
+  document.addEventListener("pointerdown", onDocumentPointerDown);
+  document.addEventListener("keydown", onDocumentKeyDown);
+
   function disposeDashboard(): void {
     if (disposed) return;
     disposed = true;
     clearPollTimer();
     clearCountdown();
+    clearSavedToast();
+    closeAllHelpTips(false);
     themeObserver.disconnect.call(themeObserver);
     document.removeEventListener("visibilitychange", onVisibilityChange);
+    document.removeEventListener("pointerdown", onDocumentPointerDown);
+    document.removeEventListener("keydown", onDocumentKeyDown);
     rpc.flushPendingUiState();
     workshop.dispose();
   }
@@ -1293,6 +1943,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     bots: [],
     rawBots: [],
     repoConfig: null,
+    intelligenceConfig: null,
     scheduleStatus: null,
     sprintState: null,
     workspaces: [],
@@ -1313,6 +1964,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       hasServerTools: true,
     },
     banner: null,
+    savedToast: null,
     pendingConfirm: null,
     activeDrawer: null,
     actionBusyProposalId: null,
@@ -1462,6 +2114,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       s.noteDrafts.clear();
       s.fullDiffIds.clear();
       s.fleetDeptFilter = "all";
+      clearSavedToast();
     }
     s.repoPath = nextRepo;
     s.proposals = Array.isArray(payload.proposals) ? payload.proposals : [];
@@ -1480,6 +2133,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       s.rawBots = incomingBots;
     }
     if (payload.repo_config) s.repoConfig = payload.repo_config;
+    if (payload.intelligence_config) s.intelligenceConfig = payload.intelligence_config;
     s.scheduleStatus = payload.schedule_status ?? null;
     s.sprintState = payload.sprint_state ?? null;
     if (Array.isArray(payload.workspaces)) s.workspaces = payload.workspaces;
@@ -1857,6 +2511,12 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ) {
         s.activeDrawer = null;
       }
+      if (pending.action === "upsert_bot") {
+        const botTarget = pending.drawerKey?.startsWith("bot:") ? pending.drawerKey.slice(4) : "";
+        showSavedToast(botTarget ? `Saved ${botTarget} \u2713` : "Saved bot \u2713");
+      } else if (pending.action === "update_repo_config") {
+        showSavedToast("Saved workspace settings \u2713");
+      }
       if (s.pendingConfirm === pending) {
         s.pendingConfirm = null;
         clearCountdown();
@@ -1875,7 +2535,12 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     }
   }
 
-  function openDrawer(kind: "bot" | "repo_config" | "run_task" | "open_repo", bot?: BotFleetItem, overrideEnabled?: boolean): void {
+  function openDrawer(kind: "bot" | "repo_config" | "run_task" | "open_repo", bot?: BotFleetItem, overrideEnabled?: boolean): boolean {
+    if (hasUnsavedDrawerEdits()) {
+      promptUnsavedDrawerGuard("Save, keep editing, or discard your current edits before opening another form.");
+      return false;
+    }
+    closeAllHelpTips(false);
     ++actionSeq;
     if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
       s.pendingConfirm = null;
@@ -1885,13 +2550,12 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     if (kind === "run_task" && bot) {
       s.activeDrawer = { kind: "run_task", draft: createRunTaskDraft(bot), submitting: false };
     } else if (kind === "bot") {
-      const draft = createBotDraft(bot);
-      if (typeof overrideEnabled === "boolean") draft.enabled = overrideEnabled;
+      const draft = createBotDraft(bot, overrideEnabled);
       s.activeDrawer = { kind: "bot", draft, submitting: false };
     } else if (kind === "open_repo") {
       s.activeDrawer = { kind: "open_repo", draft: { path: s.repoPath || "" }, submitting: false };
     } else {
-      s.activeDrawer = { kind: "repo_config", draft: createRepoConfigDraft(s.repoConfig), submitting: false };
+      s.activeDrawer = { kind: "repo_config", draft: createRepoConfigDraft(s.repoConfig, s.intelligenceConfig), submitting: false };
     }
     render();
     if (typeof requestAnimationFrame === "function") {
@@ -1902,9 +2566,23 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         }
       });
     }
+    return true;
   }
 
-  function closeDrawer(): void {
+  function closeDrawer(force = false): void {
+    closeAllHelpTips(false);
+    if (!force && s.activeDrawer) {
+      if (s.activeDrawer.kind === "bot" && isBotDraftDirty(s.activeDrawer.draft) && !s.activeDrawer.draft.confirmDiscardClose) {
+        s.activeDrawer.draft.confirmDiscardClose = true;
+        render();
+        return;
+      }
+      if (s.activeDrawer.kind === "repo_config" && isRepoConfigDraftDirty(s.activeDrawer.draft) && !s.activeDrawer.draft.confirmDiscardClose) {
+        s.activeDrawer.draft.confirmDiscardClose = true;
+        render();
+        return;
+      }
+    }
     ++actionSeq;
     if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
       s.pendingConfirm = null;
@@ -1947,6 +2625,10 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   async function switchWorkspace(nextRepoRaw: string): Promise<void> {
+    if (hasUnsavedDrawerEdits()) {
+      promptUnsavedDrawerGuard("Discard or save your open form edits before switching repositories.");
+      return;
+    }
     const nextRepo = nextRepoRaw.trim();
     if (!nextRepo || /\x00/.test(nextRepo) || nextRepo.replace(/\\/g, "/").split("/").includes("..")) {
       s.banner = {
@@ -2175,6 +2857,9 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   async function handlePreviewDrawerAction(): Promise<void> {
     const drawer = s.activeDrawer;
     if (!drawer || drawer.submitting || s.pendingConfirm?.submitting) return;
+    if (drawer.kind === "bot" || drawer.kind === "repo_config") {
+      drawer.draft.confirmDiscardClose = false;
+    }
     const mySeq = ++actionSeq;
     const drawerKey =
       drawer.kind === "bot"
@@ -2211,13 +2896,14 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     if (s.togglingBots.has(bot.bot_key)) return;
     if (nextEnabled && bot.manifest_enabled === false) {
       const botLabel = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
-      openDrawer("bot", bot, true);
-      s.banner = {
-        kind: "info",
-        title: `Confirm enabling ${botLabel}`,
-        detail: `Manifest .bots/${botLabel}.md has enabled: false. Enabled is pre-checked in draft — click Preview Diff then Confirm to activate.`,
-      };
-      render();
+      if (openDrawer("bot", bot, true)) {
+        s.banner = {
+          kind: "info",
+          title: `Confirm enabling ${botLabel}`,
+          detail: `Manifest .bots/${botLabel}.md has enabled: false. Enabled is pre-checked in draft — click Preview Changes then Confirm to activate.`,
+        };
+        render();
+      }
       return;
     }
     ++pollSeq;
@@ -2462,7 +3148,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       { className: "bcb-kpi-grid", ariaLabel: "Workspace summary" },
       el(
         "button",
-        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("morning_review") },
+        { type: "button", className: "bcb-kpi-card", dataset: { focusKey: "kpi:morning_review" }, onClick: () => switchTab("morning_review") },
         el("span", { className: "bcb-kpi-lbl" }, "Ready"),
         el(
           "div",
@@ -2474,7 +3160,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ),
       el(
         "button",
-        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("fleet") },
+        { type: "button", className: "bcb-kpi-card", dataset: { focusKey: "kpi:fleet" }, onClick: () => switchTab("fleet") },
         el("span", { className: "bcb-kpi-lbl" }, "Fleet"),
         el(
           "div",
@@ -2486,7 +3172,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ),
       el(
         "button",
-        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("fleet") },
+        { type: "button", className: "bcb-kpi-card", dataset: { focusKey: "kpi:alerts" }, onClick: () => switchTab("fleet") },
         el("span", { className: "bcb-kpi-lbl" }, "Alerts"),
         el(
           "div",
@@ -2498,7 +3184,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ),
       el(
         "button",
-        { type: "button", className: "bcb-kpi-card", onClick: () => switchTab("history") },
+        { type: "button", className: "bcb-kpi-card", dataset: { focusKey: "kpi:history" }, onClick: () => switchTab("history") },
         el("span", { className: "bcb-kpi-lbl" }, "Runs"),
         el(
           "div",
@@ -2551,7 +3237,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
       ),
       el(
         "button",
-        { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", onClick: () => switchTab("workshop") },
+        { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", dataset: { focusKey: "pulse:workshop" }, onClick: () => switchTab("workshop") },
         "Open Workshop \u2192",
       ),
     );
@@ -2874,7 +3560,13 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         "div",
         { className: "bcb-empty" },
         el("div", { className: "bcb-empty-title" }, "No proposals awaiting review"),
-        el("div", {}, filter && filter !== "all" ? `No pending proposals match role "${filter}". Switch filter to "All roles" or run a worker.` : "Your morning review queue is clear."),
+        el("div", {}, filter && filter !== "all" ? `No pending proposals match role "${filter}". Switch filter to "All roles" or run a worker.` : "Your morning review queue is clear. Wake a team from Fleet or watch bots work in the Workshop."),
+        el(
+          "div",
+          { className: "bcb-actions-group", attrs: { style: "justify-content:center;margin-top:10px" } },
+          el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", onClick: () => switchTab("fleet") }, "Open Fleet"),
+          el("button", { type: "button", className: "bcb-btn bcb-btn-sm", onClick: () => switchTab("workshop") }, "Open Workshop"),
+        ),
       );
     }
     return el("section", { className: "bcb-list", ariaLabel: "Pending proposals" }, ...sorted.map(renderProposalCard));
@@ -2901,6 +3593,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   }
 
   function renderFleetToolbar(): HTMLElement {
+    const showSaved = s.savedToast && s.savedToast.untilMs > Date.now() ? s.savedToast.text : null;
     return el(
       "div",
       { id: "bcb-fleet-toolbar", className: "bcb-confirm-top" },
@@ -2909,12 +3602,13 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         { className: "bcb-card-title-row" },
         el("strong", {}, `Bot Fleet (${s.bots.length})`),
         renderScheduleStatusBadge(),
+        showSaved ? el("span", { className: "bcb-badge bcb-badge-success bcb-saved-pill", role: "status" }, showSaved) : null,
       ),
       el(
         "div",
         { className: "bcb-actions-group" },
-        el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", onClick: () => openDrawer("bot") }, "+ Add Bot"),
-        el("button", { type: "button", className: "bcb-btn bcb-btn-sm", onClick: () => openDrawer("repo_config") }, "Workspace Settings"),
+        el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", dataset: { focusKey: "fleet:add-bot" }, onClick: () => openDrawer("bot") }, "+ Add Bot"),
+        el("button", { type: "button", className: "bcb-btn bcb-btn-sm", dataset: { focusKey: "fleet:settings" }, onClick: () => openDrawer("repo_config") }, "Workspace Settings"),
       ),
     );
   }
@@ -2937,7 +3631,7 @@ async function startDashboard(root: HTMLElement): Promise<void> {
                 el("span", { className: "bcb-mono" }, ex.source),
                 el("span", {}, ex.detail),
                 ex.kind === "STUCK"
-                  ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", onClick: () => { void handlePreviewClearStuck(ex.source); } }, "Clear STUCK")
+                  ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", dataset: { focusKey: `ex:clear-stuck:${ex.source}` }, onClick: () => { void handlePreviewClearStuck(ex.source); } }, "Clear STUCK")
                   : null,
               ),
             ),
@@ -2945,27 +3639,112 @@ async function startDashboard(root: HTMLElement): Promise<void> {
     );
   }
 
+  async function handleTriggerTeam(dept: BotDepartment): Promise<void> {
+    if (triggerTeamInFlight) return;
+    triggerTeamInFlight = true;
+    const expectedRepo = s.repoPath;
+    render();
+    try {
+      const promptText = buildTeamTriggerPrompt(dept, s.repoPath, s.bots);
+      const label = DEPARTMENT_LABELS[dept] ?? dept;
+      if (!s.capabilities.hasMessage) {
+        let copied = false;
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(promptText);
+            copied = true;
+          }
+        } catch {
+          copied = false;
+        }
+        if (disposed || s.repoPath !== expectedRepo) return;
+        s.banner = {
+          kind: "info",
+          title: copied ? `Copied ${label} Team trigger prompt` : `${label} Team trigger prompt`,
+          detail: copied
+            ? `Paste into any Antigravity chat to run the ${label} team.`
+            : `Paste into Antigravity chat: ${promptText}`,
+        };
+        return;
+      }
+      const result = await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: promptText }],
+        _meta: { "com.google.antigravity/message": { target: "new" } },
+      } as McpUiMessageRequest["params"]);
+      if (disposed || s.repoPath !== expectedRepo) return;
+      if (result.isError) {
+        s.banner = {
+          kind: "warning",
+          title: `Host declined ${label} Team trigger`,
+          detail: `Fallback CLI: bcb sprint fanout <sprint_id> --repo "${s.repoPath || "."}" --department ${dept} --auto-stage`,
+        };
+      } else {
+        const meta = result._meta as Record<string, { conversationId?: string }> | undefined;
+        const convId = meta?.["com.google.antigravity/message"]?.conversationId;
+        s.banner = {
+          kind: "success",
+          title: `Triggered ${label} Team in new chat`,
+          detail: convId
+            ? `Thread ${convId.slice(0, 8)} is running your ${label} squad. Watch progress in the Workshop tab.`
+            : `Background squad thread started for the ${label} team.`,
+        };
+      }
+    } catch (err) {
+      if (!disposed && s.repoPath === expectedRepo) {
+        s.banner = {
+          kind: "error",
+          title: `Failed to trigger ${DEPARTMENT_LABELS[dept] ?? dept} Team`,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    } finally {
+      triggerTeamInFlight = false;
+      if (!disposed) render();
+    }
+  }
+
   function renderFleetDeptBar(): HTMLElement {
     const deptCounts = countBotsByDepartment(s.bots);
+    const enabledCounts = countEnabledBotsByDepartment(s.bots);
+    const activeDept = s.fleetDeptFilter !== "all" ? s.fleetDeptFilter : null;
+    const enabledCount = activeDept ? (enabledCounts[activeDept] ?? 0) : 0;
     return el(
       "div",
-      { id: "bcb-fleet-dept-bar", className: "bcb-actions-group", attrs: { role: "group", "aria-label": "Filter bots by department" } },
-      ...(["all", ...BOT_DEPARTMENTS] as const).map((dept) =>
-        el(
-          "button",
-          {
-            type: "button",
-            className: `bcb-btn bcb-btn-sm ${s.fleetDeptFilter === dept ? "bcb-btn-primary" : "bcb-btn-ghost"}`,
-            dataset: { focusKey: `fleet:dept:${dept}` },
-            attrs: { "aria-pressed": String(s.fleetDeptFilter === dept) },
-            onClick: () => {
-              s.fleetDeptFilter = dept;
-              render();
+      { id: "bcb-fleet-dept-bar", className: "bcb-actions-row", attrs: { role: "group", "aria-label": "Filter bots by department" } },
+      el(
+        "div",
+        { className: "bcb-actions-group" },
+        ...(["all", ...BOT_DEPARTMENTS] as const).map((dept) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className: `bcb-btn bcb-btn-sm ${s.fleetDeptFilter === dept ? "bcb-btn-primary" : "bcb-btn-ghost"}`,
+              dataset: { focusKey: `fleet:dept:${dept}` },
+              attrs: { "aria-pressed": String(s.fleetDeptFilter === dept) },
+              onClick: () => {
+                s.fleetDeptFilter = dept;
+                render();
+              },
             },
-          },
-          `${dept === "all" ? "All" : dept[0].toUpperCase() + dept.slice(1)} (${deptCounts[dept] ?? 0})`,
+            `${dept === "all" ? "All" : DEPARTMENT_LABELS[dept]} (${deptCounts[dept] ?? 0})`,
+          ),
         ),
       ),
+      activeDept && enabledCount > 0
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+              disabled: triggerTeamInFlight,
+              dataset: { focusKey: "fleet:trigger-team" },
+              onClick: () => { void handleTriggerTeam(activeDept); },
+            },
+            triggerTeamInFlight ? "Triggering..." : `Trigger ${DEPARTMENT_LABELS[activeDept]} Team`,
+          )
+        : null,
     );
   }
 
@@ -3013,9 +3792,16 @@ async function startDashboard(root: HTMLElement): Promise<void> {
         : null;
     const invalidateDrawerConfirm = () => {
       ++actionSeq;
+      const hadConfirmDiscard =
+        (drawer?.kind === "bot" || drawer?.kind === "repo_config") && drawer.draft.confirmDiscardClose;
+      if (drawer?.kind === "bot" || drawer?.kind === "repo_config") {
+        drawer.draft.confirmDiscardClose = false;
+      }
       if (s.pendingConfirm && !s.pendingConfirm.proposalId && !s.pendingConfirm.submitting) {
         s.pendingConfirm = null;
         clearCountdown();
+        render();
+      } else if (hadConfirmDiscard) {
         render();
       }
     };
@@ -3025,12 +3811,14 @@ async function startDashboard(root: HTMLElement): Promise<void> {
             drawer,
             pending,
             render,
-            closeDrawer,
+            () => closeDrawer(false),
             () => { void handlePreviewDrawerAction(); },
             invalidateDrawerConfirm,
             () => { void handleSummonBotInChat(); },
             undefined,
             s.capabilities.hasMessage,
+            s.intelligenceConfig,
+            () => closeDrawer(true),
           )
         : null;
     const deptFilterBar = renderFleetDeptBar();
@@ -3042,7 +3830,17 @@ async function startDashboard(root: HTMLElement): Promise<void> {
   function renderHistory(): HTMLElement {
     if (s.auditLoading) return renderSkeletons();
     if (s.auditEntries.length === 0) {
-      return el("div", { className: "bcb-empty" }, el("div", { className: "bcb-empty-title" }, "No audit events recorded"), el("div", {}, "Confirmed actions and bot toggles will appear here."));
+      return el(
+        "div",
+        { className: "bcb-empty" },
+        el("div", { className: "bcb-empty-title" }, "No audit events recorded"),
+        el("div", {}, "Confirmed actions, proposals, and bot toggles will appear here."),
+        el(
+          "div",
+          { className: "bcb-actions-group", attrs: { style: "justify-content:center;margin-top:10px" } },
+          el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", onClick: () => switchTab("fleet") }, "Open Fleet"),
+        ),
+      );
     }
     return el(
       "section",
@@ -3152,12 +3950,14 @@ async function startDashboard(root: HTMLElement): Promise<void> {
               dr,
               drPending,
               render,
-              closeDrawer,
+              () => closeDrawer(false),
               () => { void handlePreviewDrawerAction(); },
               invConfirm,
               () => { void handleSummonBotInChat(); },
               (nextRepoPath) => { void switchWorkspace(nextRepoPath); },
               s.capabilities.hasMessage,
+              s.intelligenceConfig,
+              () => closeDrawer(true),
             );
           })()
         : null;

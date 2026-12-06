@@ -1,3 +1,4 @@
+import { formatPlainStage, formatRelativeTime, WORKSHOP_ROOM_GUIDE } from "../departments.ts";
 import { el, formatShortTime } from "../dom.ts";
 import type { BotFleetItem, ExceptionItem, ProposalItem } from "../types.ts";
 import { WorkshopEngine, type EngineSnapshot } from "./engine.ts";
@@ -125,6 +126,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let lastStreamBotId = "";
   let streamOpen = false;
   let streamBotId: string | null = null;
+  let roomGuideOpen = false;
   let currentDpr = 0;
 
   const canvas = el("canvas", {
@@ -176,6 +178,26 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     type: "button",
     className: "bcb-btn bcb-btn-sm",
   });
+  const roomGuideBtnEl = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-btn bcb-btn-sm",
+      attrs: { "aria-expanded": "false", title: "Show plain-English Workshop room guide" },
+    },
+    "? Rooms",
+  );
+  const roomGuideEl = el(
+    "div",
+    {
+      className: "bcb-workshop-room-guide",
+      attrs: { hidden: "hidden", role: "region", "aria-label": "Workshop room guide" },
+    },
+    el("strong", { className: "bcb-fl" }, "Rooms:"),
+    ...WORKSHOP_ROOM_GUIDE.map((item) =>
+      el("span", { className: "bcb-badge bcb-badge-neutral" }, `${item.station} = ${item.plain}`),
+    ),
+  );
   const themeButtons = new Map<WorkshopThemeId, HTMLButtonElement>();
   const themeGroupEl = el(
     "div",
@@ -222,6 +244,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       el("strong", {}, "Workshop Floor"),
       statusPillEl,
       streamBtnEl,
+      roomGuideBtnEl,
     ),
     el("div", { className: "bcb-workshop-toolbar-right" }, themeGroupEl, motionBtnEl),
   );
@@ -238,6 +261,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     "section",
     { className: "bcb-workshop-shell", ariaLabel: "2.5D Isometric Workshop" },
     toolbarEl,
+    roomGuideEl,
     legendBarEl,
     stageWrapEl,
   );
@@ -380,8 +404,11 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         el("span", { className: "bcb-badge bcb-badge-info" }, w.role),
         el(
           "span",
-          { className: `bcb-badge ${isStuck ? "bcb-badge-danger" : w.enabled ? "bcb-badge-success" : "bcb-badge-neutral"}` },
-          w.stage,
+          {
+            className: `bcb-badge ${isStuck ? "bcb-badge-danger" : w.enabled ? "bcb-badge-success" : "bcb-badge-neutral"}`,
+            title: w.stage,
+          },
+          formatPlainStage(w.stage, w.status),
         ),
       ),
       rawBot?.stage_note
@@ -397,7 +424,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         el("span", { className: "bcb-fl" }, "Last Bundle"),
         el("span", {}, w.lastTitle || "No recent activity"),
         el("span", { className: "bcb-fl" }, "Last Updated"),
-        el("span", {}, formatShortTime(w.lastUpdated)),
+        el("span", { title: formatShortTime(w.lastUpdated) }, formatRelativeTime(w.lastUpdated)),
         el("span", { className: "bcb-fl" }, "Blocked Reason"),
         el(
           "span",
@@ -701,8 +728,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       const rawNote = lastBots.find((b) => b.bot_key === w.id)?.stage_note;
       title = `${w.name} (${w.role})`;
       detail = w.blockedReason
-        ? `STUCK: ${w.blockedReason}`
-        : `${w.stage} · ${rawNote || w.lastTitle || "No recent activity"} · ${formatShortTime(w.lastUpdated)}`;
+        ? `Needs attention: ${w.blockedReason}`
+        : `${formatPlainStage(w.stage, w.status)} \u00b7 ${rawNote || w.lastTitle || "Idle on standby"} \u00b7 ${formatRelativeTime(w.lastUpdated)}`;
     } else {
       const st = getStationDef(target.station);
       const count = snap.workers.filter((w) => w.station === target.station).length;
@@ -1159,6 +1186,17 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
 
   streamBtnEl.addEventListener("click", () => {
     setStreamPanelOpen(!streamOpen);
+  });
+
+  roomGuideBtnEl.addEventListener("click", () => {
+    roomGuideOpen = !roomGuideOpen;
+    roomGuideBtnEl.setAttribute("aria-expanded", roomGuideOpen ? "true" : "false");
+    roomGuideBtnEl.classList.toggle("bcb-btn-primary", roomGuideOpen);
+    if (roomGuideOpen) {
+      roomGuideEl.removeAttribute("hidden");
+    } else {
+      roomGuideEl.setAttribute("hidden", "hidden");
+    }
   });
 
   canvas.addEventListener("keydown", (ev) => {

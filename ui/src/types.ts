@@ -78,10 +78,14 @@ export interface ActiveBotSlot {
 export interface IntelligenceConfigSummary {
   decision_enabled: boolean;
   decision_model: string;
+  decision_api_key_env?: string;
+  decision_api_key_detected?: boolean;
   visual_qa_enabled: boolean;
   memory_enabled: boolean;
   memory_model: string;
   memory_dimensions: number;
+  memory_api_key_env?: string;
+  memory_api_key_detected?: boolean;
 }
 
 export interface SprintHistoryEntry {
@@ -283,8 +287,13 @@ export interface BotFormDraft {
   enabled: boolean;
   autoSwitchHint: boolean;
   customModelMode: boolean;
+  customCronMode: boolean;
+  customWatchMode: boolean;
+  showAdvanced: boolean;
   departmentTouched: boolean;
   modelTouched: boolean;
+  initialSignature: string;
+  confirmDiscardClose: boolean;
 }
 
 export interface RepoConfigDraft {
@@ -300,6 +309,12 @@ export interface RepoConfigDraft {
     tier_2_balanced: boolean;
     tier_3_deep: boolean;
   };
+  decision_enabled: boolean;
+  visual_qa_enabled: boolean;
+  memory_enabled: boolean;
+  showAdvanced: boolean;
+  initialSignature: string;
+  confirmDiscardClose: boolean;
 }
 
 export interface RunTaskDraft {
