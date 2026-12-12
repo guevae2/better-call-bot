@@ -9,12 +9,13 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import socket
 import ssl
 import time
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
 from better_call_bot.linter import redact_secrets
@@ -26,7 +27,7 @@ from better_call_bot.spec import (
     _normalize_idna_hostname,
     _unwrap_ip,
     is_non_public_ip,
-    resolve_model_id,
+    resolve_effective_bot_config,
     validate_backend_config,
 )
 
@@ -137,15 +138,29 @@ def _resolve_pinned_ips(
     if parsed.scheme != require_scheme or not parsed.hostname:
         raise SecurityError(f"Endpoint requires {require_scheme}:// with a valid hostname (got '{url}').")
 
-    hostname = _normalize_idna_hostname(parsed.hostname.strip("[]"))
+    raw_host = unquote(parsed.hostname.strip("[]"))
+    try:
+        ipaddress.ip_address(raw_host)
+        hostname = raw_host.lower()
+    except ValueError:
+        try:
+            hostname = raw_host.encode("idna").decode("ascii").rstrip(".").lower()
+        except UnicodeError as exc:
+            raise SecurityError(f"Invalid endpoint hostname '{parsed.hostname}': {exc}") from exc
     if not hostname:
         raise SecurityError(f"Endpoint requires a valid hostname (got '{url}').")
+    for part_name, part_val in (("path", parsed.path), ("query", parsed.query), ("params", parsed.params)):
+        if part_val and not part_val.isascii():
+            raise SecurityError(f"Endpoint {part_name} must contain ASCII characters only.")
+    dec_path = unquote(unquote(parsed.path or "/"))
+    norm_path = re.sub(r"/+", "/", posixpath.normpath(dec_path if dec_path.startswith("/") else f"/{dec_path}"))
     try:
-        _check_tos_and_oauth(f"{hostname}{re.sub(r'/+', '/', parsed.path or '')}")
+        _check_tos_and_oauth(f"{hostname}{norm_path}?{unquote(parsed.params)};{unquote(parsed.query)}")
     except BotSpecError as exc:
         raise SecurityError(str(exc)) from exc
     target_port = port or (443 if require_scheme == "https" else 80)
-    host_header = parsed.netloc
+    host_literal = f"[{hostname}]" if ":" in hostname else hostname
+    host_header = f"{host_literal}:{port}" if port is not None else host_literal
 
     def _check_addr(ip_str: str) -> str:
         try:
@@ -232,9 +247,21 @@ def pinned_http_request(
             raise
         except OSError as exc:
             raise _ConnectFailoverError(str(exc)) from exc
+        remaining_req = deadline - time.monotonic()
+        if remaining_req <= 0:
+            raise TimeoutError(f"HTTP connection exceeded total wall-clock timeout ({timeout_seconds}s).")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining_req)
         conn.request(method, path_and_query or "/", body=body, headers=req_headers)
+        remaining_resp = deadline - time.monotonic()
+        if remaining_resp <= 0:
+            raise TimeoutError(f"HTTP request exceeded total wall-clock timeout ({timeout_seconds}s).")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining_resp)
         resp = conn.getresponse()
         location = resp.getheader("Location")
+        if 300 <= int(resp.status) <= 399:
+            return int(resp.status), location, b""
         chunks: list[bytes] = []
         total = 0
         limit = max_response_bytes + 1
@@ -313,7 +340,7 @@ def _default_http_post_pinned(
             raise LLMBridgeError(f"LLM HTTP transport failed: {exc}") from exc
     if last_exc is not None:
         raise LLMBridgeError(f"LLM HTTP transport failed: {last_exc}") from last_exc
-    if status in (301, 302, 303, 307, 308):
+    if 300 <= status <= 399:
         raise SecurityError(
             f"HTTP redirect ({status} -> {_sanitize_redirect_location(location)}) is forbidden on LLM POST."
         )
@@ -373,7 +400,8 @@ def invoke_llm(
         messages, spec.resource_limits.max_tokens_per_execution
     )
 
-    resolved_model = resolve_model_id(spec, repo_config, tier_override=model_tier_override)
+    effective_cfg = resolve_effective_bot_config(spec, repo_config, tier_override=model_tier_override)
+    resolved_model = effective_cfg["model_name"]
 
     if verdict.llm_backend == "ide":
         if verdict.resolved_mode != "semi":
@@ -384,6 +412,8 @@ def invoke_llm(
             "role": spec.role,
             "model_tier": spec.model_tier,
             "model_name": resolved_model,
+            "thinking_effort": effective_cfg["effective_effort"],
+            "thinking_budget_tokens": effective_cfg["thinking_budget_tokens"],
             "messages": clipped_msgs,
         }
         return LLMResponse(
@@ -398,13 +428,15 @@ def invoke_llm(
         )
 
     completion_budget = max(1, spec.resource_limits.max_tokens_per_execution - prompt_tok_est)
-    req_body = json.dumps(
-        {
-            "model": resolved_model,
-            "messages": clipped_msgs,
-            "max_tokens": completion_budget,
-        }
-    ).encode("utf-8")
+    req_payload: dict[str, Any] = {
+        "model": resolved_model,
+        "messages": clipped_msgs,
+        "max_tokens": completion_budget,
+    }
+    if effective_cfg["effort_source"] != "role_fallback" or str(resolved_model).startswith("gemini-"):
+        req_payload["thinking_effort"] = effective_cfg["effective_effort"]
+        req_payload["thinking_budget_tokens"] = effective_cfg["thinking_budget_tokens"]
+    req_body = json.dumps(req_payload).encode("utf-8")
 
     if verdict.llm_backend == "local_http":
         endpoint = normalize_chat_completions_url(spec.llm_endpoint or "http://127.0.0.1:8080/v1/chat/completions")
@@ -448,16 +480,25 @@ def invoke_llm(
             )
         if cost_per_1k_tokens_usd > 0:
             rem_usd = max(0.0, spec.resource_limits.cost_cap_usd - spent_cost_usd - min_prompt_cost)
-            max_affordable_completion = max(1, int((rem_usd / cost_per_1k_tokens_usd) * 1000.0))
+            max_affordable_completion = int((rem_usd / cost_per_1k_tokens_usd) * 1000.0)
+            if max_affordable_completion < 1:
+                raise BudgetExceededError(
+                    f"cost_cap_usd leaves < 1 completion token before call: rem_usd={rem_usd:.6f}"
+                )
             if max_affordable_completion < completion_budget:
                 completion_budget = max_affordable_completion
-                req_body = json.dumps(
-                    {
-                        "model": resolved_model,
-                        "messages": clipped_msgs,
-                        "max_tokens": completion_budget,
-                    }
-                ).encode("utf-8")
+        redacted_msgs = [
+            {"role": m["role"], "content": redact_secrets(m["content"])} for m in clipped_msgs
+        ]
+        official_payload: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": redacted_msgs,
+            "max_tokens": completion_budget,
+        }
+        if effective_cfg["effort_source"] != "role_fallback" or str(resolved_model).startswith("gemini-"):
+            official_payload["thinking_effort"] = effective_cfg["effective_effort"]
+            official_payload["thinking_budget_tokens"] = effective_cfg["thinking_budget_tokens"]
+        req_body = json.dumps(official_payload).encode("utf-8")
         resolved_key = api_key if api_key is not None else os.environ.get("BCB_API_KEY", "")
         if not resolved_key.strip():
             raise SecurityError("official_api requires BCB_API_KEY or explicit api_key.")

@@ -18,7 +18,7 @@ import time
 from typing import Any, Literal
 import uuid
 
-from better_call_bot import __version__, actions, action_gate, dispatcher, intelligence, sprint, watcher
+from better_call_bot import __version__, actions, action_gate, dispatcher, intelligence, skills, sprint, watcher
 from better_call_bot.action_gate import (
     ActionVerdict,
     ActionVerdictError,
@@ -39,6 +39,7 @@ from better_call_bot.scheduler import (
 )
 from better_call_bot.spec import (
     BOT_NAME_RE,
+    THINKING_EFFORT_LEVELS,
     BotSpec,
     BotSpecError,
     RepoConfig,
@@ -355,7 +356,11 @@ def _assert_no_symlink_file_path(raw: str, label: str) -> Path:
     p_abs = Path(os.path.abspath(p))
     cur = p_abs
     while True:
-        if cur.is_symlink() and not (sys.platform == "darwin" and str(cur) in {"/tmp", "/var", "/etc"}):
+        is_os_root_link = (
+            (sys.platform == "darwin" and str(cur) in {"/tmp", "/var", "/etc"})
+            or str(cur) == "/home"
+        )
+        if cur.is_symlink() and not is_os_root_link:
             raise ValueError(f"Invalid {label} '{raw}': symlink component '{cur}' is forbidden.")
         parent = cur.parent
         if parent == cur:
@@ -535,10 +540,21 @@ def _cmd_submit_locked(
     }.get(verdict.role, "failing_test")
     severity_kind = args.severity or severity_default
 
+    active_sp = None
+    try:
+        sp_probe = sprint.load_sprint_state(repo)
+        if isinstance(sp_probe, dict) and sp_probe.get("status") == "active":
+            active_sp = sp_probe
+    except (sprint.SprintError, OSError, json.JSONDecodeError, locking.LockError):
+        active_sp = None
+    active_sid = str(active_sp["sprint_id"]) if active_sp else None
+
     if args.digest_file is not None:
         if verdict.role != "project_researcher":
             raise ValueError("--digest-file is restricted to role 'project_researcher'; pass --worktree for code fixes.")
         digest_src = _assert_no_symlink_file_path(args.digest_file, "--digest-file")
+        if digest_src.lstat().st_size > 204_800:
+            raise ValueError("Digest file exceeds 200 KiB limit.")
         digest_body = digest_src.read_text(encoding="utf-8").strip()
         if not digest_body:
             raise ValueError("Digest file cannot be empty.")
@@ -550,6 +566,7 @@ def _cmd_submit_locked(
             bot_key,
             stage="scoring",
             active_task_id=task_id,
+            active_sprint_id=active_sid if active_sid is not None else stop_policy._UNSET,
             stage_note="Validating research digest...",
         )
         p_dir.mkdir(parents=True, exist_ok=True)
@@ -559,35 +576,38 @@ def _cmd_submit_locked(
         )
         _root_p, digest_dir = bundler._resolve_contained_bundle_dir(p_dir, proposal_id, label="proposal_id")
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        eff_min_q = max(bot_spec.gate_thresholds.min_oracle_score, repo_cfg.min_oracle_score)
         judge_res = judge.score_proposal(
             proposal_id=proposal_id,
             role="project_researcher",
             s_test=1,
             patch_text="",
+            is_digest=True,
             blast_radius_loc=0,
             files_touched=(),
             severity_kind="refactor_or_digest",
             full_suite_passed=True,
+            min_oracle_score=eff_min_q,
             verified_timestamp=time.time(),
         )
+        pkt_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "proposal_id": proposal_id,
+            "bot_name": bot_spec.name,
+            "role": "project_researcher",
+            "resolved_mode": verdict.resolved_mode,
+            "verdict_sha256": verdict.verdict_sha256,
+            "bot_execution_id": exec_id,
+            "claim_boundary": "read_only_research_digest",
+            "created_at": now_iso,
+        }
+        if active_sid is not None:
+            pkt_payload["sprint_id"] = active_sid
         with locking.AtomicFileLock(Path(os.path.realpath(p_dir)) / ".proposals"):
             digest_dir.mkdir(parents=True, exist_ok=True)
             bundler._atomic_write_text(digest_dir / "summary.md", full_summary)
             locking.atomic_write_json(digest_dir / "judge.json", judge_res.to_dict())
-            locking.atomic_write_json(
-                digest_dir / "state-packet.v1.json",
-                {
-                    "schema_version": 1,
-                    "proposal_id": proposal_id,
-                    "bot_name": bot_spec.name,
-                    "role": "project_researcher",
-                    "resolved_mode": verdict.resolved_mode,
-                    "verdict_sha256": verdict.verdict_sha256,
-                    "bot_execution_id": exec_id,
-                    "claim_boundary": "read_only_research_digest",
-                    "created_at": now_iso,
-                },
-            )
+            locking.atomic_write_json(digest_dir / "state-packet.v1.json", pkt_payload)
         stop_policy.record_ledger_run(
             ledger_path,
             bot_key,
@@ -602,12 +622,16 @@ def _cmd_submit_locked(
             bot_key,
             stage="ready",
             active_task_id=task_id,
+            active_sprint_id=active_sid if active_sid is not None else stop_policy._UNSET,
             stage_note=f"Digest ready: {proposal_id}",
         )
         out = {
             "ok": True,
             "proposal_id": proposal_id,
             "role": "project_researcher",
+            "q_score": judge_res.q_score,
+            "promoted": judge_res.promoted,
+            "dropped_cosmetic": judge_res.dropped_cosmetic,
             "rebase_status": "DIGEST",
             "bundle_path": str(digest_dir),
         }
@@ -967,6 +991,7 @@ def _cmd_submit_locked(
         bot_key,
         stage="ready",
         active_task_id=task_id,
+        active_sprint_id=active_sid if active_sid is not None else stop_policy._UNSET,
         stage_note=f"Ready: {proposal_id} (Q={judge_res.q_score:.2f})",
     )
     worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=True)
@@ -1399,7 +1424,7 @@ def _cmd_run_from_inbox(args: argparse.Namespace, repo: Path) -> int:
                     continue
                 if not spec.enabled:
                     continue
-                bot_key = f"{repo.name}::{spec.name}"
+                bot_key = _resolve_ide_bot_key(repo, bcb_dir, spec.name)
                 led_entry = ledger_bots.get(bot_key)
                 if isinstance(led_entry, dict) and led_entry.get("enabled") is False:
                     continue
@@ -1512,7 +1537,7 @@ def _cmd_run_from_inbox(args: argparse.Namespace, repo: Path) -> int:
                 if ledger_path.exists()
                 else {"version": 1, "bots": {}}
             )
-            bot_key = f"{repo.name}::{bot_spec.name}"
+            bot_key = _resolve_ide_bot_key(repo, bcb_dir, bot_spec.name)
             pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, curr_ledger)
             trigger_hash = dispatcher.compute_task_trigger_hash(
                 branch_name, commit_sha, task, bot_spec.manifest_sha256
@@ -1873,7 +1898,7 @@ def _cmd_run_from_github_event(args: argparse.Namespace, repo: Path) -> int:
     )
     verdict = github_trigger.enforce_trigger_verdict_paths(verdict)
 
-    bot_key = f"{repo.name}::{bot_spec.name}"
+    bot_key = _resolve_ide_bot_key(repo, bcb_dir, bot_spec.name)
     commit_sha, branch_name = _read_git_head_and_branch(repo)
     sig_val = args.signal or trigger_event.signal
     trigger_hash = github_trigger.compute_github_trigger_hash(
@@ -2189,7 +2214,7 @@ def _cmd_run_on_event(args: argparse.Namespace, repo: Path) -> int:
         if not matched:
             continue
         matched_count += 1
-        bot_key = f"{repo.name}::{spec.name}"
+        bot_key = _resolve_ide_bot_key(repo, bcb_dir, spec.name)
         try:
             verdict = _enforce_baseline_forbidden_paths(
                 evaluate_action_verdict(
@@ -2478,7 +2503,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
     else:
         ledger = {"version": 1, "bots": {}}
-    bot_key = f"{repo.name}::{bot_spec.name}"
+    bot_key = _resolve_ide_bot_key(repo, bcb_dir, bot_spec.name)
     pre_dec = stop_policy.check_pre_run_guards(bot_key, bot_spec, ledger)
 
     commit_sha, branch_name = _read_git_head_and_branch(repo)
@@ -2922,67 +2947,111 @@ def _cmd_review(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
         return 0
 
+    def _proposal_source_bot(proposal_id_arg: str) -> str | None:
+        try:
+            _, b_dir = bundler._resolve_contained_bundle_dir(
+                p_dir, proposal_id_arg, label="proposal_id", must_exist=True
+            )
+            pkt_txt = bundler._read_contained_bundle_text(b_dir, "state-packet.v1.json")
+            if pkt_txt:
+                raw_pkt = json.loads(pkt_txt)
+                if isinstance(raw_pkt, Mapping):
+                    bn = str(raw_pkt.get("bot_name") or "").strip()
+                    return bn or None
+        except (bundler.BundleError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        return None
+
     if args.apply:
+        source_bot = _proposal_source_bot(args.apply)
         dest = bundler.apply_proposal_bundle(repo, p_dir, args.apply)
+        actions.record_cli_review_resolution(
+            repo,
+            p_dir,
+            source_bot,
+            action="apply",
+            proposal_id=args.apply,
+            result_path=str(dest),
+            detail=f"[cli] Applied '{args.apply}' and archived to {dest}.",
+            note=args.reason or "",
+        )
         print(json.dumps({"applied": args.apply, "archived_to": str(dest)}, indent=2))
         return 0
 
     if args.dismiss:
-        dest = bundler.dismiss_proposal_bundle(p_dir, args.dismiss, reason=args.reason or "dismissed")
+        source_bot = _proposal_source_bot(args.dismiss)
+        safe_dismiss_reason = redact_secrets(args.reason or "dismissed")
+        dest = bundler.dismiss_proposal_bundle(p_dir, args.dismiss, reason=safe_dismiss_reason)
+        actions.record_cli_review_resolution(
+            repo,
+            p_dir,
+            source_bot,
+            action="dismiss",
+            proposal_id=args.dismiss,
+            result_path=str(dest),
+            detail=f"[cli] Dismissed '{args.dismiss}'; archived to {dest}.",
+            note=safe_dismiss_reason,
+        )
         print(json.dumps({"dismissed": args.dismiss, "archived_to": str(dest)}, indent=2))
         return 0
 
     if args.revise:
+        source_bot = _proposal_source_bot(args.revise)
+        rev_note = redact_secrets(args.note or "Please revise per desk feedback.")
         dest = bundler.dismiss_proposal_bundle(
             p_dir,
             args.revise,
             reason="revision_requested",
-            revision_note=args.note or "Please revise per desk feedback.",
+            revision_note=rev_note,
+        )
+        actions.record_cli_review_resolution(
+            repo,
+            p_dir,
+            source_bot,
+            action="revise",
+            proposal_id=args.revise,
+            result_path=str(dest),
+            detail=f"[cli] Requested revision for '{args.revise}'; archived to {dest}.",
+            note=rev_note,
         )
         print(json.dumps({"revise": args.revise, "archived_to": str(dest)}, indent=2))
         return 0
 
     if args.draft_pr:
-        _p_root, bundle_dir = bundler._resolve_contained_bundle_dir(
-            p_dir, args.draft_pr, label="proposal_id", must_exist=True
-        )
-        verified = actions._verify_proposal_for_ui(bundle_dir)
-        if verified.get("is_digest"):
-            print(
-                f"Error: '{args.draft_pr}' is a read-only research digest and cannot be promoted to a Draft PR.",
-                file=sys.stderr,
+        source_bot = _proposal_source_bot(args.draft_pr)
+        draft_note = args.note or args.reason or ""
+        try:
+            outcome, target_ref, detail = actions.create_draft_pr_or_fallback(
+                repo,
+                p_dir,
+                args.draft_pr,
+                note=draft_note,
             )
+        except (bundler.BundleError, actions.ActionError, LintError, ValueError, OSError) as exc:
+            actions.record_cli_review_resolution(
+                repo,
+                p_dir,
+                source_bot,
+                action="draft_pr",
+                proposal_id=args.draft_pr,
+                outcome="error",
+                detail=f"[cli] {redact_secrets(str(exc))}",
+                note=draft_note,
+            )
+            print(f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
             return 1
-        branch = _validate_draft_pr_branch(str(verified["state_packet"].get("branch_name", "")))
-        refspec = f"refs/heads/{branch}:refs/heads/{branch}"
-        push_proc = locking.run_noninteractive_subprocess(
-            ["git", "push", "-u", "origin", "--", refspec],
-            cwd=repo,
-            timeout=60.0,
+        actions.record_cli_review_resolution(
+            repo,
+            p_dir,
+            source_bot,
+            action="draft_pr",
+            proposal_id=args.draft_pr,
+            outcome=outcome,
+            result_path=target_ref,
+            detail=f"[cli] {detail}",
+            note=draft_note,
         )
-        if push_proc.returncode != 0:
-            print(f"Error pushing branch '{branch}': {redact_secrets(push_proc.stderr.strip())}", file=sys.stderr)
-            return 1
-        pr_proc = locking.run_noninteractive_subprocess(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--draft",
-                "--head",
-                branch,
-                "--title",
-                f"BCB: {args.draft_pr}",
-                "--body",
-                verified["summary"],
-            ],
-            cwd=repo,
-            timeout=60.0,
-        )
-        if pr_proc.returncode != 0:
-            print(f"Error opening Draft PR: {redact_secrets(pr_proc.stderr.strip())}", file=sys.stderr)
-            return 1
-        print(pr_proc.stdout.strip())
+        print(target_ref)
         return 0
 
     print("Specify one of --list, --show, --apply, --draft-pr, --revise, or --dismiss.", file=sys.stderr)
@@ -3477,7 +3546,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_abort.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to idle.")
     sp_abort.add_argument("--json", action="store_true")
 
-    # Specialist Bot Factory (`bcb bot create`)
+    # Specialist Bot Factory (`bcb bot create | retire`)
     p_bot = sub.add_parser("bot", help="Create or manage specialist .bots/*.md manifests.")
     bot_sub = p_bot.add_subparsers(dest="bot_action", required=True)
     b_create = bot_sub.add_parser("create", help="Scaffold a validated specialist bot under .bots/<name>.md.")
@@ -3489,12 +3558,32 @@ def build_parser() -> argparse.ArgumentParser:
     b_create.add_argument("--llm-backend", default=None, choices=["ide", "local_http", "official_api"], help="LLM backend.")
     b_create.add_argument("--llm-endpoint", default=None, help="LLM endpoint for local_http/official_api.")
     b_create.add_argument("--model-tier", default="tier_2_balanced", help="Model tier.")
-    b_create.add_argument("--model-name", default=None, help="Explicit model ID (defaults to delegated Neon/Hydrogen High).")
+    b_create.add_argument("--model-name", default=None, help="Explicit model ID (defaults to delegated Neon/Hydrogen).")
+    b_create.add_argument("--thinking-effort", default=None, choices=list(THINKING_EFFORT_LEVELS), help="Thinking effort (off..max).")
+    b_create.add_argument("--ephemeral", action="store_true", help="Mark as sprint-scoped ephemeral specialist for auto-retirement.")
+    b_create.add_argument("--sprint-id", default=None, help="Optional sprint ID binding for ephemeral bot.")
+    b_create.add_argument("--skill", action="append", default=[], help="Skill name to assign (repeatable).")
     b_create.add_argument("--goal", required=True, help="Single-line bot goal.")
     b_create.add_argument("--instructions", default="", help="Specialist instructions body.")
     b_create.add_argument("--disabled", action="store_true", help="Create manifest disabled.")
     b_create.add_argument("--force", action="store_true", help="Archive prior manifest to .bcb/spec-history/old/ and overwrite.")
     b_create.add_argument("--json", action="store_true")
+
+    b_retire = bot_sub.add_parser("retire", help="Zero-delete archive a bot to .bots/retired/ and settle ledger.")
+    b_retire.add_argument("name", help="Bot name to retire.")
+    b_retire.add_argument("--repo", default=".", help="Target repository path.")
+    b_retire.add_argument("--reason", default="", help="Single-line retirement reason.")
+    b_retire.add_argument("--force", action="store_true", help="Retire even if pending unapplied proposals exist.")
+    b_retire.add_argument("--json", action="store_true")
+
+    # Progressive Skill Discovery (`bcb skills list`)
+    p_skills = sub.add_parser("skills", help="Discover and match installed or repo-local SKILL.md metadata.")
+    skills_sub = p_skills.add_subparsers(dest="skills_action", required=True)
+    s_list = skills_sub.add_parser("list", help="List or match progressive skill metadata (<=4 KiB header scan).")
+    s_list.add_argument("--repo", default=".", help="Target repository path.")
+    s_list.add_argument("--match", default="", help="Optional task goal/query to rank relevant skills.")
+    s_list.add_argument("--top-k", type=int, default=20, help="Maximum skills to return when matching (1..50).")
+    s_list.add_argument("--json", action="store_true")
 
     # Opt-in Decision Router / Ranker / Visual QA (`bcb decide`)
     p_dec = sub.add_parser("decide", help="Run opt-in gemini-decision-1 routing, proposal ranking, or visual QA (fail-open local fallback).")
@@ -3704,6 +3793,58 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 note=args.note,
                 prev_bots_out=prev_bot_box,
             )
+            matched_skills_by_bot: dict[str, list[dict[str, Any]]] = {}
+            try:
+                all_skill_metas = {s.name: s for s in skills.discover_skills(repo)}
+                goal_matches = skills.match_skills(repo, str(state.get("goal") or ""), top_k=5)
+                bots_dir_sp = repo / ".bots"
+                for fb in [s["bot"] for s in (state.get("active_bots") or [])]:
+                    bot_skill_items: list[dict[str, Any]] = []
+                    seen_sk: set[str] = set()
+                    sp_file = _resolve_bot_manifest_path(bots_dir_sp, fb) if bots_dir_sp.is_dir() else None
+                    if sp_file is not None:
+                        try:
+                            b_sp = load_bot_spec(sp_file, bots_dir_sp)
+                            for sname in b_sp.skills:
+                                meta = all_skill_metas.get(sname)
+                                if sname not in seen_sk:
+                                    seen_sk.add(sname)
+                                    bot_skill_items.append(
+                                        meta.to_dict() if meta is not None else {"name": sname, "scope": "declared"}
+                                    )
+                        except (BotSpecError, OSError):
+                            pass
+                    for gm in goal_matches:
+                        if gm.name not in seen_sk:
+                            seen_sk.add(gm.name)
+                            bot_skill_items.append(gm.to_dict())
+                    if bot_skill_items:
+                        matched_skills_by_bot[fb] = bot_skill_items
+            except (skills.SkillError, OSError, ValueError):
+                matched_skills_by_bot = {}
+
+            memory_hints: list[dict[str, Any]] = []
+            decision_advice: dict[str, Any] | None = None
+            try:
+                cfg_p = _state_dir(repo) / "config.yaml"
+                sp_repo_cfg = load_repo_config(cfg_p, repo_root=repo) if cfg_p.exists() else RepoConfig()
+                if sp_repo_cfg.intelligence.memory.enabled:
+                    q_res = intelligence.query_workspace_memory(
+                        str(state.get("goal") or ""),
+                        config=sp_repo_cfg.intelligence.memory,
+                        top_k=3,
+                    )
+                    memory_hints = list(q_res.get("results") or [])[:3]
+                if sp_repo_cfg.intelligence.decision.enabled:
+                    decision_advice = intelligence.decide_action(
+                        kind="route",
+                        config=sp_repo_cfg.intelligence.decision,
+                        prompt=str(state.get("goal") or ""),
+                        available_bots=[s["bot"] for s in (state.get("active_bots") or [])],
+                    )
+            except Exception:
+                pass
+
             if getattr(args, "auto_stage", False):
                 prev_dept = str(prev_bot_box.get("prev_department") or "")
                 out_stage = "idle" if prev_dept in ("command", "research", "audit") else "ready"
@@ -3773,11 +3914,31 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     terminal_status=term_status,
                     note=args.note or (f"Sprint completed ({state['proposal_id']})" if state.get("proposal_id") else f"Sprint {term_status}"),
                 )
+                retire_summary = actions.retire_sprint_ephemeral_bots(
+                    repo,
+                    state,
+                    reason=f"Auto-retired on sprint {state['sprint_id']} {term_status}",
+                )
+            else:
+                retire_summary = None
+            mem_refreshed: dict[str, Any] | None = None
+            if action == "complete":
+                try:
+                    cfg_p = _state_dir(repo) / "config.yaml"
+                    sp_repo_cfg = load_repo_config(cfg_p, repo_root=repo) if cfg_p.exists() else RepoConfig()
+                    if sp_repo_cfg.intelligence.memory.enabled:
+                        mem_refreshed = intelligence.index_workspace_memory(
+                            [repo],
+                            config=sp_repo_cfg.intelligence.memory,
+                        )
+                except Exception:
+                    mem_refreshed = None
         else:
             raise sprint.SprintError(f"Unsupported sprint action '{action}'.", code="invalid_action")
     except sprint.SprintError as exc:
-        err = {"ok": False, "error": exc.code, "detail": str(exc)}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": exc.code, "detail": err_detail}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
         return (
             2
             if exc.code
@@ -3799,16 +3960,37 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             )
             else 1
         )
-    except (json.JSONDecodeError, locking.LockError, actions.ActionError, OSError, UnicodeDecodeError) as exc:
-        err = {"ok": False, "error": "sprint_io_error", "detail": str(exc)}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+    except (
+        json.JSONDecodeError,
+        locking.LockError,
+        actions.ActionError,
+        BotSpecError,
+        ValueError,
+        OSError,
+        UnicodeDecodeError,
+    ) as exc:
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": "sprint_io_error", "detail": err_detail}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
         return 1
 
     out: dict[str, Any] = {"ok": True, "sprint_state": state}
     if action == "fanout":
         out["fanned_out"] = [s["bot"] for s in (state.get("active_bots") or [])]
+        out["matched_skills"] = matched_skills_by_bot
+        if memory_hints:
+            out["memory_hints"] = memory_hints
+        if decision_advice is not None:
+            out["decision_advice"] = decision_advice
     elif action == "checkin":
         out["remaining_active_bots"] = [s["bot"] for s in (state.get("active_bots") or [])]
+    elif action in ("complete", "abort"):
+        if retire_summary is not None:
+            out["retired_bots"] = retire_summary["retired"]
+            if retire_summary["skipped"]:
+                out["retire_skipped"] = retire_summary["skipped"]
+        if mem_refreshed is not None:
+            out["memory_refreshed"] = mem_refreshed
     if staged is not None:
         out["auto_staged"] = staged
     if args.json:
@@ -3823,6 +4005,24 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
 
 
 def _cmd_bot(args: argparse.Namespace) -> int:
+    if args.bot_action == "retire":
+        try:
+            res = actions.retire_bot(
+                args.repo,
+                args.name,
+                reason=args.reason,
+                force=bool(args.force),
+            )
+        except (actions.ActionError, BotSpecError, LintError, ValueError, OSError) as exc:
+            err = {"ok": False, "error": "bot_retire_error", "detail": redact_secrets(str(exc))}
+            print(json.dumps(err, indent=2) if args.json else f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Retired bot '{res['bot_name']}' -> {res['retired_path']}")
+        return 0
+
     if args.bot_action != "create":
         print(f"Error: unsupported bot action '{args.bot_action}'.", file=sys.stderr)
         return 1
@@ -3837,19 +4037,47 @@ def _cmd_bot(args: argparse.Namespace) -> int:
             llm_endpoint=args.llm_endpoint,
             model_tier=args.model_tier,
             model_name=args.model_name,
+            thinking_effort=args.thinking_effort,
+            ephemeral=bool(args.ephemeral),
+            ephemeral_sprint_id=args.sprint_id,
+            skills=tuple(args.skill or ()),
             goal=args.goal,
             instructions=args.instructions,
             enabled=not bool(args.disabled),
             force=bool(args.force),
         )
     except (actions.ActionError, BotSpecError, LintError, ValueError, OSError) as exc:
-        err = {"ok": False, "error": "bot_create_error", "detail": str(exc)}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        err = {"ok": False, "error": "bot_create_error", "detail": redact_secrets(str(exc))}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Created specialist bot '{res['bot_name']}' ({res['department']} · {res['model_name']}) at {res['path']}")
+    return 0
+
+
+def _cmd_skills(args: argparse.Namespace) -> int:
+    if args.skills_action != "list":
+        print(f"Error: unsupported skills action '{args.skills_action}'.", file=sys.stderr)
+        return 1
+    try:
+        repo = actions.resolve_safe_repo_path(args.repo)
+        query = str(getattr(args, "match", "") or "").strip()
+        if query:
+            found = skills.match_skills(repo, query, top_k=int(getattr(args, "top_k", 20)))
+        else:
+            found = skills.discover_skills(repo)
+    except (actions.ActionError, skills.SkillError, ValueError, OSError) as exc:
+        err = {"ok": False, "error": "skills_list_error", "detail": redact_secrets(str(exc))}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 2
+    items = [s.to_dict() for s in found]
+    if args.json:
+        print(json.dumps({"ok": True, "repo_path": str(repo), "count": len(items), "skills": items}, indent=2))
+    else:
+        for item in items:
+            print(f"{item['name']} ({item['scope']}): {item['description']}")
     return 0
 
 
@@ -3882,8 +4110,9 @@ def _cmd_decide(args: argparse.Namespace) -> int:
             screenshot_path=args.screenshot,
         )
     except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
-        err = {"ok": False, "error": "decide_error", "detail": str(exc)}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": "decide_error", "detail": err_detail}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(res, indent=2))
@@ -3915,8 +4144,9 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         else:
             raise ValueError(f"Unsupported memory action '{args.memory_action}'.")
     except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
-        err = {"ok": False, "error": "memory_error", "detail": str(exc)}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {exc}", file=sys.stderr)
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": "memory_error", "detail": err_detail}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(res, indent=2))
@@ -3954,6 +4184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_sprint(args)
         if args.command == "bot":
             return _cmd_bot(args)
+        if args.command == "skills":
+            return _cmd_skills(args)
         if args.command == "decide":
             return _cmd_decide(args)
         if args.command == "memory":
@@ -3972,10 +4204,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         FileNotFoundError,
         OSError,
     ) as exc:
+        err_detail = redact_secrets(str(exc))
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": str(exc)}, indent=2), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": err_detail}, indent=2), file=sys.stderr)
         else:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {err_detail}", file=sys.stderr)
         return 1
 
 

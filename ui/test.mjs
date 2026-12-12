@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { WorkshopEngine } from "./src/workshop/engine.ts";
 import {
+  BOT_HOME_DESKS,
   CORRIDOR_WAYPOINT,
   FLOOR_MAX,
   FLOOR_MIN,
   LOGICAL_H,
   LOGICAL_W,
+  OFFICE_WALLS,
   STATION_SLOT_OFFSETS,
   STATIONS,
   computeIntegerScale,
@@ -22,7 +25,13 @@ import {
 } from "./src/workshop/geometry.ts";
 import { hitTestWorkshop } from "./src/workshop/hitTest.ts";
 import { DARK_PALETTE, LIGHT_PALETTE } from "./src/workshop/palettes.ts";
-import { buildRenderPassItems, resolveBotAppearance } from "./src/workshop/renderer.ts";
+import {
+  buildRenderPassItems,
+  computeHomeDeskDepth,
+  computeOfficeWallDepth,
+  resolveBotAppearance,
+  subdivideOfficeWall,
+} from "./src/workshop/renderer.ts";
 import {
   BUBBLE_DURATION_MS,
   WALK_DURATION_MS,
@@ -421,7 +430,7 @@ test("FR-P7-08: hitTestWorkshop prioritizes frontmost worker and ignores stuck_a
 test("FR-P7-01 & FR-P7-09: UI integration markers and security scan compliance", () => {
   const appTs = fs.readFileSync(path.join(__dirname, "src", "app.ts"), "utf8");
   assert.ok(appTs.includes('"workshop"'));
-  assert.ok(appTs.includes('dataset: { tab: t.id }'));
+  assert.match(appTs, /dataset:\s*\{\s*tab:\s*t\.id\b/);
   assert.ok(appTs.includes('normalizeTab(s.uiState.active_tab)') && appTs.includes(': "morning_review"'));
   assert.ok(appTs.includes('activeTab === "fleet" || activeTab === "workshop"'));
 });
@@ -705,8 +714,8 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.8\.1"/);
-  // Workshop onRunBot must NOT kick user to Fleet tab
+  assert.match(appSrc, /version: "1\.9\.0"/);
+  // Workshop onRunBot must NOT kick user to Bots-Profile tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
 
@@ -789,12 +798,12 @@ test("FR-P13: departments, model preset dropdown, multi-bot sprint strip, and bu
   } = await import("./src/departments.ts");
 
   assert.deepEqual([...BOT_DEPARTMENTS], ["command", "research", "build", "audit"]);
-  assert.equal(defaultModelForBotName("project-manager"), "gemini-4-neon-high");
-  assert.equal(defaultModelForBotName("planner"), "gemini-4-neon-high");
-  assert.equal(defaultModelForBotName("tester"), "gemini-4-neon-high");
-  assert.equal(defaultModelForBotName("game-tester"), "gemini-4-neon-high");
-  assert.equal(defaultModelForBotName("ui-designer"), "gemini-4-hydrogen-high");
-  assert.equal(defaultModelForBotName("builder"), "gemini-4-hydrogen-high");
+  assert.equal(defaultModelForBotName("project-manager"), "gemini-4-neon");
+  assert.equal(defaultModelForBotName("planner"), "gemini-4-neon");
+  assert.equal(defaultModelForBotName("tester"), "gemini-4-neon");
+  assert.equal(defaultModelForBotName("game-tester"), "gemini-4-neon");
+  assert.equal(defaultModelForBotName("ui-designer"), "gemini-4-hydrogen");
+  assert.equal(defaultModelForBotName("builder"), "gemini-4-hydrogen");
 
   // Exact parity with spec.infer_department including reviewer and test-builder
   assert.equal(inferDepartmentUi("code-reviewer", "custom"), "audit");
@@ -815,8 +824,9 @@ test("FR-P13: departments, model preset dropdown, multi-bot sprint strip, and bu
   assert.equal(filterFleetBots(sampleBots, "audit").length, 1);
   assert.equal(filterFleetBots(sampleBots, "research").length, 0);
 
-  // Custom model mode helper
+  // Custom model mode helper (recognizes base IDs and legacy suffixed IDs losslessly)
   assert.equal(isCustomModelValue(""), false);
+  assert.equal(isCustomModelValue("gemini-4-hydrogen"), false);
   assert.equal(isCustomModelValue("gemini-4-hydrogen-high"), false);
   assert.equal(isCustomModelValue("local-coder:32b"), true);
 
@@ -843,16 +853,18 @@ test("FR-P13: departments, model preset dropdown, multi-bot sprint strip, and bu
   assert.match(appSrc, /renderCurrentFleetGrid\(\)/);
   assert.match(appSrc, /Custom \/ Local model\.\.\./);
   assert.match(appSrc, /\["ok", "success", "bundled"\]\.includes/);
-  assert.match(appSrc, /No bots in the \$\{activeDeptFilter\} department/);
+  assert.match(appSrc, /No bots in the \$\{activeDeptFilter\} team/);
   assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(appSrc), false);
   assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(deptSrc), false);
 });
 
-test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger prompt, and static security", async () => {
+test("FR-P14: v1.9.0 plain UX helpers, 6-level effort clamping, 3-tier defaults, Office geometry, and static security", async () => {
   const {
+    BCB_USER_GUIDE_SECTIONS,
     BOT_QUICK_TEMPLATES,
     DEPARTMENT_LABELS,
     FIELD_HELP_TIPS,
+    GEMINI_MODEL_PRESETS,
     SCHEDULE_PRESETS,
     THINKING_EFFORT_OPTIONS,
     WATCH_FILE_PRESETS,
@@ -870,22 +882,177 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
     isCustomWatchValue,
     isRepoConfigDraftDirty,
     normalizeWatchPresetKey,
+    resolveEffectiveBotConfigUi,
+    resolveModelAndEffortUi,
     serializeBotDraft,
     serializeRepoConfigDraft,
+    splitLegacyModelEffort,
   } = await import("./src/departments.ts");
 
   assert.equal(DEPARTMENT_LABELS.command, "Command");
   assert.equal(DEPARTMENT_LABELS.audit, "Audit");
-  assert.deepEqual(THINKING_EFFORT_OPTIONS.map(([k]) => k), ["tier_1_local", "tier_2_balanced", "tier_3_deep"]);
+  assert.deepEqual(THINKING_EFFORT_OPTIONS.map(([k]) => k), ["off", "low", "mid", "high", "xhigh", "max"]);
+  assert.equal(GEMINI_MODEL_PRESETS.length, 4);
+  assert.equal(formatThinkingEffort("off"), "Off (0)");
+  assert.equal(formatThinkingEffort("low"), "Low (2k)");
+  assert.equal(formatThinkingEffort("mid"), "Mid (8k)");
+  assert.equal(formatThinkingEffort("high"), "High (16k)");
+  assert.equal(formatThinkingEffort("xhigh"), "XHigh (32k)");
+  assert.equal(formatThinkingEffort("max"), "Max (64k)");
   assert.equal(formatThinkingEffort("tier_1_local"), "Low (Fast)");
   assert.equal(formatThinkingEffort("tier_2_balanced"), "Medium (Balanced)");
   assert.equal(formatThinkingEffort("tier_3_deep"), "High (Deep)");
   assert.equal(formatPlainMode("semi"), "Review First");
   assert.equal(formatPlainMode("auto"), "Full Auto");
 
+  // Clamping & 3-tier precedence
+  assert.deepEqual(splitLegacyModelEffort("gemini-4-hydrogen-xhigh"), { baseModel: "gemini-4-hydrogen", legacyEffort: "xhigh" });
+  const clampedHyd = resolveModelAndEffortUi("gemini-4-hydrogen", "max");
+  assert.equal(clampedHyd.effectiveEffort, "xhigh");
+  assert.equal(clampedHyd.budgetTokens, 32768);
+  assert.equal(clampedHyd.clamped, true);
+  const clampedArgon = resolveModelAndEffortUi("gemini-4-argon", "xhigh");
+  assert.equal(clampedArgon.effectiveEffort, "high");
+  assert.equal(clampedArgon.clamped, true);
+
+  const wsCfg = { default_mode: "semi", default_model: "gemini-4-carbon", default_thinking_effort: "max", min_oracle_score: 0.75, test_command: ["pytest"], lint_command: [] };
+  const inherited = resolveEffectiveBotConfigUi({ bot_key: "r::b", name: "builder", model_name: null, thinking_effort: null }, wsCfg);
+  assert.equal(inherited.baseModel, "gemini-4-carbon");
+  assert.equal(inherited.effectiveEffort, "max");
+  assert.equal(inherited.modelSource, "workspace_default");
+  const explicitBot = resolveEffectiveBotConfigUi({ bot_key: "r::p", name: "planner", model_name: "gemini-4-argon", thinking_effort: "mid" }, wsCfg);
+  assert.equal(explicitBot.baseModel, "gemini-4-argon");
+  assert.equal(explicitBot.effectiveEffort, "mid");
+  assert.equal(explicitBot.modelSource, "bot_profile");
+
+  // model_tier_map parity with spec.resolve_effective_bot_config
+  const tierMapOnlyCfg = {
+    default_mode: "semi",
+    default_model: null,
+    default_thinking_effort: null,
+    min_oracle_score: 0.75,
+    test_command: ["pytest"],
+    lint_command: [],
+    model_tier_map: {
+      tier_1_local: "gemini-4-argon",
+      tier_3_deep: "gemini-4-carbon-xhigh",
+    },
+  };
+  const fromTierSuffixed = resolveEffectiveBotConfigUi(
+    { bot_key: "r::a", name: "custom-auditor", model_name: null, thinking_effort: null, model_tier: "tier_3_deep" },
+    tierMapOnlyCfg,
+  );
+  assert.equal(fromTierSuffixed.baseModel, "gemini-4-carbon");
+  assert.equal(fromTierSuffixed.modelSource, "model_tier_map");
+  assert.equal(fromTierSuffixed.effectiveEffort, "xhigh");
+  assert.equal(fromTierSuffixed.effortSource, "model_tier_map");
+
+  const fromTierPlain = resolveEffectiveBotConfigUi(
+    { bot_key: "r::b", name: "custom-helper", model_name: null, thinking_effort: null, model_tier: "tier_1_local" },
+    tierMapOnlyCfg,
+  );
+  assert.equal(fromTierPlain.baseModel, "gemini-4-argon");
+  assert.equal(fromTierPlain.modelSource, "model_tier_map");
+  assert.equal(fromTierPlain.effectiveEffort, "low");
+  assert.equal(fromTierPlain.effortSource, "model_tier_map");
+
+  const wsOverridesTierMap = resolveEffectiveBotConfigUi(
+    { bot_key: "r::c", name: "custom-helper", model_name: null, thinking_effort: null, model_tier: "tier_3_deep" },
+    { ...tierMapOnlyCfg, default_model: "gemini-4-neon" },
+  );
+  assert.equal(wsOverridesTierMap.baseModel, "gemini-4-neon");
+  assert.equal(wsOverridesTierMap.modelSource, "workspace_default");
+
   assert.ok(BOT_QUICK_TEMPLATES.length >= 4);
+  assert.equal(BOT_QUICK_TEMPLATES.every((t) => t.model_name === "" && t.thinking_effort === ""), true);
+  assert.ok(BCB_USER_GUIDE_SECTIONS.length === 4);
   assert.ok(WORKSHOP_ROOM_GUIDE.length >= 7);
-  assert.ok(Object.keys(FIELD_HELP_TIPS).length >= 18);
+  assert.equal(WORKSHOP_ROOM_GUIDE[0].station, "Bot Desks");
+  assert.ok(Object.keys(FIELD_HELP_TIPS).length >= 21);
+
+  // Office floorplan geometry invariants (14 walls + 8 desks)
+  assert.equal(OFFICE_WALLS.length, 14);
+  assert.equal(BOT_HOME_DESKS.length, 8);
+  assert.equal(getStationDef("waiting_couch").label, "Bot Desks");
+  for (let i = 0; i < BOT_HOME_DESKS.length; i++) {
+    const pos = computeSlotPosition("waiting_couch", i, 0);
+    assert.equal(pos.gx, BOT_HOME_DESKS[i].gx);
+    assert.equal(pos.gy, BOT_HOME_DESKS[i].gy);
+    assert.ok(pos.gx >= FLOOR_MIN && pos.gx <= FLOOR_MAX);
+    assert.ok(pos.gy >= FLOOR_MIN && pos.gy <= FLOOR_MAX);
+    const dScreen = gridToScreen(BOT_HOME_DESKS[i].gx, BOT_HOME_DESKS[i].gy);
+    assert.equal(hitTestWorkshop(dScreen.sx, dScreen.sy, [])?.station, "waiting_couch");
+    assert.equal(hitTestWorkshop(dScreen.sx, dScreen.sy - 6, [])?.station, "waiting_couch");
+  }
+  const rsDef = getStationDef("ready_shelf");
+  const rsScreen = gridToScreen(rsDef.gx, rsDef.gy);
+  assert.equal(hitTestWorkshop(rsScreen.sx, rsScreen.sy, [])?.station, "ready_shelf");
+  // Visible Ready Shelf pixels (including left counter tip & border near Desk #7) MUST resolve to ready_shelf
+  for (const [rx, ry] of [[151.9, 120.8], [155.9, 117.1], [155.2, 112.4], [137.5, 124]]) {
+    assert.equal(hitTestWorkshop(rx, ry, [])?.station, "ready_shelf");
+  }
+  assert.equal(hitTestWorkshop(161.8, 119.0, [])?.station, "waiting_couch");
+  assert.equal(hitTestWorkshop(161.8, 113.0, [])?.station, "waiting_couch");
+
+  // Subdivided Office walls stay <= 0.20 tiles and depth-sort cleanly against all desks & Ring-0/1 slots
+  const entities = [
+    ...BOT_HOME_DESKS.map((d) => ({
+      id: `desk:${d.slot}`,
+      gx: d.gx,
+      gy: d.gy,
+      sx: gridToScreen(d.gx - 0.14, d.gy - 0.14).sx,
+      depth: computeHomeDeskDepth(d),
+    })),
+    ...STATIONS.flatMap((st) =>
+      [0, 1].flatMap((ring) =>
+        Array.from({ length: 8 }, (_, slot) => {
+          const p = computeSlotPosition(st.id, slot, ring);
+          return {
+            id: `${st.id}:r${ring}:s${slot}`,
+            gx: p.gx,
+            gy: p.gy,
+            sx: gridToScreen(p.gx, p.gy).sx,
+            depth: p.gx + p.gy,
+          };
+        }),
+      ),
+    ),
+  ];
+  for (const wallSeg of OFFICE_WALLS) {
+    const slices = subdivideOfficeWall(wallSeg);
+    for (const slice of slices) {
+      const segLen = Math.hypot(slice.x2 - slice.x1, slice.y2 - slice.y1);
+      assert.ok(segLen <= 0.20 + 1e-9, `Wall slice length ${segLen} exceeded 0.20`);
+      const mx = (slice.x1 + slice.x2) * 0.5;
+      const my = (slice.y1 + slice.y2) * 0.5;
+      const wallDepth = computeOfficeWallDepth(slice);
+      const isX = Math.abs(slice.x2 - slice.x1) < 0.01;
+      for (const ent of entities) {
+        const wsx = gridToScreen(mx, my).sx;
+        const planeDist = isX ? ent.gx - slice.x1 : ent.gy - slice.y1;
+        // Centerline check (<= 2.2px horizontal, > 0.07 tiles from wall plane)
+        if (Math.abs(wsx - ent.sx) <= 2.2) {
+          if (planeDist > 0.07) {
+            assert.ok(wallDepth < ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort behind ${ent.id} [${ent.depth.toFixed(2)}]`);
+          }
+          if (planeDist < -0.07) {
+            assert.ok(wallDepth > ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort in front of ${ent.id} [${ent.depth.toFixed(2)}]`);
+          }
+        }
+        // Full sprite width check (<= 6.0px horizontal, outside 0.16-tile robot cylinder radius)
+        if (Math.abs(wsx - ent.sx) <= 6.0) {
+          if (planeDist > 0.16) {
+            assert.ok(wallDepth < ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort behind ${ent.id} [${ent.depth.toFixed(2)}]`);
+          }
+          if (planeDist < -0.16) {
+            assert.ok(wallDepth > ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort in front of ${ent.id} [${ent.depth.toFixed(2)}]`);
+          }
+        }
+      }
+    }
+  }
+  // Prototype-safe tier fallback
+  assert.equal(resolveModelAndEffortUi("gemini-4-hydrogen", "", "toString").effectiveEffort, "mid");
 
   // Schedule & Watch Files preset detection
   assert.equal(isCustomScheduleValue(""), false);
@@ -903,7 +1070,7 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
   assert.equal(formatPlainTrigger("event", null, ["a.py", "b.py"]), "On edit (2)");
 
   // Plain Workshop stages & relative time
-  assert.equal(formatPlainStage("idle", "idle"), "Waiting on couch");
+  assert.equal(formatPlainStage("idle", "idle"), "Waiting at desk");
   assert.equal(formatPlainStage("pulling_inbox", "ok"), "Reading task");
   assert.equal(formatPlainStage("worktree", "ok"), "Writing code");
   assert.equal(formatPlainStage("running_tests", "ok"), "Running checks");
@@ -935,7 +1102,7 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
   ]);
   assert.deepEqual(enabledCounts, { all: 1, command: 0, research: 0, build: 1, audit: 0 });
 
-  // Dirty draft guards (bot & repo_config, including manual round-trip cleanliness)
+  // Dirty draft guards (bot & repo_config, including manual/ide round-trip cleanliness)
   const baseBotDraft = {
     createOnly: true,
     name: "ui-designer",
@@ -945,7 +1112,10 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
     llm_backend: "ide",
     llm_endpoint: "",
     model_tier: "tier_2_balanced",
-    model_name: "gemini-4-hydrogen-high",
+    model_name: "",
+    thinking_effort: "",
+    ephemeral: false,
+    skills: "",
     goal: "Improve UI",
     instructions: "",
     trigger_type: "manual",
@@ -957,6 +1127,7 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
     customModelMode: false,
     customCronMode: false,
     customWatchMode: false,
+    showTriggerOptions: false,
     showAdvanced: false,
     departmentTouched: false,
     modelTouched: false,
@@ -966,10 +1137,14 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
   baseBotDraft.initialSignature = serializeBotDraft(baseBotDraft);
   assert.equal(isBotDraftDirty(baseBotDraft), false);
   assert.equal(isBotDraftDirty({ ...baseBotDraft, goal: "Changed goal" }), true);
+  assert.equal(isBotDraftDirty({ ...baseBotDraft, thinking_effort: "xhigh" }), true);
   assert.equal(isBotDraftDirty({ ...baseBotDraft, trigger_type: "manual", cron: "0 * * * *", watch_globs: "src/**" }), false);
 
   const baseRepoDraft = {
     default_mode: "",
+    default_model: "",
+    customDefaultModelMode: false,
+    default_thinking_effort: "",
     min_oracle_score: "0.75",
     test_command: "pytest -q",
     lint_command: "",
@@ -980,29 +1155,801 @@ test("FR-P14: v1.8.1 plain UX helpers, presets, dirty guards, team trigger promp
     decision_enabled: false,
     visual_qa_enabled: false,
     memory_enabled: false,
+    openSections: { defaults: true, checks: false, smart: false },
     showAdvanced: false,
     initialSignature: "",
     confirmDiscardClose: false,
   };
   baseRepoDraft.initialSignature = serializeRepoConfigDraft(baseRepoDraft);
   assert.equal(isRepoConfigDraftDirty(baseRepoDraft), false);
-  assert.equal(isRepoConfigDraftDirty({ ...baseRepoDraft, decision_enabled: true }), true);
+  assert.equal(isRepoConfigDraftDirty({ ...baseRepoDraft, default_model: "gemini-4-neon" }), true);
 
-  // Verify v1.8.1 UI markers & strict DOM security across all TS sources
+  // Verify v1.9.0 Sample A markers, zero visible legacy labels, & zero forbidden APIs
   const appSrc = fs.readFileSync(path.resolve(__dirname, "./src/app.ts"), "utf-8");
   const ctrlSrc = fs.readFileSync(path.resolve(__dirname, "./src/workshop/controller.ts"), "utf-8");
   const cssSrc = fs.readFileSync(path.resolve(__dirname, "./src/styles.css"), "utf-8");
-  assert.match(appSrc, /bcb-tip-btn/);
-  assert.match(appSrc, /bcb-tpl-bar/);
-  assert.match(appSrc, /bcb-adv-toggle/);
-  assert.match(appSrc, /bcb-intel-box/);
-  assert.match(appSrc, /bcb-unsaved-bar/);
-  assert.match(appSrc, /Trigger \$\{DEPARTMENT_LABELS\[activeDept\]\} Team/);
-  assert.match(ctrlSrc, /bcb-workshop-room-guide/);
-  assert.match(ctrlSrc, /\? Rooms/);
-  assert.match(cssSrc, /\.bcb-tip-pop/);
+  const deptSrc = fs.readFileSync(path.resolve(__dirname, "./src/departments.ts"), "utf-8");
+  const geomSrc = fs.readFileSync(path.resolve(__dirname, "./src/workshop/geometry.ts"), "utf-8");
+  assert.match(appSrc, /bcb-metrics-card/);
+  assert.match(appSrc, /bcb-accordion/);
+  assert.match(appSrc, /bcb-effort-bar/);
+  assert.match(appSrc, /bcb-hierarchy-note/);
+  assert.match(appSrc, /test_intelligence/);
+  assert.match(appSrc, /index_memory/);
+  assert.match(cssSrc, /min-width:\s*24px;\s*width:\s*24px;\s*height:\s*24px/);
+  for (const [fName, content] of [["app.ts", appSrc], ["departments.ts", deptSrc], ["controller.ts", ctrlSrc], ["geometry.ts", geomSrc]]) {
+    assert.equal(/"[^"]*(Morning Review|Waiting Couch|Workspace Settings|Open in Fleet|Open Fleet|Bot Fleet|Fleet Exceptions)[^"]*"/.test(content), false, `Legacy visible label left in ${fName}`);
+  }
   for (const rel of ["./src/app.ts", "./src/departments.ts", "./src/workshop/controller.ts", "./src/types.ts"]) {
     const src = fs.readFileSync(path.resolve(__dirname, rel), "utf-8");
     assert.equal(/\binnerHTML\b|\bouterHTML\b|\beval\s*\(|\blocalStorage\b/.test(src), false, `Forbidden API in ${rel}`);
+  }
+});
+
+// Zero-dep Node DOM runtime tests exercising real createWorkshopController + startDashboard
+function installNodeDomShim() {
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    HTMLOptionElement: globalThis.HTMLOptionElement,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    HTMLCanvasElement: globalThis.HTMLCanvasElement,
+    SVGElement: globalThis.SVGElement,
+    Text: globalThis.Text,
+    MutationObserver: globalThis.MutationObserver,
+    CSS: globalThis.CSS,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    addEventListener: globalThis.addEventListener,
+    removeEventListener: globalThis.removeEventListener,
+    dispatchEvent: globalThis.dispatchEvent,
+    devicePixelRatio: globalThis.devicePixelRatio,
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.key = init.key || "";
+      this.bubbles = init.bubbles ?? true;
+      this.defaultPrevented = false;
+      this.propagationStopped = false;
+      this.target = null;
+      this.currentTarget = null;
+    }
+    preventDefault() { this.defaultPrevented = true; }
+    stopPropagation() { this.propagationStopped = true; }
+  }
+
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(newNode, refNode) {
+      if (!refNode) return this.appendChild(newNode);
+      if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
+      newNode.parentNode = this;
+      const idx = this.childNodes.indexOf(refNode);
+      if (idx === -1) this.childNodes.push(newNode);
+      else this.childNodes.splice(idx, 0, newNode);
+      return newNode;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+    replaceChildren(...nodes) {
+      for (const c of [...this.childNodes]) this.removeChild(c);
+      for (const n of nodes) this.appendChild(typeof n === "string" ? doc.createTextNode(n) : n);
+    }
+    replaceWith(...nodes) {
+      const p = this.parentNode;
+      if (!p) return;
+      const idx = p.childNodes.indexOf(this);
+      p.childNodes.splice(idx, 1);
+      this.parentNode = null;
+      let cursor = idx;
+      for (const n of nodes) {
+        const node = typeof n === "string" ? doc.createTextNode(n) : n;
+        if (node.parentNode) node.parentNode.removeChild(node);
+        node.parentNode = p;
+        p.childNodes.splice(cursor++, 0, node);
+      }
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.nodeType === 3) return this.data;
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      for (const c of [...this.childNodes]) this.removeChild(c);
+      if (v !== null && v !== undefined && String(v) !== "") {
+        this.appendChild(doc.createTextNode(String(v)));
+      }
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(data) {
+      super(3, "#text");
+      this.data = String(data);
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, String(tagName).toUpperCase());
+      this.tagName = String(tagName).toUpperCase();
+      this._attrs = new Map();
+      this._listeners = new Map();
+      this.style = {
+        setProperty: (k, v) => { this.style[k] = v; },
+        getPropertyValue: (k) => this.style[k] || "",
+      };
+      const clsSet = new Set();
+      this.classList = {
+        add: (...names) => { for (const n of names) if (n) clsSet.add(n); },
+        remove: (...names) => { for (const n of names) clsSet.delete(n); },
+        contains: (n) => clsSet.has(n),
+        toggle: (n, force) => {
+          const on = force === undefined ? !clsSet.has(n) : Boolean(force);
+          if (on) clsSet.add(n); else clsSet.delete(n);
+          return on;
+        },
+        _set: clsSet,
+      };
+      this.dataset = new Proxy({}, {
+        set: (t, prop, val) => {
+          const kebab = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          this._attrs.set(kebab, String(val));
+          t[prop] = String(val);
+          return true;
+        },
+        get: (t, prop) => t[prop],
+        deleteProperty: (t, prop) => {
+          const kebab = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          this._attrs.delete(kebab);
+          delete t[prop];
+          return true;
+        },
+      });
+    }
+    get id() { return this._attrs.get("id") || ""; }
+    set id(v) { this._attrs.set("id", String(v)); }
+    get className() { return Array.from(this.classList._set).join(" "); }
+    set className(v) {
+      this.classList._set.clear();
+      for (const tok of String(v || "").split(/\s+/)) if (tok) this.classList._set.add(tok);
+    }
+    get title() { return this._attrs.get("title") || ""; }
+    set title(v) { this._attrs.set("title", String(v)); }
+    get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+    get childElementCount() { return this.children.length; }
+    setAttribute(k, v) {
+      const key = String(k).toLowerCase();
+      this._attrs.set(key, String(v));
+      if (key.startsWith("data-")) {
+        const camel = key.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    }
+    getAttribute(k) {
+      const key = String(k).toLowerCase();
+      return this._attrs.has(key) ? this._attrs.get(key) : null;
+    }
+    hasAttribute(k) { return this._attrs.has(String(k).toLowerCase()); }
+    removeAttribute(k) { this._attrs.delete(String(k).toLowerCase()); }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (arr) this._listeners.set(type, arr.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) ev.target = this;
+      let cur = this;
+      while (cur) {
+        ev.currentTarget = cur;
+        const arr = cur._listeners?.get(ev.type) || [];
+        for (const fn of [...arr]) fn.call(cur, ev);
+        if (ev.propagationStopped || !ev.bubbles) break;
+        cur = cur.parentNode;
+      }
+      return !ev.defaultPrevented;
+    }
+    _matchesPart(sel) {
+      const s = sel.trim();
+      if (!s) return false;
+      const parts = s.match(/(?:^[a-zA-Z0-9_-]+)|(?:\.[a-zA-Z0-9_-]+)|(?:#[a-zA-Z0-9_-]+)|(?:\[[^\]]+\])/g);
+      if (!parts || parts.join("") !== s) return false;
+      for (const tok of parts) {
+        if (tok.startsWith(".")) {
+          if (!this.classList.contains(tok.slice(1))) return false;
+        } else if (tok.startsWith("#")) {
+          if (this.id !== tok.slice(1)) return false;
+        } else if (tok.startsWith("[")) {
+          const eqIdx = tok.indexOf("=");
+          if (eqIdx === -1) {
+            if (!this.hasAttribute(tok.slice(1, -1))) return false;
+          } else {
+            const attr = tok.slice(1, eqIdx).trim();
+            const val = tok.slice(eqIdx + 1, -1).trim().replace(/^["']|["']$/g, "");
+            if (this.getAttribute(attr) !== val) return false;
+          }
+        } else if (this.tagName !== tok.toUpperCase()) {
+          return false;
+        }
+      }
+      return true;
+    }
+    closest(selector) {
+      const choices = selector.split(",");
+      let cur = this;
+      while (cur) {
+        if (cur instanceof FakeElement && choices.some((c) => cur._matchesPart(c))) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const choices = selector.split(",");
+      const out = [];
+      const matchesChain = (node, parts) => {
+        if (!node._matchesPart(parts[parts.length - 1])) return false;
+        let cur = node.parentNode;
+        for (let idx = parts.length - 2; idx >= 0; idx--) {
+          while (cur && (!(cur instanceof FakeElement) || !cur._matchesPart(parts[idx]))) {
+            cur = cur.parentNode;
+          }
+          if (!cur) return false;
+          cur = cur.parentNode;
+        }
+        return true;
+      };
+      const walk = (node) => {
+        for (const c of node.childNodes) {
+          if (c instanceof FakeElement) {
+            for (const ch of choices) {
+              const trimmed = ch.trim();
+              if (!trimmed) continue;
+              const chain = [];
+              let curTok = "";
+              let inBracket = false;
+              for (const char of trimmed) {
+                if (char === "[") inBracket = true;
+                else if (char === "]") inBracket = false;
+                if (!inBracket && /\s/.test(char)) {
+                  if (curTok) { chain.push(curTok); curTok = ""; }
+                } else {
+                  curTok += char;
+                }
+              }
+              if (curTok) chain.push(curTok);
+              if (chain.length > 0 && matchesChain(c, chain)) {
+                out.push(c);
+                break;
+              }
+            }
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+    focus() { doc.activeElement = this; }
+    blur() { if (doc.activeElement === this) doc.activeElement = null; }
+    scrollIntoView() {}
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent(new FakeEvent("click"));
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540 }; }
+  }
+
+  class FakeHTMLElement extends FakeElement {}
+  class FakeSVGElement extends FakeElement {}
+  class FakeButtonElement extends FakeHTMLElement {
+    constructor() { super("button"); this.type = "button"; this.disabled = false; }
+  }
+  class FakeInputElement extends FakeHTMLElement {
+    constructor() { super("input"); this.type = "text"; this.value = ""; this.checked = false; this.disabled = false; this.placeholder = ""; this.selectionStart = 0; this.selectionEnd = 0; }
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+    click() {
+      if (this.disabled) return;
+      if (this.type === "checkbox") {
+        this.checked = !this.checked;
+        this.dispatchEvent(new FakeEvent("change"));
+      }
+      super.click();
+    }
+  }
+  class FakeSelectElement extends FakeHTMLElement {
+    constructor() { super("select"); this._value = ""; this.disabled = false; }
+    get value() {
+      if (this._value) return this._value;
+      const firstOpt = this.children.find((c) => c instanceof FakeOptionElement);
+      return firstOpt ? firstOpt.value : "";
+    }
+    set value(v) { this._value = String(v); }
+  }
+  class FakeOptionElement extends FakeHTMLElement {
+    constructor() { super("option"); this._val = undefined; }
+    get value() { return this._val !== undefined ? this._val : this.textContent; }
+    set value(v) { this._val = String(v); }
+  }
+  class FakeTextAreaElement extends FakeHTMLElement {
+    constructor() { super("textarea"); this.value = ""; this.disabled = false; this.placeholder = ""; this.selectionStart = 0; this.selectionEnd = 0; }
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  }
+  class FakeCanvasElement extends FakeHTMLElement {
+    constructor() { super("canvas"); this.width = 960; this.height = 540; }
+    getContext() {
+      const grad = { addColorStop() {} };
+      return new Proxy({}, {
+        get: (_t, p) => {
+          if (p === "measureText") return (txt) => ({ width: String(txt || "").length * 7 });
+          if (p === "createLinearGradient" || p === "createRadialGradient") return () => grad;
+          return () => {};
+        },
+        set: () => true,
+      });
+    }
+  }
+
+  const docListeners = new Map();
+  const docEl = new FakeHTMLElement("html");
+  const headEl = new FakeHTMLElement("head");
+  const bodyEl = new FakeHTMLElement("body");
+  docEl.appendChild(headEl);
+  docEl.appendChild(bodyEl);
+  const doc = {
+    documentElement: docEl,
+    head: headEl,
+    body: bodyEl,
+    hidden: false,
+    activeElement: null,
+    createTextNode: (t) => new FakeText(t),
+    createElement: (tag) => {
+      const low = String(tag).toLowerCase();
+      if (low === "button") return new FakeButtonElement();
+      if (low === "input") return new FakeInputElement();
+      if (low === "select") return new FakeSelectElement();
+      if (low === "option") return new FakeOptionElement();
+      if (low === "textarea") return new FakeTextAreaElement();
+      if (low === "canvas") return new FakeCanvasElement();
+      return new FakeHTMLElement(low);
+    },
+    createElementNS: (_ns, tag) => new FakeSVGElement(tag),
+    getElementById: (id) => docEl.querySelector(`#${id}`),
+    querySelector: (sel) => docEl.querySelector(sel),
+    querySelectorAll: (sel) => docEl.querySelectorAll(sel),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = docListeners.get(type);
+      if (arr) docListeners.set(type, arr.filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      if (!ev.target) ev.target = docEl;
+      for (const fn of [...(docListeners.get(ev.type) || [])]) fn(ev);
+    },
+  };
+
+  globalThis.Node = FakeNode;
+  globalThis.Element = FakeElement;
+  globalThis.HTMLElement = FakeHTMLElement;
+  globalThis.HTMLButtonElement = FakeButtonElement;
+  globalThis.HTMLInputElement = FakeInputElement;
+  globalThis.HTMLSelectElement = FakeSelectElement;
+  globalThis.HTMLOptionElement = FakeOptionElement;
+  globalThis.HTMLTextAreaElement = FakeTextAreaElement;
+  globalThis.HTMLCanvasElement = FakeCanvasElement;
+  globalThis.SVGElement = FakeSVGElement;
+  globalThis.Text = FakeText;
+  globalThis.document = doc;
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.CSS = { escape: (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "\\$&") };
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.cancelAnimationFrame = () => {};
+  const winListeners = new Map();
+  globalThis.addEventListener = (type, fn) => {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  };
+  globalThis.removeEventListener = (type, fn) => {
+    const arr = winListeners.get(type);
+    if (arr) winListeners.set(type, arr.filter((f) => f !== fn));
+  };
+  globalThis.dispatchEvent = (ev) => {
+    for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
+    return true;
+  };
+  globalThis.devicePixelRatio = 1;
+  Object.defineProperty(globalThis, "window", { value: globalThis, configurable: true, writable: true });
+
+  return {
+    doc,
+    FakeEvent,
+    restore() {
+      for (const [k, v] of Object.entries(prevGlobals)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+    },
+  };
+}
+
+let tsHookRegistered = false;
+function ensureTsLoaderHooks() {
+  if (tsHookRegistered) return;
+  tsHookRegistered = true;
+  const uiSrcRoot = fileURLToPath(new URL("./src/", import.meta.url));
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.endsWith(".css")) {
+        return { shortCircuit: true, url: "bcb-css://empty" };
+      }
+      if (
+        context.parentURL?.startsWith("file://" + uiSrcRoot) &&
+        specifier.startsWith(".") &&
+        !/\.(ts|js|mjs|css)$/.test(specifier)
+      ) {
+        const candUrl = new URL(specifier + ".ts", context.parentURL);
+        if (fs.existsSync(candUrl)) {
+          return { shortCircuit: true, url: candUrl.href };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.startsWith("bcb-css://")) {
+        return { shortCircuit: true, format: "module", source: "export default {};" };
+      }
+      return nextLoad(url, context);
+    },
+  });
+}
+
+test("FR-P14 runtime DOM: createWorkshopController + startDashboard Sample A interactions", async () => {
+  ensureTsLoaderHooks();
+  const shim = installNodeDomShim();
+  const { createWorkshopController } = await import("./src/workshop/controller.ts");
+  const { startDashboard } = await import("./src/app.ts");
+  try {
+    const root = shim.doc.createElement("div");
+    root.id = "bcb-test-dashboard";
+    shim.doc.body.appendChild(root);
+
+    let reviewClicks = 0;
+    let fleetClicks = 0;
+    const ctrl = createWorkshopController({
+      initialTheme: "dark",
+      initialWorkshopTheme: "studio",
+      onOpenMorningReview: () => { reviewClicks += 1; },
+      onOpenFleet: () => { fleetClicks += 1; },
+      onAddBotInFleet: () => {},
+    });
+    ctrl.syncSnapshot({
+      bots: [
+        { bot_key: "r::auditor", name: "logic-auditor", role: "security_hunter", enabled: true, status: "ok", stage: "idle", runs_today: 1, last_run_at: null },
+      ],
+      proposals: [],
+      exceptions: [],
+    });
+    ctrl.setVisible(true);
+    const openReviewBtn = ctrl.element.querySelector('[data-focus-key="workshop:open-review"]');
+    const openFleetBtn = ctrl.element.querySelector('[data-focus-key="workshop:open-fleet"]');
+    assert.ok(openReviewBtn && openFleetBtn);
+    assert.equal(openReviewBtn.textContent, "For Review");
+    assert.equal(openFleetBtn.textContent, "Open in Bots-Profile");
+    openReviewBtn.click();
+    openFleetBtn.click();
+    assert.equal(reviewClicks, 1);
+    assert.equal(fleetClicks, 1);
+    assert.equal(/\b(Morning Review|Waiting Couch|Open in Fleet)\b/.test(ctrl.element.textContent), false);
+    assert.ok(true);
+
+    const toolCalls = [];
+    const baseState = {
+      repo_path: "/tmp/repo-main",
+      proposals: [
+        {
+          proposal_id: "prop-1",
+          bot_name: "builder",
+          role: "bug_hunter",
+          q_score: 0.91,
+          s_test: 1,
+          rebase_status: "CLEAN",
+          merge_ready: true,
+          integrity_error: null,
+          files_touched: ["src/app.py"],
+          blast_radius_loc: 8,
+          summary: "Fix edge case",
+          patch_diff: "+ok",
+          branch_name: "bcb/prop-1",
+          created_at: "2026-12-12T10:00:00Z",
+        },
+      ],
+      exceptions: [],
+      bots: [
+        {
+          bot_key: "/tmp/repo-main::builder",
+          name: "builder",
+          role: "custom",
+          department: "build",
+          mode: "semi",
+          llm_backend: "ide",
+          model_name: "gemini-4-hydrogen",
+          thinking_effort: "max",
+          enabled: true,
+          status: "idle",
+          stage: "idle",
+          runs_today: 2,
+          last_run_at: null,
+        },
+      ],
+      repo_config: {
+        default_mode: "semi",
+        default_model: null,
+        default_thinking_effort: null,
+        min_oracle_score: 0.75,
+        test_command: ["pytest", "-q"],
+        lint_command: [],
+        model_tier_map: {},
+      },
+      intelligence_config: {
+        decision_enabled: false,
+        decision_model: "gemini-decision-1",
+        decision_api_key_detected: true,
+        visual_qa_enabled: false,
+        memory_enabled: true,
+        memory_model: "gemini-embedding-2",
+        memory_dimensions: 768,
+        memory_api_key_detected: true,
+        api_key_detected: true,
+        detected_env_var: "GEMINI_API_KEY",
+      },
+      workspaces: [
+        { repo_path: "/tmp/repo-main", name: "repo-main", source: "active", has_bots: true },
+        { repo_path: "/tmp/missing-repo", name: "missing-repo", source: "recent", has_bots: false },
+      ],
+      ui_state: { selected_repo: "/tmp/repo-main", active_tab: "workshop", expanded_id: null, filter_role: "all", workshop_theme: "studio" },
+    };
+
+    const fakeApp = {
+      async connect() {},
+      getHostContext() { return { theme: "dark" }; },
+      getHostCapabilities() { return { message: { text: {} }, updateModelContext: { text: {} } }; },
+      async callServerTool({ name, arguments: args }) {
+        toolCalls.push({ name, args });
+        if (name === "app_get_dashboard_state") {
+          if (args.repo_path === "/tmp/missing-repo") {
+            return {
+              isError: false,
+              structuredContent: {
+                ...baseState,
+                repo_path: "/tmp/missing-repo",
+                bots: [],
+                proposals: [],
+                exceptions: [{ kind: "source_unavailable", source: "/tmp/missing-repo", detail: "Path does not exist." }],
+              },
+            };
+          }
+          return { isError: false, structuredContent: baseState };
+        }
+        if (name === "app_preview_action") {
+          if (args.action === "test_intelligence") {
+            return {
+              isError: false,
+              structuredContent: {
+                approval_id: "appr-test",
+                action: "test_intelligence",
+                probe: { ok: true, detail: "Decisions: connected (HTTP 200) · Embeddings: connected (768d OK)" },
+                preview: { merge_ready: true, rebase_status: "CLEAN", dry_run_ok: true, detail: "Decisions: connected (HTTP 200)" },
+              },
+            };
+          }
+          return {
+            isError: false,
+            structuredContent: {
+              approval_id: "appr-1",
+              expires_at: new Date(Date.now() + 300_000).toISOString(),
+              action: args.action,
+              proposal_id: "",
+              preview: { merge_ready: true, rebase_status: "CLEAN", dry_run_ok: true, detail: "Preview ready" },
+            },
+          };
+        }
+        if (name === "app_confirm_action") {
+          return { isError: false, structuredContent: { outcome: "ok", action: "index_memory", detail: "Indexed 12 chunks" } };
+        }
+        if (name === "app_save_ui_state") {
+          return { isError: false, structuredContent: { saved: true } };
+        }
+        return { isError: false, structuredContent: {} };
+      },
+      async sendMessage() { return { isError: false }; },
+      async updateModelContext() {},
+    };
+
+    await startDashboard(root, { app: fakeApp });
+
+    // 1. Workshop is default active tab + Sample A order
+    const tabButtons = root.querySelectorAll('[role="tab"]');
+    assert.deepEqual(tabButtons.map((b) => b.dataset.tab), ["workshop", "morning_review", "fleet", "history"]);
+    assert.equal(root.querySelector('[data-tab="workshop"]')?.getAttribute("aria-selected"), "true");
+    assert.equal(/\b(Morning Review|Waiting Couch|Workspace Settings|Open Fleet|Bot Fleet|Fleet Exceptions)\b/.test(root.textContent), false);
+    ctrl.dispose();
+
+    // 2. Collapsible Executive Metrics
+    const kpiToggle = root.querySelector('[data-focus-key="kpi:toggle"]');
+    assert.ok(kpiToggle);
+    kpiToggle.click();
+    assert.ok(root.querySelector(".bcb-metrics-bar")?.textContent.includes("For Review: 1"));
+    root.querySelector('[data-focus-key="kpi:toggle"]')?.click();
+    assert.ok(root.querySelector(".bcb-kpi-grid"));
+
+    // 3. Roving ArrowRight moves from Workshop -> For Review (housing All roles filter)
+    const tablist = root.querySelector('[role="tablist"]');
+    assert.ok(tablist);
+    tablist.dispatchEvent(new shim.FakeEvent("keydown", { key: "ArrowRight" }));
+    assert.equal(root.querySelector('[data-tab="morning_review"]')?.getAttribute("aria-selected"), "true");
+    assert.ok(root.querySelector('[data-focus-key="review:role-filter"]'));
+
+    // 4. Global ? Guide <-> Settings mutual exclusion across tabs
+    root.querySelector('[data-focus-key="header:guide"]')?.click();
+    assert.match(root.textContent, /Better Call Bot Guide/);
+    root.querySelector('[data-focus-key="header:settings"]')?.click();
+    assert.equal(root.textContent.includes("Better Call Bot Guide"), false);
+    assert.ok(root.querySelector(".bcb-hierarchy-note"));
+
+    // Custom / Local model input in Settings 1. Defaults immediately updates effective effort ceiling bar
+    root.querySelector('[data-focus-key="drawer:def-effort:max"]')?.click();
+    const defModelSel = root.querySelector('[data-focus-key="drawer:default_model:select"]');
+    assert.ok(defModelSel);
+    defModelSel.value = "__custom__";
+    defModelSel.dispatchEvent(new shim.FakeEvent("change"));
+    const defModelCustomInp = root.querySelector('[data-focus-key="drawer:default_model:custom"]');
+    assert.ok(defModelCustomInp, "Selecting Custom / Local model... in Settings must reveal custom input");
+    defModelCustomInp.value = "gemini-4-argon";
+    defModelCustomInp.dispatchEvent(new shim.FakeEvent("input"));
+    assert.match(root.textContent, /Gemini 4 Argon ceiling: High/, "Custom Default AI Model input must immediately refresh Thinking Effort ceiling");
+    root.querySelector('[data-focus-key="drawer:default_model:select"]').value = "";
+    root.querySelector('[data-focus-key="drawer:default_model:select"]')?.dispatchEvent(new shim.FakeEvent("change"));
+    root.querySelector('[data-focus-key="drawer:def-effort:default"]')?.click();
+
+    // Expand 3. Smart Features & run Test Connection + Index Memory
+    root.querySelector('[data-focus-key="drawer:sec-smart"]')?.click();
+    root.querySelector('[data-focus-key="drawer:intel-test"]')?.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(toolCalls.some((c) => c.name === "app_preview_action" && c.args.action === "test_intelligence"));
+    assert.match(root.textContent, /Decisions: connected/);
+
+    root.querySelector('[data-focus-key="drawer:intel-index"]')?.click();
+    await new Promise((r) => setTimeout(r, 15));
+    const idxDialog = root.querySelector('[role="alertdialog"]');
+    assert.ok(idxDialog);
+    assert.equal(idxDialog.textContent.includes("(rebase:"), false, "index_memory confirm bar must not show rebase status");
+    root.querySelector("#bcb-confirm-submit")?.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(toolCalls.some((c) => c.name === "app_confirm_action"));
+
+    // 5. Dirty-drawer guard on switchTab & Escape, clearing on edit, + Discard Changes
+    root.querySelector('[data-focus-key="drawer:intel-decision"]')?.click();
+    root.querySelector('[data-tab="fleet"]')?.click();
+    assert.ok(root.querySelector(".bcb-unsaved-bar"), "Dirty Settings must block switchTab with inline confirmation");
+    // Open 2. Verification & Checks and edit Test Command to dismiss .bcb-unsaved-bar cleanly
+    root.querySelector('[data-focus-key="drawer:sec-checks"]')?.click();
+    const testCmdInp = root.querySelector('[data-focus-key="drawer:Test Command"]');
+    assert.ok(testCmdInp, "Settings -> Test Command input must exist when section 2 is expanded");
+    testCmdInp.value = "pytest -q -x";
+    testCmdInp.dispatchEvent(new shim.FakeEvent("input"));
+    assert.equal(root.querySelector(".bcb-unsaved-bar"), null, "Editing Settings input must dismiss .bcb-unsaved-bar");
+    root.querySelector('[data-tab="fleet"]')?.click();
+    assert.ok(root.querySelector(".bcb-unsaved-bar"));
+    root.querySelector('[data-focus-key="drawer:close-keep"]')?.click();
+    shim.doc.dispatchEvent(new shim.FakeEvent("keydown", { key: "Escape" }));
+    assert.ok(root.querySelector(".bcb-unsaved-bar"), "Escape with dirty draft must prompt Discard Changes");
+    root.querySelector('[data-focus-key="drawer:close-discard"]')?.click();
+    assert.equal(root.querySelector(".bcb-drawer"), null);
+
+    // 6. Bots-Profile + clamped effort display + auto+read-only validation + endpoint clear on IDE
+    root.querySelector('[data-tab="fleet"]')?.click();
+    assert.match(root.textContent, /XHigh \(32k\) \(Auto-routed\)/);
+    root.querySelector('[data-focus-key="fleet:add-bot"]')?.click();
+    const nameInp = root.querySelector('[data-focus-key="drawer:Name"]');
+    assert.ok(nameInp);
+    nameInp.value = "bad-auditor";
+    nameInp.dispatchEvent(new shim.FakeEvent("input"));
+    const deptSel = root.querySelector('[data-focus-key="drawer:Department"]');
+    deptSel.value = "audit";
+    deptSel.dispatchEvent(new shim.FakeEvent("change"));
+    const modeSel = root.querySelector('[data-focus-key="drawer:Mode"]');
+    modeSel.value = "auto";
+    modeSel.dispatchEvent(new shim.FakeEvent("change"));
+    // auto + audit switches backend to local_http; switching back to ide clears endpoint
+    const epInp = root.querySelector('[data-focus-key="drawer:LLM Endpoint"]');
+    assert.ok(epInp, "auto + audit must switch backend to local_http and expose LLM Endpoint");
+    epInp.value = "http://127.0.0.1:11434/v1/chat/completions";
+    epInp.dispatchEvent(new shim.FakeEvent("input"));
+    const prevPreviewCalls = toolCalls.filter((c) => c.name === "app_preview_action").length;
+    const previewBtn = root.querySelectorAll(".bcb-drawer button").find((b) => b.textContent === "Preview Changes");
+    previewBtn?.click();
+    assert.equal(toolCalls.filter((c) => c.name === "app_preview_action").length, prevPreviewCalls, "Client must block auto + audit submit");
+    assert.match(root.textContent, /Invalid Auto Mode for Read-Only Bot/);
+    const modeSel2 = root.querySelector('[data-focus-key="drawer:Mode"]');
+    modeSel2.value = "semi";
+    modeSel2.dispatchEvent(new shim.FakeEvent("change"));
+    const backendSel = root.querySelector('[data-focus-key="drawer:LLM Backend"]');
+    backendSel.value = "ide";
+    backendSel.dispatchEvent(new shim.FakeEvent("change"));
+    assert.equal(root.querySelector('[data-focus-key="drawer:LLM Endpoint"]'), null, "Switching to ide hides & clears endpoint");
+
+    // Custom / Local model input in + Create New Bot immediately refreshes caption & clamping bar
+    root.querySelector('[data-focus-key="drawer:bot-effort:max"]')?.click();
+    const botModelSel = root.querySelector('[data-focus-key="drawer:bot-model:select"]');
+    assert.ok(botModelSel);
+    botModelSel.value = "__custom__";
+    botModelSel.dispatchEvent(new shim.FakeEvent("change"));
+    const botModelCustomInp = root.querySelector('[data-focus-key="drawer:bot-model:custom"]');
+    assert.ok(botModelCustomInp, "Selecting Custom / Local model... in Bot drawer must reveal custom input");
+    botModelCustomInp.value = "gemini-4-argon";
+    botModelCustomInp.dispatchEvent(new shim.FakeEvent("input"));
+    assert.match(root.textContent, /Explicit Bot-Profile choice \(Gemini 4 Argon\)\./);
+    assert.match(root.textContent, /Gemini 4 Argon ceiling: High/, "Custom Bot AI Model input must immediately refresh Thinking Effort ceiling");
+
+    root.querySelector('[data-focus-key="drawer:close"]')?.click();
+    root.querySelector('[data-focus-key="drawer:close-discard"]')?.click();
+
+    // 7. switchWorkspace to missing repo reloads prior working repo cleanly
+    const repoSel = root.querySelector('[data-focus-key="header:repo-switcher"]');
+    assert.ok(repoSel);
+    repoSel.value = "/tmp/missing-repo";
+    repoSel.dispatchEvent(new shim.FakeEvent("change"));
+    await new Promise((r) => setTimeout(r, 40));
+    const getLoads = toolCalls.filter((c) => c.name === "app_get_dashboard_state").map((c) => c.args.repo_path);
+    assert.ok(getLoads.includes("/tmp/missing-repo"));
+    assert.equal(getLoads.at(-1), "/tmp/repo-main", "Failed switchWorkspace must reload prevSelected");
+  } finally {
+    globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
+    await new Promise((r) => setTimeout(r, 25));
+    shim.restore();
   }
 });

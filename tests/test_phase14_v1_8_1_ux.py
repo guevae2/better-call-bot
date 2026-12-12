@@ -131,9 +131,12 @@ def test_p14_intelligence_ui_toggles_env_detection_and_contracts(
 
     # Default state: disabled & key not detected
     monkeypatch.delenv("BCB_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     state_off = mcp_server.app_get_dashboard_state(repo_path=str(repo), run_conflict_tagger=False)
     assert set(state_off["repo_config"].keys()) == {
         "default_mode",
+        "default_model",
+        "default_thinking_effort",
         "min_oracle_score",
         "test_command",
         "lint_command",
@@ -203,17 +206,17 @@ def test_p14_intelligence_ui_toggles_env_detection_and_contracts(
 def test_p14_version_1_8_1_parity_bundle_mcp_lock_and_skills(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Exact 1.8.1 parity, <= 480 KiB UI bundle, 7 MCP tools, 5 ui_state keys, and clean SKILL.md prose."""
-    assert __version__ == "1.8.1"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.1"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.1"
+    """Exact 1.9.0 parity, <= 480 KiB UI bundle, 7 MCP tools, 5 ui_state keys, and clean SKILL.md prose."""
+    assert __version__ == "1.9.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.9.0"
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
 
     assert STATIC_DASHBOARD.is_file()
     assert len(STATIC_DASHBOARD.read_bytes()) <= 491_520

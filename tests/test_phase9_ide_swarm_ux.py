@@ -104,7 +104,7 @@ def test_p9_plugin_bcb_wrapper_symlink_and_v1_5_0_parity(
         check=False,
     )
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "bcb 1.8.1"
+    assert proc.stdout.strip() == "bcb 1.9.0"
 
     linked_plugin = tmp_path / "linked-plugin"
     linked_plugin.symlink_to(PLUGIN_DIR)
@@ -117,7 +117,7 @@ def test_p9_plugin_bcb_wrapper_symlink_and_v1_5_0_parity(
         check=False,
     )
     assert linked_proc.returncode == 0
-    assert linked_proc.stdout.strip() == "bcb 1.8.1"
+    assert linked_proc.stdout.strip() == "bcb 1.9.0"
 
     spec_text = (REPO_ROOT / "docs" / "specs" / "PHASE_9_V1_5_IDE_SWARM_UX_SPEC.md").read_text(encoding="utf-8")
     validate_markdown_note(spec_text, field_name="phase9_spec")
@@ -129,16 +129,16 @@ def test_p9_plugin_bcb_wrapper_symlink_and_v1_5_0_parity(
     assert "bcb worktree" in skill_text
     assert "bcb submit" in skill_text
 
-    assert __version__ == "1.8.1"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.1"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.1"
+    assert __version__ == "1.9.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.9.0"
     assert STATIC_DASHBOARD.stat().st_size <= 491_520
 
     with pytest.raises(SystemExit):
         cli.main(["--version"])
-    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
 
 
 # --- FR-P9-02 & FR-P9-13: Stage Notes, 300s Freshness, Init Auto-Detect ---

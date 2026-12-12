@@ -1,4 +1,4 @@
-import { STATIONS, getPropDrawCoords, gridToScreen } from "./geometry.ts";
+import { BOT_HOME_DESKS, STATIONS, getPropDrawCoords, gridToScreen } from "./geometry.ts";
 import type { HitTarget, StationDef, WorkshopWorkerState } from "./types.ts";
 
 export function hitTestWorkshop(
@@ -33,12 +33,51 @@ export function hitTestWorkshop(
     }
   }
 
-  // 2. Check clickable stations (explicitly excluding stuck_alarm where clickable === false).
-  const clickableStations = stations
-    .filter((st) => st.clickable && st.id !== "stuck_alarm")
-    .sort((a, b) => b.gx + b.gy - (a.gx + a.gy));
+  // 2. Check clickable stations + 2x4 Bot Desks unified in descending isometric depth order
+  // so foreground props (e.g. Ready Shelf) win on any overlapping border pixels cleanly.
+  const clickableStations = stations.filter((st) => st.clickable && st.id !== "stuck_alarm");
+  const waitingDef = clickableStations.find((st) => st.id === "waiting_couch");
+  const waitingMat = waitingDef ? gridToScreen(waitingDef.gx, waitingDef.gy) : null;
 
-  for (const st of clickableStations) {
+  type HitCandidate =
+    | { kind: "station"; depth: number; st: StationDef }
+    | { kind: "desk"; depth: number; desk: (typeof BOT_HOME_DESKS)[number] };
+
+  const candidates: HitCandidate[] = clickableStations.map((st) => ({
+    kind: "station",
+    depth: st.gx + st.gy,
+    st,
+  }));
+  if (waitingDef) {
+    for (const desk of BOT_HOME_DESKS) {
+      candidates.push({ kind: "desk", depth: desk.gx + desk.gy, desk });
+    }
+  }
+  candidates.sort((a, b) => b.depth - a.depth);
+
+  for (const cand of candidates) {
+    if (cand.kind === "desk") {
+      if (!waitingMat) continue;
+      const dp = gridToScreen(cand.desk.gx, cand.desk.gy);
+      const drawDp = gridToScreen(cand.desk.gx - 0.14, cand.desk.gy - 0.14);
+      const hitsDeskProp =
+        sx >= drawDp.sx - 10 &&
+        sx <= drawDp.sx + 10 &&
+        sy >= drawDp.sy - 13 &&
+        sy <= drawDp.sy + 5;
+      const hitsDeskPad = Math.hypot((sx - dp.sx) / 8, (sy - dp.sy) / 5.5) <= 1.0;
+      if (hitsDeskProp || hitsDeskPad) {
+        return {
+          kind: "station",
+          station: "waiting_couch",
+          sx: waitingMat.sx,
+          sy: waitingMat.sy,
+        };
+      }
+      continue;
+    }
+
+    const st = cand.st;
     const matPos = gridToScreen(st.gx, st.gy);
     const drawCoords = getPropDrawCoords(st);
     const propPos = gridToScreen(drawCoords.gx, drawCoords.gy);

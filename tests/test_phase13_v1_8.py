@@ -42,6 +42,11 @@ def test_p13_complete_settles_readonly_and_terminal_complete_phase(
     repo = tmp_path / "p13-settle"
     _init_git_repo(repo)
     assert cli.main(["init", "--repo", str(repo)]) == 0
+    (repo / ".bots" / "project-manager.md").write_text(
+        "---\nname: project-manager\nrole: custom\ndepartment: command\nmode: semi\nenabled: true\nversion: '1.1.0'\n"
+        "model_tier: tier_2_balanced\nllm_backend: ide\ngoal: Coordinate sprint.\nallowed_tools: [read_file]\n---\nCoordinate sprint.\n",
+        encoding="utf-8",
+    )
     capsys.readouterr()
 
     # Run a multi-bot sprint: project-manager -> researcher -> planner -> builder -> auditor -> tester -> builder
@@ -141,6 +146,11 @@ def test_p13_sprint_v2_migration_fanout_and_checkin(
     repo = tmp_path / "p13-squad"
     _init_git_repo(repo)
     assert cli.main(["init", "--repo", str(repo)]) == 0
+    (repo / ".bots" / "project-manager.md").write_text(
+        "---\nname: project-manager\nrole: custom\ndepartment: command\nmode: semi\nenabled: true\nversion: '1.1.0'\n"
+        "model_tier: tier_2_balanced\nllm_backend: ide\ngoal: Coordinate sprint.\nallowed_tools: [read_file]\n---\nCoordinate sprint.\n",
+        encoding="utf-8",
+    )
     capsys.readouterr()
 
     # 1. Seed a legacy v1 sprint.json and verify load_sprint_state upgrades seamlessly to v2
@@ -267,20 +277,27 @@ def test_p13_default_model_delegation_and_bot_create(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """FR-P13-08 & FR-P13-10: Neon High for PM/Planner/Tester, Hydrogen High default for rest & Bot Factory."""
-    assert spec.default_model_for_bot("project-manager") == "gemini-4-neon-high"
-    assert spec.default_model_for_bot("planner") == "gemini-4-neon-high"
-    assert spec.default_model_for_bot("tester") == "gemini-4-neon-high"
-    assert spec.default_model_for_bot("game-tester") == "gemini-4-neon-high"
-    assert spec.default_model_for_bot("builder") == "gemini-4-hydrogen-high"
-    assert spec.default_model_for_bot("ui-designer") == "gemini-4-hydrogen-high"
-    assert spec.default_model_for_bot("logic-auditor") == "gemini-4-hydrogen-high"
+    assert spec.default_model_for_bot("project-manager") == "gemini-4-neon"
+    assert spec.default_model_for_bot("planner") == "gemini-4-neon"
+    assert spec.default_model_for_bot("tester") == "gemini-4-neon"
+    assert spec.default_model_for_bot("game-tester") == "gemini-4-neon"
+    assert spec.default_model_for_bot("builder") == "gemini-4-hydrogen"
+    assert spec.default_model_for_bot("ui-designer") == "gemini-4-hydrogen"
+    assert spec.default_model_for_bot("logic-auditor") == "gemini-4-hydrogen"
+    assert spec.default_thinking_effort_for_bot("project-manager") == "high"
+    assert spec.default_thinking_effort_for_bot("builder") == "high"
 
     repo = tmp_path / "p13-factory"
     _init_git_repo(repo)
     assert cli.main(["init", "--repo", str(repo)]) == 0
+    (repo / ".bots" / "project-manager.md").write_text(
+        "---\nname: project-manager\nrole: custom\ndepartment: command\nmode: semi\nenabled: true\nversion: '1.1.0'\n"
+        "model_tier: tier_2_balanced\nllm_backend: ide\ngoal: Coordinate sprint.\nallowed_tools: [read_file]\n---\nCoordinate sprint.\n",
+        encoding="utf-8",
+    )
     capsys.readouterr()
 
-    # 1. bcb bot create ui-designer defaults to gemini-4-hydrogen-high & build department
+    # 1. bcb bot create ui-designer defaults to gemini-4-hydrogen (thinking_effort: high) & build department
     assert cli.main(
         [
             "bot", "create", "ui-designer", "--repo", str(repo), "--department", "build",
@@ -289,18 +306,21 @@ def test_p13_default_model_delegation_and_bot_create(
         ]
     ) == 0
     c1 = json.loads(capsys.readouterr().out)
-    assert c1["model_name"] == "gemini-4-hydrogen-high"
+    assert c1["model_name"] == "gemini-4-hydrogen"
+    assert c1["thinking_effort"] == "high"
     assert c1["department"] == "build"
     loaded_ui = spec.load_bot_spec(repo / ".bots" / "ui-designer.md", repo / ".bots")
-    assert loaded_ui.model_name == "gemini-4-hydrogen-high"
+    assert loaded_ui.model_name == "gemini-4-hydrogen"
+    assert loaded_ui.thinking_effort == "high"
     assert loaded_ui.department == "build"
 
-    # 2. bcb bot create planner defaults to gemini-4-neon-high & command department
+    # 2. bcb bot create planner defaults to gemini-4-neon (thinking_effort: high) & command department
     assert cli.main(
         ["bot", "create", "planner", "--repo", str(repo), "--goal", "Write atomic sprint implementation plans.", "--json"]
     ) == 0
     c2 = json.loads(capsys.readouterr().out)
-    assert c2["model_name"] == "gemini-4-neon-high"
+    assert c2["model_name"] == "gemini-4-neon"
+    assert c2["thinking_effort"] == "high"
     assert c2["department"] == "command"
 
     # 3. Re-creating without --force fails closed; with --force archives prior to .bcb/spec-history/old/
@@ -320,7 +340,8 @@ def test_p13_default_model_delegation_and_bot_create(
     conf = mcp_server.app_confirm_action(prev["approval_id"], repo_path=str(repo2))
     assert conf["outcome"] == "ok"
     bug_spec = spec.load_bot_spec(repo2 / ".bots" / "bug-hunter.md", repo2 / ".bots")
-    assert bug_spec.model_name == "gemini-4-hydrogen-high"
+    assert bug_spec.model_name == "gemini-4-hydrogen"
+    assert bug_spec.thinking_effort == "high"
     assert bug_spec.department == "build"
 
 
@@ -335,23 +356,12 @@ def test_p13_decision_router_offline_mocked_and_fallback(
         return (
             200,
             {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "text": json.dumps(
-                                        {
-                                            "department": "audit",
-                                            "squad": ["logic-auditor", "security-auditor", "ux-qa-auditor"],
-                                            "parallel_recommended": True,
-                                        }
-                                    )
-                                }
-                            ]
-                        }
-                    }
-                ]
+                "answers": {
+                    "department": {"type": "choice", "choice": "audit", "confidence": 0.96},
+                    "parallel_recommended": {"type": "noul", "noul": 0.91},
+                    "needs_ui_specialist": {"type": "noul", "noul": 0.1},
+                },
+                "usage": {"total_input_tokens": 120, "total_output_tokens": 0},
             },
         )
 
@@ -368,7 +378,7 @@ def test_p13_decision_router_offline_mocked_and_fallback(
     assert r_on["claim_boundary"] == "gemini_decision_1"
     assert r_on["decision"]["department"] == "audit"
     assert len(calls) == 1
-    assert calls[0].startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:")
+    assert calls[0] == "https://generativelanguage.googleapis.com/v1beta/decisions"
 
     # 3. Upstream HTTP 500 -> fail open cleanly to local_fallback
     def _fail_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
@@ -395,7 +405,18 @@ def test_p13_decision_router_offline_mocked_and_fallback(
 
     def _visual_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
         calls.append(url)
-        return (200, {"candidates": [{"content": {"parts": [{"text": json.dumps({"passed": False, "visual_issues": ["Banner overlaps Boss HP bar"]})}]}}]})
+        return (
+            200,
+            {
+                "answers": {
+                    "passed": {"type": "noul", "noul": 0.15},
+                    "has_hud_overlap": {"type": "noul", "noul": 0.92},
+                    "has_clipped_text": {"type": "noul", "noul": 0.1},
+                    "has_blank_canvas": {"type": "noul", "noul": 0.05},
+                },
+                "usage": {"total_input_tokens": 400, "total_output_tokens": 0},
+            },
+        )
 
     r_vis = intelligence.decide_action(kind="visual", config=enabled_cfg, screenshot_path=png, http_post_fn=_visual_post)
     assert r_vis["claim_boundary"] == "gemini_decision_1"
@@ -412,6 +433,11 @@ def test_p13_decision_router_offline_mocked_and_fallback(
     repo = tmp_path / "p13-dec"
     _init_git_repo(repo)
     assert cli.main(["init", "--repo", str(repo)]) == 0
+    (repo / ".bots" / "project-manager.md").write_text(
+        "---\nname: project-manager\nrole: custom\ndepartment: command\nmode: semi\nenabled: true\nversion: '1.1.0'\n"
+        "model_tier: tier_2_balanced\nllm_backend: ide\ngoal: Coordinate sprint.\nallowed_tools: [read_file]\n---\nCoordinate sprint.\n",
+        encoding="utf-8",
+    )
     capsys.readouterr()
     assert cli.main(["decide", "--repo", str(repo), "--kind", "route", "--prompt", "Build a 2D canvas game", "--json"]) == 0
     dec_out = json.loads(capsys.readouterr().out)
@@ -479,11 +505,11 @@ def test_p13_cross_project_memory_redaction_vector_and_lexical_fallback(tmp_path
 
 def test_p13_version_parity_bundle_cap_mcp_lock_and_skill_policy(tmp_path: Path) -> None:
     """FR-P13-13: 1.8.1 parity across all manifests, <= 480 KiB bundle, 7 MCP tools, 5 ui_state keys, clean SKILL.md."""
-    assert __version__ == "1.8.1"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.1"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.1"
+    assert __version__ == "1.9.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.9.0"
 
     assert STATIC_DASHBOARD.is_file()
     assert len(STATIC_DASHBOARD.read_bytes()) <= 491_520

@@ -30,6 +30,7 @@ VALID_BOT_STAGES: tuple[str, ...] = (
 ACTIVE_BOT_STAGES: frozenset[str] = frozenset(
     {"pulling_inbox", "worktree", "running_tests", "scoring"}
 )
+_UNSET: Any = object()
 
 _WORKTREE_SUFFIX_RE = re.compile(r"\.bcb/worktrees/[^/\s'\";:]+/?")
 _TMP_PATH_RE = re.compile(r"(?:/private)?(?:/tmp|/var/folders/[^\s/'\";:]+/[^\s/'\";:]+/T)/[^/\s'\";:]+/?")
@@ -159,7 +160,7 @@ def check_pre_run_guards(
     if not isinstance(entry, Mapping):
         return StopDecision(True, "ok", "ready")
 
-    if entry.get("status") == "STUCK":
+    if str(entry.get("status") or "").strip().upper() == "STUCK" or str(entry.get("stage") or "").strip().lower() == "stuck":
         return StopDecision(False, "STUCK", "task_marked_stuck")
 
     if entry.get("enabled") is False:
@@ -389,13 +390,14 @@ def record_ledger_run(
         consecutive_failures = _safe_nonneg_int(prev.get("consecutive_failures", 0))
         prev_sig = prev.get("last_failure_sig")
         prev_status = str(prev.get("status") or "idle")
+        prev_stuck = prev_status.upper() == "STUCK" or str(prev.get("stage") or "").strip().lower() == "stuck"
         final_status = status
         if status == "ok":
             consecutive_failures = 0
             final_failure_sig: str | None = None
         elif status == "skipped_guard":
             # Never clear STUCK, consume daily run quota, or starve cooldown on a guard skip.
-            final_status = prev_status if prev_status.upper() == "STUCK" else status
+            final_status = "STUCK" if prev_stuck else status
             final_failure_sig = prev_sig
         else:
             consecutive_failures += 1
@@ -519,7 +521,16 @@ def _append_stage_log_entry(
         single_tid = " ".join(task_id.splitlines()).strip()
         red_tid = redact_secrets(single_tid)
         tid_clean = red_tid[:128] if red_tid else None
-    if log_list and log_list[-1].get("stage") == stage and log_list[-1].get("note") == note_clean:
+    if log_list and log_list[-1].get("stage") == stage and (
+        log_list[-1].get("note") == note_clean or stage == "stuck"
+    ):
+        if stage == "stuck" and (log_list[-1].get("note") != note_clean or log_list[-1].get("task_id") != tid_clean):
+            log_list[-1] = {
+                "ts": ts,
+                "stage": stage,
+                "note": note_clean,
+                "task_id": tid_clean,
+            }
         entry["stage_log"] = log_list
         return
     log_list.append(
@@ -539,6 +550,7 @@ def record_bot_stage(
     *,
     stage: str,
     active_task_id: str | None = None,
+    active_sprint_id: Any = _UNSET,
     stage_note: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -583,14 +595,26 @@ def record_bot_stage(
             bots = {}
             state["bots"] = bots
         raw_entry = bots.get(cleaned_key)
+        if isinstance(raw_entry, Mapping):
+            cur_status = str(raw_entry.get("status") or "").strip().upper()
+            cur_stage = str(raw_entry.get("stage") or "").strip().lower()
+            is_stuck_locked = cur_status == "STUCK" or (cur_stage == "stuck" and cur_status != "OK")
+            if is_stuck_locked and stage != "stuck":
+                return state
         entry = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
         entry.setdefault("enabled", True)
         entry.setdefault("status", "idle")
         entry.setdefault("runs_today", 0)
         entry.setdefault("last_run_at", None)
         entry["stage"] = stage
+        if stage == "stuck":
+            entry["status"] = "STUCK"
         entry["stage_updated_at"] = iso_now
-        entry["active_task_id"] = clean_task_id
+        entry["active_task_id"] = clean_task_id if stage != "idle" else None
+        if stage == "idle":
+            entry["active_sprint_id"] = None
+        elif active_sprint_id is not _UNSET:
+            entry["active_sprint_id"] = active_sprint_id
         if stage_note is not None:
             entry["stage_note"] = clean_note
         elif stage == "idle":
@@ -660,12 +684,14 @@ def transition_bot_stage_if_ready(
         entry["stage"] = target_stage
         entry["stage_updated_at"] = iso_now
         entry["active_task_id"] = clean_task_id if target_stage != "idle" else None
+        if target_stage == "idle":
+            entry["active_sprint_id"] = None
         entry["stage_note"] = log_note if target_stage != "idle" else None
         _append_stage_log_entry(
             entry,
             ts=iso_now,
             stage=target_stage,
-            note=log_note or "Returned to waiting couch",
+            note=log_note or "Returned to Bot Desks",
             task_id=entry["active_task_id"],
         )
         bots[cleaned_key] = entry
@@ -732,6 +758,8 @@ def transition_bot_stage_if_active(
         entry["stage"] = target_stage
         entry["stage_updated_at"] = iso_now
         entry["active_task_id"] = clean_task_id if target_stage != "idle" else None
+        if target_stage == "idle":
+            entry["active_sprint_id"] = None
         entry["stage_note"] = log_note if target_stage != "idle" else None
         _append_stage_log_entry(
             entry,
@@ -755,6 +783,7 @@ def record_bot_stage_if_not_stuck(
     *,
     stage: str,
     active_task_id: str | None = None,
+    active_sprint_id: Any = _UNSET,
     stage_note: str | None = None,
     now: datetime | None = None,
 ) -> tuple[dict[str, Any], bool]:
@@ -811,6 +840,10 @@ def record_bot_stage_if_not_stuck(
         entry["stage"] = stage
         entry["stage_updated_at"] = iso_now
         entry["active_task_id"] = clean_task_id if stage != "idle" else None
+        if stage == "idle":
+            entry["active_sprint_id"] = None
+        elif active_sprint_id is not _UNSET:
+            entry["active_sprint_id"] = active_sprint_id
         entry["stage_note"] = log_note if stage != "idle" else None
         _append_stage_log_entry(
             entry,
@@ -833,6 +866,7 @@ def settle_bot_to_idle_if_not_stuck(
     bot_key: str,
     *,
     expected_task_id: str | None = None,
+    expected_sprint_id: str | None = None,
     stage_note: str | None = None,
     now: datetime | None = None,
 ) -> tuple[dict[str, Any], bool]:
@@ -869,18 +903,21 @@ def settle_bot_to_idle_if_not_stuck(
         if cur_stage in ("", "idle", "stuck") or cur_status in ("STUCK", "ERROR"):
             return state
         cur_tid = existing.get("active_task_id")
+        cur_sid = existing.get("active_sprint_id")
         if expected_task_id is not None and isinstance(cur_tid, str) and cur_tid.strip() and cur_tid.strip() != expected_task_id:
-            return state
+            if not (expected_sprint_id is not None and isinstance(cur_sid, str) and cur_sid.strip() == expected_sprint_id):
+                return state
         entry = dict(existing)
         entry["stage"] = "idle"
         entry["stage_updated_at"] = iso_now
         entry["active_task_id"] = None
+        entry["active_sprint_id"] = None
         entry["stage_note"] = None
         _append_stage_log_entry(
             entry,
             ts=iso_now,
             stage="idle",
-            note=log_note or "Returned to Waiting Couch",
+            note=log_note or "Returned to Bot Desks",
             task_id=None,
         )
         bots[cleaned_key] = entry
@@ -926,6 +963,7 @@ def clear_stuck_bot(
         entry["consecutive_failures"] = 0
         entry["last_failure_sig"] = None
         entry["active_task_id"] = None
+        entry["active_sprint_id"] = None
         entry["stage"] = "idle"
         entry["stage_updated_at"] = iso_now
         entry["stage_note"] = None

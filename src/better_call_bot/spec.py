@@ -8,12 +8,15 @@ import hashlib
 import ipaddress
 import os
 from pathlib import Path
+import posixpath
 import re
+import stat
 from typing import Any
 from urllib.parse import unquote, urlparse
 import yaml
 
 from better_call_bot.linter import (
+    MAX_NOTE_BYTES,
     LintError,
     check_no_banned_prose,
     check_no_secrets,
@@ -38,16 +41,39 @@ VALID_ROLES = frozenset(
 VALID_DEPARTMENTS: tuple[str, ...] = ("command", "research", "build", "audit")
 VALID_DEPARTMENT_SET = frozenset(VALID_DEPARTMENTS)
 NEON_HIGH_BOT_NAMES = frozenset({"project-manager", "planner", "tester", "game-tester"})
-DEFAULT_NEON_MODEL = "gemini-4-neon-high"
-DEFAULT_HYDROGEN_MODEL = "gemini-4-hydrogen-high"
+THINKING_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "mid", "high", "xhigh", "max")
+THINKING_EFFORT_BUDGETS: dict[str, int] = {
+    "off": 0,
+    "low": 2048,
+    "mid": 8192,
+    "high": 16384,
+    "xhigh": 32768,
+    "max": 65536,
+}
+MODEL_EFFORT_SUPPORT: dict[str, tuple[str, ...]] = {
+    "gemini-4-hydrogen": ("off", "low", "mid", "high", "xhigh"),
+    "gemini-4-neon": ("off", "low", "mid", "high", "xhigh"),
+    "gemini-4-carbon": ("off", "low", "mid", "high", "xhigh", "max"),
+    "gemini-4-argon": ("off", "low", "mid", "high"),
+}
+LEGACY_TIER_TO_EFFORT: dict[str, str] = {
+    "tier_1_local": "low",
+    "tier_2_balanced": "mid",
+    "tier_3_deep": "high",
+}
+DEFAULT_NEON_MODEL = "gemini-4-neon"
+DEFAULT_HYDROGEN_MODEL = "gemini-4-hydrogen"
+DEFAULT_THINKING_EFFORT = "high"
 ANTIGRAVITY_MODEL_PRESETS: tuple[tuple[str, str], ...] = (
-    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen High (Default)"),
-    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen XHigh"),
-    ("gemini-4-neon-high", "Gemini 4 Neon High (PM / Planner / Tester)"),
-    ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
-    ("gemini-decision-1", "Gemini Decision 1 (Router / Triage)"),
+    ("gemini-4-hydrogen", "Fast & Everyday — Gemini 4 Hydrogen (Default)"),
+    ("gemini-4-neon", "Deep Planning & QA — Gemini 4 Neon"),
+    ("gemini-4-carbon", "Heavyweight / Complex — Gemini 4 Carbon"),
+    ("gemini-4-argon", "Ultra-Light — Gemini 4 Argon"),
 )
 ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+SPRINT_ID_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BOT_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_SKILLS_PER_BOT = 16
 VALID_EMBEDDING_DIMS = frozenset({256, 768, 1536, 3072})
 VALID_MODES = frozenset({"semi", "auto"})
 VALID_TIERS = frozenset({"tier_1_local", "tier_2_balanced", "tier_3_deep"})
@@ -170,6 +196,8 @@ class IntelligenceConfig:
 class RepoConfig:
     version: int = 1
     default_mode: str | None = None
+    default_model: str | None = None
+    default_thinking_effort: str | None = None
     worker_overrides: dict[str, str] = field(default_factory=dict)
     test_command: tuple[str, ...] = ("pytest", "-q")
     lint_command: tuple[str, ...] = ()
@@ -200,8 +228,12 @@ class BotSpec:
     manifest_sha256: str
     source_path: Path
     model_name: str | None = None
+    thinking_effort: str | None = None
     department: str = "build"
     department_explicit: bool = False
+    ephemeral: bool = False
+    ephemeral_sprint_id: str | None = None
+    skills: tuple[str, ...] = ()
 
 
 def infer_department(name: str, role: str = "custom") -> str:
@@ -223,11 +255,160 @@ def infer_department(name: str, role: str = "custom") -> str:
 
 
 def default_model_for_bot(name: str, role: str = "custom") -> str:
-    """Return delegated default model ID: Neon High for PM/Planner/Tester, Hydrogen High otherwise."""
+    """Return canonical delegated base model ID: Neon for PM/Planner/Tester, Hydrogen otherwise."""
     clean_name = str(name or "").strip().lower()
     if clean_name in NEON_HIGH_BOT_NAMES:
         return DEFAULT_NEON_MODEL
     return DEFAULT_HYDROGEN_MODEL
+
+
+def default_thinking_effort_for_bot(name: str, role: str = "custom") -> str:
+    """Return delegated default thinking effort level (`high`)."""
+    _ = name, role
+    return DEFAULT_THINKING_EFFORT
+
+
+def validate_thinking_effort(
+    raw: Any,
+    *,
+    field_name: str = "thinking_effort",
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate normalized 6-level thinking effort (`off..max`)."""
+    if not isinstance(raw, str):
+        raise BotSpecError(
+            f"Field '{field_name}' must be one of {list(THINKING_EFFORT_LEVELS)}.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip().lower()
+    if cleaned not in THINKING_EFFORT_LEVELS:
+        raise BotSpecError(
+            f"Field '{field_name}' must be one of {list(THINKING_EFFORT_LEVELS)} (got {raw!r}).",
+            line=line,
+            path=path,
+        )
+    return cleaned
+
+
+def split_legacy_model_effort(model_name: str | None) -> tuple[str | None, str | None]:
+    """Decompose legacy suffixed Gemini 4 IDs (e.g. `gemini-4-hydrogen-high`) into `(base_model, effort)`."""
+    if not isinstance(model_name, str) or not model_name.strip():
+        return (None, None)
+    cleaned = model_name.strip()
+    lower = cleaned.lower()
+    for base in MODEL_EFFORT_SUPPORT:
+        if lower == base:
+            return (base, None)
+        for effort in THINKING_EFFORT_LEVELS:
+            if lower == f"{base}-{effort}":
+                return (base, effort)
+    return (cleaned, None)
+
+
+def resolve_model_and_effort(
+    model_name: str | None,
+    thinking_effort: str | None = None,
+    *,
+    model_tier: str = "tier_2_balanced",
+) -> tuple[str | None, str, str, int, bool]:
+    """Resolve `(base_model, requested_effort, effective_effort, budget_tokens, clamped)` with model ceiling clamping."""
+    base_model, legacy_effort = split_legacy_model_effort(model_name)
+    if isinstance(thinking_effort, str) and thinking_effort.strip():
+        cand = thinking_effort.strip().lower()
+        requested_effort = cand if cand in THINKING_EFFORT_LEVELS else "mid"
+    elif legacy_effort is not None:
+        requested_effort = legacy_effort
+    else:
+        requested_effort = LEGACY_TIER_TO_EFFORT.get(model_tier, "mid")
+
+    clamped = False
+    effective_effort = requested_effort
+    if base_model in MODEL_EFFORT_SUPPORT:
+        supported = MODEL_EFFORT_SUPPORT[base_model]
+        if requested_effort not in supported:
+            clamped = True
+            req_idx = THINKING_EFFORT_LEVELS.index(requested_effort)
+            allowed_indices = [THINKING_EFFORT_LEVELS.index(lvl) for lvl in supported]
+            eligible = [idx for idx in allowed_indices if idx <= req_idx]
+            best_idx = max(eligible) if eligible else allowed_indices[0]
+            effective_effort = THINKING_EFFORT_LEVELS[best_idx]
+
+    budget_tokens = THINKING_EFFORT_BUDGETS[effective_effort]
+    return (base_model, requested_effort, effective_effort, budget_tokens, clamped)
+
+
+def resolve_effective_bot_config(
+    spec: BotSpec,
+    repo_config: RepoConfig | None = None,
+    *,
+    tier_override: str | None = None,
+) -> dict[str, Any]:
+    """Apply strict precedence (`Bot-Profile > Workspace 1. Defaults > model_tier_map/Role Fallback`) & ceiling clamping."""
+    effective_tier = tier_override if (tier_override in VALID_TIERS) else spec.model_tier
+    mapped_tier_model = (
+        repo_config.model_tier_map.get(effective_tier)
+        if repo_config is not None
+        else None
+    )
+    if spec.model_name:
+        raw_model: str | None = spec.model_name
+        model_source = "bot_profile"
+    elif repo_config is not None and repo_config.default_model:
+        raw_model = repo_config.default_model
+        model_source = "workspace_default"
+    elif mapped_tier_model:
+        raw_model = mapped_tier_model
+        model_source = "model_tier_map"
+    else:
+        raw_model = default_model_for_bot(spec.name, spec.role)
+        model_source = "role_fallback"
+
+    base_model, legacy_model_effort = split_legacy_model_effort(raw_model)
+
+    if spec.thinking_effort is not None:
+        raw_effort: str | None = spec.thinking_effort
+        effort_source = "bot_profile"
+    elif spec.model_name is not None and legacy_model_effort is not None:
+        raw_effort = legacy_model_effort
+        effort_source = "bot_profile"
+    elif repo_config is not None and repo_config.default_thinking_effort is not None:
+        raw_effort = repo_config.default_thinking_effort
+        effort_source = "workspace_default"
+    elif repo_config is not None and repo_config.default_model is not None and legacy_model_effort is not None and model_source == "workspace_default":
+        raw_effort = legacy_model_effort
+        effort_source = "workspace_default"
+    elif model_source == "model_tier_map" and legacy_model_effort is not None:
+        raw_effort = legacy_model_effort
+        effort_source = "model_tier_map"
+    elif model_source == "model_tier_map":
+        raw_effort = LEGACY_TIER_TO_EFFORT.get(effective_tier, "mid")
+        effort_source = "model_tier_map"
+    elif model_source == "role_fallback" and tier_override not in VALID_TIERS:
+        raw_effort = default_thinking_effort_for_bot(spec.name, spec.role)
+        effort_source = "role_fallback"
+    else:
+        raw_effort = LEGACY_TIER_TO_EFFORT.get(effective_tier, "mid")
+        effort_source = "role_fallback"
+
+    resolved_base, req_eff, eff_eff, budget_tokens, clamped = resolve_model_and_effort(
+        base_model,
+        raw_effort,
+        model_tier=effective_tier,
+    )
+    resolved_mode, mode_source = resolve_mode(spec.name, spec.mode, repo_config=repo_config)
+    return {
+        "model_name": resolved_base,
+        "model_source": model_source,
+        "requested_effort": req_eff,
+        "effective_effort": eff_eff,
+        "effort_source": effort_source,
+        "thinking_budget_tokens": budget_tokens,
+        "clamped": clamped,
+        "mode": resolved_mode,
+        "mode_source": mode_source,
+    }
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -349,7 +530,16 @@ def _check_tos_and_oauth(
     line: int | None = None,
     path: str | Path | None = None,
 ) -> None:
-    for variant in _decode_variants(text):
+    variants = list(_decode_variants(text))
+    norm_variants: list[str] = []
+    for var in variants:
+        norm_variants.append(var)
+        # Collapse /./ and /../ segments to prevent dot-segment bypasses on host/path rules
+        if "/" in var:
+            collapsed = re.sub(r"/+", "/", posixpath.normpath(var))
+            if collapsed not in norm_variants:
+                norm_variants.append(collapsed)
+    for variant in norm_variants:
         for pattern in FORBIDDEN_NOTEBOOK_HOST_PATTERNS:
             if pattern.search(variant):
                 raise BotSpecError(
@@ -432,9 +622,20 @@ def validate_backend_config(
                 path=path,
             )
         if parsed.hostname:
-            norm_host = _normalize_idna_hostname(unquote(parsed.hostname))
-            norm_path = re.sub(r"/+", "/", unquote(parsed.path or ""))
+            raw_host = unquote(parsed.hostname)
+            try:
+                norm_host = raw_host.encode("idna").decode("ascii").rstrip(".").lower()
+            except UnicodeError as exc:
+                raise BotSpecError(
+                    f"llm_endpoint '{endpoint}' contains an invalid hostname: {exc}",
+                    line=line,
+                    path=path,
+                ) from exc
+            dec_path = unquote(unquote(parsed.path or "/"))
+            norm_path = re.sub(r"/+", "/", posixpath.normpath(dec_path if dec_path.startswith("/") else f"/{dec_path}"))
             _check_tos_and_oauth(f"{norm_host}{norm_path}", line=line, path=path)
+            if parsed.query or parsed.params:
+                _check_tos_and_oauth(f"{norm_host}{norm_path}?{unquote(parsed.params)};{unquote(parsed.query)}", line=line, path=path)
 
         if llm_backend == "local_http":
             if parsed.scheme != "http" or not parsed.hostname or not _is_strict_loopback_host(parsed.hostname):
@@ -464,7 +665,7 @@ def _validate_oracle_command(cmd: Any, field_name: str, p: Path, *, allow_empty:
         req = "a list" if allow_empty else "a non-empty list"
         raise BotSpecError(f"config.oracle.{field_name} must be {req} of strings.", line=1, path=p)
     for tok in cmd:
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in tok):
             raise BotSpecError(
                 f"config.oracle.{field_name} must not contain control characters or newlines.",
                 line=1,
@@ -502,11 +703,23 @@ def load_repo_config(
     if not p.is_file():
         raise BotSpecError(f"Repo config path '{p}' must be a regular file.", line=1, path=p)
     try:
-        if p.stat().st_size > MAX_REPO_CONFIG_BYTES:
-            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
-        raw = normalize_line_breaks(p.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError) as exc:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
         raise BotSpecError(f"Unable to read repo config '{p}': {exc}", line=1, path=p) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BotSpecError(f"Repo config path '{p}' must be a regular file.", line=1, path=p)
+        if st.st_size > MAX_REPO_CONFIG_BYTES:
+            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
+        raw_bytes = os.read(fd, MAX_REPO_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_REPO_CONFIG_BYTES:
+            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
+        raw = normalize_line_breaks(raw_bytes.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise BotSpecError(f"Unable to read repo config '{p}': {exc}", line=1, path=p) from exc
+    finally:
+        os.close(fd)
     try:
         loaded = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
@@ -520,6 +733,32 @@ def load_repo_config(
     default_mode = data.get("default_mode")
     if default_mode is not None and (not isinstance(default_mode, str) or default_mode not in VALID_MODES):
         raise BotSpecError(f"config.default_mode must be 'semi' or 'auto' (got {default_mode!r}).", line=1, path=p)
+
+    raw_default_model = data.get("default_model")
+    default_model: str | None = None
+    if raw_default_model is not None:
+        if isinstance(raw_default_model, str) and not raw_default_model.strip():
+            default_model = None
+        else:
+            default_model = validate_model_id(
+                raw_default_model,
+                field_name="config.default_model",
+                line=1,
+                path=p,
+            )
+
+    raw_default_effort = data.get("default_thinking_effort")
+    default_thinking_effort: str | None = None
+    if raw_default_effort is not None:
+        if isinstance(raw_default_effort, str) and not raw_default_effort.strip():
+            default_thinking_effort = None
+        else:
+            default_thinking_effort = validate_thinking_effort(
+                raw_default_effort,
+                field_name="config.default_thinking_effort",
+                line=1,
+                path=p,
+            )
 
     raw_overrides = data.get("worker_overrides")
     if raw_overrides is None:
@@ -664,6 +903,18 @@ def load_repo_config(
                     )
                 idx_root = index_repo_root if index_repo_root is not None else repo_root
                 cand_p = Path(raw_clean).expanduser()
+                if cand_p.suffix.lower() not in (".sqlite", ".db"):
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must use a '.sqlite' or '.db' file extension.",
+                        line=1,
+                        path=p,
+                    )
+                if cand_p.is_symlink():
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must not be a symlink.",
+                        line=1,
+                        path=p,
+                    )
                 if not cand_p.is_absolute():
                     if idx_root is None:
                         raise BotSpecError(
@@ -671,30 +922,36 @@ def load_repo_config(
                             line=1,
                             path=p,
                         )
-                    cand_resolved = (Path(idx_root).resolve() / cand_p).resolve()
                     allowed_base = (Path(idx_root).resolve() / ".bcb").resolve()
-                    try:
-                        cand_resolved.relative_to(allowed_base)
-                    except ValueError as exc:
+                    cand_resolved = (Path(idx_root).resolve() / cand_p).resolve()
+                    if cand_resolved == allowed_base or allowed_base not in cand_resolved.parents:
                         raise BotSpecError(
-                            "Relative config.intelligence.memory.index_path must stay inside '.bcb/'.",
+                            "Relative config.intelligence.memory.index_path must be a file strictly inside '.bcb/'.",
                             line=1,
                             path=p,
-                        ) from exc
+                        )
                     m_index = str(cand_resolved)
                 else:
+                    # Strictly confine absolute config index_path to <repo>/.bcb/ or ~/.config/better-call-bot/
+                    cand_abs = Path(os.path.abspath(cand_p))
+                    cur = cand_abs
+                    while cur.parent != cur:
+                        if cur.is_symlink() and not (str(cur) in {"/tmp", "/var", "/etc", "/home"}):
+                            raise BotSpecError(
+                                "config.intelligence.memory.index_path must not traverse symlinks.",
+                                line=1,
+                                path=p,
+                            )
+                        cur = cur.parent
                     cand_resolved = cand_p.resolve()
                     allowed_bases = [(Path.home() / ".config" / "better-call-bot").resolve()]
                     if idx_root is not None:
                         allowed_bases.append((Path(idx_root).resolve() / ".bcb").resolve())
-                    env_allowed = os.environ.get("BCB_ALLOWED_ROOT", "").strip()
-                    if env_allowed:
-                        allowed_bases.append(Path(env_allowed).expanduser().resolve())
                     if not any(
-                        cand_resolved == base or base in cand_resolved.parents for base in allowed_bases
+                        cand_resolved != base and base in cand_resolved.parents for base in allowed_bases
                     ):
                         raise BotSpecError(
-                            "Absolute config.intelligence.memory.index_path must reside under ~/.config/better-call-bot/ or .bcb/.",
+                            "Absolute config.intelligence.memory.index_path must be a file inside ~/.config/better-call-bot/ or .bcb/.",
                             line=1,
                             path=p,
                         )
@@ -710,6 +967,8 @@ def load_repo_config(
     return RepoConfig(
         version=version,
         default_mode=default_mode,
+        default_model=default_model,
+        default_thinking_effort=default_thinking_effort,
         worker_overrides=overrides,
         test_command=tuple(test_cmd),
         lint_command=tuple(lint_cmd),
@@ -770,14 +1029,19 @@ def resolve_model_id(
     *,
     tier_override: str | None = None,
 ) -> str:
-    """Resolve concrete HTTP model ID: `spec.model_name` -> `repo_config.model_tier_map[tier]` -> `tier`."""
+    """Resolve base HTTP model ID: `spec.model_name` -> `repo_config.default_model` -> `model_tier_map` -> `tier`."""
     effective_tier = tier_override if (tier_override in VALID_TIERS) else spec.model_tier
     if spec.model_name:
-        return spec.model_name
+        base, _ = split_legacy_model_effort(spec.model_name)
+        return base
     if repo_config is not None:
+        if repo_config.default_model:
+            base, _ = split_legacy_model_effort(repo_config.default_model)
+            return base
         mapped = repo_config.model_tier_map.get(effective_tier)
         if mapped:
-            return mapped
+            base, _ = split_legacy_model_effort(mapped)
+            return base
     return effective_tier
 
 
@@ -993,7 +1257,7 @@ def _require_number(val: Any, name: str, line: int | None, path: Path) -> float:
 
 
 def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
-    """Load and validate `<bots_dir>/<name>.md` with `realpath` containment and ToS checks."""
+    """Load and validate `<bots_dir>/<name>.md` with symlink/containment, size, and ToS checks."""
     bots_root = Path(os.path.realpath(bots_dir))
     raw_path = Path(path)
     resolved_path = Path(os.path.realpath(raw_path))
@@ -1005,15 +1269,49 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
             line=1,
             path=raw_path,
         ) from exc
+    if raw_path.is_symlink():
+        raise BotSpecError(f"Bot spec path '{raw_path}' must not be a symlink.", line=1, path=raw_path)
     if not rel.parts or rel.name == "":
         raise BotSpecError("Bot spec path cannot be the bots directory itself.", line=1, path=raw_path)
-    if not resolved_path.is_file():
-        raise BotSpecError(f"Bot spec file not found: {resolved_path}", line=1, path=raw_path)
+    try:
+        st = os.lstat(resolved_path)
+    except OSError as exc:
+        raise BotSpecError(f"Bot spec file not found: {resolved_path}", line=1, path=raw_path) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise BotSpecError(f"Bot spec path '{raw_path}' must be a regular file.", line=1, path=raw_path)
+    if st.st_size > MAX_NOTE_BYTES:
+        raise BotSpecError(
+            f"Bot spec exceeds max byte limit ({st.st_size} > {MAX_NOTE_BYTES} bytes).",
+            line=1,
+            path=raw_path,
+        )
 
     try:
-        raw_text = resolved_path.read_text(encoding="utf-8")
+        fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise BotSpecError(f"Bot spec file not readable: {resolved_path}", line=1, path=resolved_path) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise BotSpecError(f"Bot spec path '{raw_path}' must be a regular file.", line=1, path=raw_path)
+        if fst.st_size > MAX_NOTE_BYTES:
+            raise BotSpecError(
+                f"Bot spec exceeds max byte limit ({fst.st_size} > {MAX_NOTE_BYTES} bytes).",
+                line=1,
+                path=raw_path,
+            )
+        raw_bytes = os.read(fd, MAX_NOTE_BYTES + 1)
+        if len(raw_bytes) > MAX_NOTE_BYTES:
+            raise BotSpecError(
+                f"Bot spec exceeds max byte limit (> {MAX_NOTE_BYTES} bytes).",
+                line=1,
+                path=raw_path,
+            )
+        raw_text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise BotSpecError(f"Bot spec file is not valid UTF-8: {resolved_path}", line=1, path=resolved_path) from exc
+    finally:
+        os.close(fd)
     normalized = normalize_line_breaks(raw_text)
     manifest_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
@@ -1159,6 +1457,82 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         path=resolved_path,
         line=line_of("llm_endpoint", line_of("llm_backend")),
     )
+
+    raw_thinking_effort = data.get("thinking_effort")
+    thinking_effort: str | None = None
+    if raw_thinking_effort is not None and not (
+        isinstance(raw_thinking_effort, str) and not raw_thinking_effort.strip()
+    ):
+        thinking_effort = validate_thinking_effort(
+            raw_thinking_effort,
+            field_name="thinking_effort",
+            line=line_of("thinking_effort"),
+            path=resolved_path,
+        )
+
+    raw_ephemeral = data.get("ephemeral", False)
+    if type(raw_ephemeral) is not bool:
+        raise BotSpecError(
+            "Field 'ephemeral' must be a boolean.",
+            line=line_of("ephemeral"),
+            path=resolved_path,
+        )
+    ephemeral = raw_ephemeral
+
+    raw_sprint_id = data.get("ephemeral_sprint_id")
+    ephemeral_sprint_id: str | None = None
+    if raw_sprint_id is not None:
+        if not isinstance(raw_sprint_id, str) or not raw_sprint_id.strip():
+            raise BotSpecError(
+                "Field 'ephemeral_sprint_id' must be a non-empty sprint ID string when provided.",
+                line=line_of("ephemeral_sprint_id"),
+                path=resolved_path,
+            )
+        cleaned_sid = raw_sprint_id.strip()
+        if not SPRINT_ID_SPEC_RE.match(cleaned_sid):
+            raise BotSpecError(
+                "Field 'ephemeral_sprint_id' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.",
+                line=line_of("ephemeral_sprint_id"),
+                path=resolved_path,
+            )
+        ephemeral_sprint_id = cleaned_sid
+
+    raw_skills = data.get("skills")
+    if raw_skills is None:
+        raw_skills = []
+    if not isinstance(raw_skills, list):
+        raise BotSpecError(
+            "Field 'skills' must be a list of skill name strings.",
+            line=line_of("skills"),
+            path=resolved_path,
+        )
+    cleaned_skills: list[str] = []
+    for s_idx, s_val in enumerate(raw_skills):
+        s_line = line_of(f"skills[{s_idx}]", line_of("skills"))
+        if not isinstance(s_val, str):
+            raise BotSpecError("Field 'skills' entries must be strings.", line=s_line, path=resolved_path)
+        clean_s = s_val.strip()
+        if (
+            not clean_s
+            or ".." in clean_s
+            or "/" in clean_s
+            or "\\" in clean_s
+            or not BOT_SKILL_NAME_RE.match(clean_s)
+        ):
+            raise BotSpecError(
+                f"Field 'skills' entry '{clean_s}' must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$.",
+                line=s_line,
+                path=resolved_path,
+            )
+        if clean_s not in cleaned_skills:
+            cleaned_skills.append(clean_s)
+    if len(cleaned_skills) > MAX_SKILLS_PER_BOT:
+        raise BotSpecError(
+            f"Field 'skills' exceeds maximum of {MAX_SKILLS_PER_BOT} entries.",
+            line=line_of("skills"),
+            path=resolved_path,
+        )
+    skills_tuple = tuple(cleaned_skills)
 
     # Trigger config
     raw_trigger = data.get("trigger")
@@ -1470,8 +1844,12 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         manifest_sha256=manifest_sha256,
         source_path=resolved_path,
         model_name=model_name,
+        thinking_effort=thinking_effort,
         department=department,
         department_explicit=explicit_department is not None,
+        ephemeral=ephemeral,
+        ephemeral_sprint_id=ephemeral_sprint_id,
+        skills=skills_tuple,
     )
 
 

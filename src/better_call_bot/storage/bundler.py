@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from typing import Any
 from better_call_bot.action_gate import ActionVerdict
 from better_call_bot.gates.judge import ROLE_CRITICALITY, JudgeResult
 from better_call_bot.gates.oracle import OracleResult
-from better_call_bot.linter import archive_to_old, validate_artifact
+from better_call_bot.linter import LintError, archive_to_old, check_no_secrets, redact_secrets, validate_artifact
 from better_call_bot.storage.locking import AtomicFileLock, atomic_write_json, run_noninteractive_subprocess
 
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -34,6 +35,25 @@ class BundleIntegrityError(BundleError):
 
 class BundleApplyError(BundleError):
     """Raised when `git am --3way` fails to apply a verified proposal bundle."""
+
+
+def _safe_finite_float(val: object, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _validate_bundle_id(bundle_id: str, *, label: str = "proposal_id") -> str:
@@ -272,8 +292,13 @@ def verify_bundle_integrity(bundle_dir: str | Path) -> dict[str, Any]:
         judge_data = json.loads((b_dir / "judge.json").read_text(encoding="utf-8"))
         patch_text = (b_dir / "patch.diff").read_text(encoding="utf-8")
         summary_text = (b_dir / "summary.md").read_text(encoding="utf-8")
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BundleIntegrityError(f"Bundle '{b_dir.name}' contains unreadable or invalid files: {exc}") from exc
+
+    try:
+        check_no_secrets(summary_text, field_name="proposal summary.md")
+    except LintError as exc:
+        raise BundleIntegrityError(f"Bundle '{b_dir.name}' summary.md failed security check: {exc}") from exc
 
     if not isinstance(packet, dict) or not isinstance(oracle_data, dict) or not isinstance(judge_data, dict):
         raise BundleIntegrityError(f"Bundle '{b_dir.name}' JSON metadata files must be objects.")
@@ -342,10 +367,10 @@ def list_proposals(proposals_dir: str | Path) -> list[dict[str, Any]]:
                     "bot_name": packet.get("bot_name"),
                     "role": packet.get("role", "custom"),
                     "rebase_status": packet.get("rebase_status", "UNKNOWN"),
-                    "q_score": float(judge_data.get("q_score", 0.0)),
+                    "q_score": _safe_finite_float(judge_data.get("q_score", 0.0)),
                     "s_test": s_test_val,
-                    "upstream_dep_order": int(judge_data.get("upstream_dep_order", 0)),
-                    "s_blast": float(judge_data.get("s_blast", 0.0)),
+                    "upstream_dep_order": _safe_int(judge_data.get("upstream_dep_order", 0)),
+                    "s_blast": _safe_finite_float(judge_data.get("s_blast", 0.0)),
                     "created_at": packet.get("created_at"),
                     "bundle_dir": str(entry),
                 }
@@ -451,9 +476,9 @@ def dismiss_proposal_bundle(
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 packet = None
             if isinstance(packet, dict):
-                packet["dismiss_reason"] = reason
+                packet["dismiss_reason"] = redact_secrets(str(reason or ""))
                 if revision_note is not None:
-                    packet["revision_note"] = revision_note
+                    packet["revision_note"] = redact_secrets(str(revision_note))
                 atomic_write_json(packet_path, packet)
 
         return archive_to_old(bundle_dir, old_dir=p_dir / "old", root_dir=p_dir)

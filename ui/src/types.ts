@@ -10,7 +10,11 @@ export type PreviewActionType =
   | "update_repo_config"
   | "queue_task"
   | "clear_stuck"
-  | "init_repo";
+  | "init_repo"
+  | "test_intelligence"
+  | "index_memory";
+
+export type ThinkingEffort = "off" | "low" | "mid" | "high" | "xhigh" | "max";
 
 export interface WorkspaceEntry {
   repo_path: string;
@@ -80,12 +84,16 @@ export interface IntelligenceConfigSummary {
   decision_model: string;
   decision_api_key_env?: string;
   decision_api_key_detected?: boolean;
+  decision_detected_env?: string | null;
   visual_qa_enabled: boolean;
   memory_enabled: boolean;
   memory_model: string;
   memory_dimensions: number;
   memory_api_key_env?: string;
   memory_api_key_detected?: boolean;
+  memory_detected_env?: string | null;
+  api_key_detected?: boolean;
+  detected_env_var?: string | null;
 }
 
 export interface SprintHistoryEntry {
@@ -135,12 +143,24 @@ export interface BotFleetItem {
   llm_endpoint?: string | null;
   model_tier?: string;
   model_name?: string | null;
+  thinking_effort?: ThinkingEffort | string | null;
+  ephemeral?: boolean;
+  ephemeral_sprint_id?: string | null;
+  skills?: string[];
   goal?: string;
   instructions?: string;
   trigger_type?: TriggerType | string;
   cron?: string | null;
   watch_globs?: string[];
   cooldown_seconds?: number;
+  effective_model?: string;
+  effective_effort?: ThinkingEffort | string;
+  requested_effort?: ThinkingEffort | string;
+  thinking_budget_tokens?: number;
+  effort_clamped?: boolean;
+  model_source?: string;
+  effort_source?: string;
+  effective_mode?: string;
   last_updated?: string | null;
   last_title?: string | null;
   blocked_reason?: string | null;
@@ -149,6 +169,8 @@ export interface BotFleetItem {
 
 export interface RepoConfigSummary {
   default_mode: BotMode | null;
+  default_model?: string | null;
+  default_thinking_effort?: ThinkingEffort | string | null;
   min_oracle_score: number;
   test_command: string[];
   lint_command: string[];
@@ -207,6 +229,7 @@ export interface PreviewActionResponse {
   expires_at?: string;
   proposal_id?: string;
   action?: ProposalAction | string;
+  probe?: Record<string, unknown>;
   preview?: PreviewSummary;
   error?: string;
 }
@@ -278,6 +301,9 @@ export interface BotFormDraft {
   llm_endpoint: string;
   model_tier: string;
   model_name: string;
+  thinking_effort: "" | ThinkingEffort;
+  ephemeral: boolean;
+  skills: string;
   goal: string;
   instructions: string;
   trigger_type: TriggerType;
@@ -289,6 +315,7 @@ export interface BotFormDraft {
   customModelMode: boolean;
   customCronMode: boolean;
   customWatchMode: boolean;
+  showTriggerOptions: boolean;
   showAdvanced: boolean;
   departmentTouched: boolean;
   modelTouched: boolean;
@@ -298,6 +325,9 @@ export interface BotFormDraft {
 
 export interface RepoConfigDraft {
   default_mode: "" | BotMode;
+  default_model: string;
+  customDefaultModelMode: boolean;
+  default_thinking_effort: "" | ThinkingEffort;
   min_oracle_score: string;
   test_command: string;
   lint_command: string;
@@ -312,6 +342,11 @@ export interface RepoConfigDraft {
   decision_enabled: boolean;
   visual_qa_enabled: boolean;
   memory_enabled: boolean;
+  openSections: {
+    defaults: boolean;
+    checks: boolean;
+    smart: boolean;
+  };
   showAdvanced: boolean;
   initialSignature: string;
   confirmDiscardClose: boolean;
@@ -335,6 +370,7 @@ export interface OpenRepoDraft {
 export type ActiveDrawer =
   | { kind: "bot"; draft: BotFormDraft; submitting: boolean }
   | { kind: "repo_config"; draft: RepoConfigDraft; submitting: boolean }
+  | { kind: "guide"; openSection: number }
   | { kind: "run_task"; draft: RunTaskDraft; submitting: boolean }
   | { kind: "open_repo"; draft: OpenRepoDraft; submitting: boolean };
 

@@ -122,6 +122,75 @@ def _validate_department(department: str) -> str:
     return department.strip().lower()
 
 
+def _advance_audit_cycle(cur: dict[str, Any], clean_phase: str) -> tuple[int, bool, bool]:
+    """Compute `(next_audit_loop, audit_seen_in_cycle, audit_loop_counted_since_build)` cleanly."""
+    prev_phase = cur["phase"]
+    next_loop = int(cur["audit_loop"])
+    audit_seen = bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")
+    loop_counted = bool(cur.get("audit_loop_counted_since_build"))
+
+    if clean_phase in _PRE_AUDIT_PHASES:
+        was_audit_or_post = audit_seen or (_PHASE_ORDER.get(prev_phase, 0) > _PHASE_ORDER["BUILD"])
+        if was_audit_or_post and not loop_counted:
+            next_loop += 1
+        next_audit_seen = False
+        next_loop_counted = False
+    elif clean_phase == "AUDIT":
+        next_audit_seen = True
+        if prev_phase == "AUDIT":
+            next_loop_counted = loop_counted
+        elif _PHASE_ORDER.get(prev_phase, 0) > _PHASE_ORDER["AUDIT"]:
+            if not loop_counted:
+                next_loop += 1
+            next_loop_counted = True
+        else:
+            next_loop_counted = False
+    else:
+        next_audit_seen = True
+        if prev_phase == clean_phase:
+            next_loop_counted = loop_counted
+        elif _PHASE_ORDER.get(prev_phase, 0) > _PHASE_ORDER.get(clean_phase, 0):
+            if not loop_counted:
+                next_loop += 1
+            next_loop_counted = True
+        else:
+            next_loop_counted = False
+
+    if next_loop > int(cur["max_audit_loops"]):
+        raise SprintError(
+            f"Sprint '{cur['sprint_id']}' exceeded max_audit_loops ({cur['max_audit_loops']}).",
+            code="max_audit_loops_exceeded",
+        )
+    return next_loop, next_audit_seen, next_loop_counted
+
+
+def _pm_manifest_or_ledger_exists(root: Path, ledger_path: Path) -> bool:
+    """Return True if `.bots/project-manager.md` exists (or PM already has a ledger entry)."""
+    bots_dir = root / ".bots"
+    direct = bots_dir / "project-manager.md"
+    if direct.is_file() and not direct.is_symlink():
+        return True
+    if bots_dir.is_dir() and not bots_dir.is_symlink():
+        for md in sorted(bots_dir.glob("*.md")):
+            if md.is_symlink() or not md.is_file():
+                continue
+            try:
+                head = md.read_bytes()[:4096].decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if re.search(r"(?m)^name:\s*['\"]?project-manager['\"]?\s*$", head):
+                return True
+    if ledger_path.is_file() and not ledger_path.is_symlink():
+        try:
+            raw = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        except (json.JSONDecodeError, locking.LockError, UnicodeDecodeError, OSError):
+            return False
+        bots = raw.get("bots") if isinstance(raw, dict) else None
+        if isinstance(bots, dict):
+            return f"{root.name}::project-manager" in bots or "project-manager" in bots
+    return False
+
+
 def _validate_own_pattern(raw: str) -> str:
     if not isinstance(raw, str) or any(ord(ch) < 32 or ch in "\x7f\u2028\u2029\\" for ch in raw):
         raise SprintError("Ownership pattern must be a clean POSIX relative path or glob.", code="invalid_ownership")
@@ -431,6 +500,7 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
         "audit_loop": audit_loop,
         "max_audit_loops": max_loops,
         "audit_seen_in_cycle": bool(raw.get("audit_seen_in_cycle", phase in ("AUDIT", "TEST"))),
+        "audit_loop_counted_since_build": bool(raw.get("audit_loop_counted_since_build", False)),
         "started_at": started_at,
         "updated_at": updated_at,
         "history": history,
@@ -595,6 +665,7 @@ def init_sprint(
             "audit_loop": 0,
             "max_audit_loops": max_audit_loops,
             "audit_seen_in_cycle": False,
+            "audit_loop_counted_since_build": False,
             "started_at": iso_now,
             "updated_at": iso_now,
             "history": [
@@ -639,17 +710,10 @@ def attach_sprint_worktree(
         if prev_bot_out is not None:
             prev_bot_out["prev_bot"] = prev_bot
             prev_bot_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
-        next_loop = int(cur["audit_loop"])
         was_audit_or_post_build = bool(cur.get("audit_seen_in_cycle")) or (
             _PHASE_ORDER.get(prev_phase, 0) > _PHASE_ORDER["BUILD"]
         )
-        if was_audit_or_post_build:
-            next_loop += 1
-            if next_loop > int(cur["max_audit_loops"]):
-                raise SprintError(
-                    f"Sprint '{clean_id}' exceeded max_audit_loops ({cur['max_audit_loops']}).",
-                    code="max_audit_loops_exceeded",
-                )
+        next_loop, next_seen, next_counted = _advance_audit_cycle(cur, "BUILD")
         cur["shared_worktree"] = rel_wt
         cur["shared_branch"] = branch_name
         cur["current_bot"] = clean_owner
@@ -667,7 +731,8 @@ def attach_sprint_worktree(
         ]
         cur["participants"] = _merge_participants(cur.get("participants") or [], clean_owner)
         cur["audit_loop"] = next_loop
-        cur["audit_seen_in_cycle"] = False
+        cur["audit_seen_in_cycle"] = next_seen
+        cur["audit_loop_counted_since_build"] = next_counted
         cur["updated_at"] = iso_now
         hist = list(cur.get("history") or [])
         entry = {
@@ -723,25 +788,12 @@ def handoff_sprint(
         if prev_bot_out is not None:
             prev_bot_out["prev_bot"] = prev_bot
             prev_bot_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
-        next_loop = int(cur["audit_loop"])
-        audit_seen = bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")
-        prev_idx = _PHASE_ORDER.get(prev_phase, 0)
-        next_idx = _PHASE_ORDER.get(clean_phase, 0)
-        is_coalesce = (prev_phase == clean_phase) and (prev_bot == clean_bot) and (not audit_seen)
-        is_backward_or_cycle = (not is_coalesce) and (
-            (next_idx < prev_idx)
-            or (audit_seen and (clean_phase in _PRE_AUDIT_PHASES or next_idx <= prev_idx))
+        is_coalesce = (
+            (prev_phase == clean_phase)
+            and (prev_bot == clean_bot)
+            and (not (bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")))
         )
-        if is_backward_or_cycle:
-            next_loop += 1
-            if next_loop > int(cur["max_audit_loops"]):
-                raise SprintError(
-                    f"Sprint '{clean_id}' exceeded max_audit_loops ({cur['max_audit_loops']}).",
-                    code="max_audit_loops_exceeded",
-                )
-            audit_seen = clean_phase in ("AUDIT", "TEST")
-        elif clean_phase in ("AUDIT", "TEST"):
-            audit_seen = True
+        next_loop, audit_seen, loop_counted = _advance_audit_cycle(cur, clean_phase)
         dept = PHASE_DEFAULT_DEPARTMENT.get(clean_phase, infer_department(clean_bot))
         cur["phase"] = clean_phase
         cur["current_bot"] = clean_bot
@@ -759,6 +811,7 @@ def handoff_sprint(
         cur["participants"] = _merge_participants(cur.get("participants") or [], clean_bot)
         cur["audit_loop"] = next_loop
         cur["audit_seen_in_cycle"] = audit_seen
+        cur["audit_loop_counted_since_build"] = loop_counted
         cur["updated_at"] = iso_now
         hist = list(cur.get("history") or [])
         entry = {
@@ -837,23 +890,7 @@ def fanout_sprint(
         if prev_bots_out is not None:
             prev_bots_out["prev_bots"] = list(dict.fromkeys([b for b in [prev_bot, *prev_active] if b]))
             prev_bots_out["prev_department"] = cur.get("active_department")
-        next_loop = int(cur["audit_loop"])
-        audit_seen = bool(cur.get("audit_seen_in_cycle")) or prev_phase in ("AUDIT", "TEST")
-        prev_idx = _PHASE_ORDER.get(prev_phase, 0)
-        next_idx = _PHASE_ORDER.get(clean_phase, 0)
-        is_backward_or_cycle = (next_idx < prev_idx) or (
-            audit_seen and (clean_phase in _PRE_AUDIT_PHASES or next_idx <= prev_idx)
-        )
-        if is_backward_or_cycle:
-            next_loop += 1
-            if next_loop > int(cur["max_audit_loops"]):
-                raise SprintError(
-                    f"Sprint '{clean_id}' exceeded max_audit_loops ({cur['max_audit_loops']}).",
-                    code="max_audit_loops_exceeded",
-                )
-            audit_seen = clean_phase in ("AUDIT", "TEST")
-        elif clean_phase in ("AUDIT", "TEST"):
-            audit_seen = True
+        next_loop, audit_seen, loop_counted = _advance_audit_cycle(cur, clean_phase)
 
         stage_for_phase = PHASE_STAGE_MAP.get(clean_phase, "scoring")
         cur["phase"] = clean_phase
@@ -873,6 +910,7 @@ def fanout_sprint(
         cur["participants"] = _merge_participants(cur.get("participants") or [], *clean_bots)
         cur["audit_loop"] = next_loop
         cur["audit_seen_in_cycle"] = audit_seen
+        cur["audit_loop_counted_since_build"] = loop_counted
         cur["updated_at"] = iso_now
         hist = list(cur.get("history") or [])
         hist.append(
@@ -1121,7 +1159,8 @@ def auto_stage_sprint_transition(
                         ledger_path,
                         bot_key,
                         expected_task_id=sprint_id,
-                        stage_note=clean_note or f"Sprint {sprint_id} {terminal_status} -> Waiting Couch",
+                        expected_sprint_id=sprint_id,
+                        stage_note=clean_note or f"Sprint {sprint_id} {terminal_status} -> Bot Desks",
                         now=now,
                     )
                     if changed:
@@ -1142,6 +1181,7 @@ def auto_stage_sprint_transition(
                     ledger_path,
                     out_key,
                     expected_task_id=out_expected_tid,
+                    expected_sprint_id=sprint_id,
                     stage_note=clean_note or f"Sprint {sprint_id} -> idle",
                     now=now,
                 )
@@ -1163,12 +1203,15 @@ def auto_stage_sprint_transition(
 
     next_stage = PHASE_STAGE_MAP.get(phase, "scoring")
     for in_b in in_list:
+        if in_b == "project-manager" and not _pm_manifest_or_ledger_exists(root, ledger_path):
+            continue
         in_key = _resolve_sprint_bot_key(root, ledger_path, in_b)
         _, changed = stop_policy.record_bot_stage_if_not_stuck(
             ledger_path,
             in_key,
             stage=next_stage,
             active_task_id=sprint_id,
+            active_sprint_id=sprint_id,
             stage_note=clean_note or f"Sprint {sprint_id} ({phase})",
             now=now,
         )

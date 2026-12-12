@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,9 @@ from better_call_bot.linter import (
 )
 from better_call_bot.spec import (
     BOT_NAME_RE,
+    BOT_SKILL_NAME_RE,
+    MAX_SKILLS_PER_BOT,
+    SPRINT_ID_SPEC_RE,
     VALID_BACKENDS,
     VALID_DEPARTMENTS,
     VALID_DEPARTMENT_SET,
@@ -56,12 +61,15 @@ from better_call_bot.spec import (
     RepoConfig,
     ResourceLimits,
     default_model_for_bot,
+    default_thinking_effort_for_bot,
     detect_default_test_command,
     infer_department,
     load_bot_spec,
     load_repo_config,
+    resolve_effective_bot_config,
     validate_backend_config,
     validate_model_id,
+    validate_thinking_effort,
     validate_watch_glob,
 )
 from better_call_bot.storage import bundler, locking, worktree
@@ -79,9 +87,12 @@ VALID_ACTIONS = frozenset(
         "queue_task",
         "clear_stuck",
         "init_repo",
+        "test_intelligence",
+        "index_memory",
     }
 )
 VALID_TABS = frozenset({"morning_review", "fleet", "workshop", "history"})
+DEFAULT_ACTIVE_TAB = "workshop"
 VALID_WORKSHOP_THEMES = frozenset({"studio", "skyship", "island", "cyber"})
 ALLOWED_UPSERT_BOT_KEYS = frozenset(
     {
@@ -93,6 +104,10 @@ ALLOWED_UPSERT_BOT_KEYS = frozenset(
         "llm_endpoint",
         "model_tier",
         "model_name",
+        "thinking_effort",
+        "ephemeral",
+        "ephemeral_sprint_id",
+        "skills",
         "goal",
         "instructions",
         "trigger_type",
@@ -104,8 +119,19 @@ ALLOWED_UPSERT_BOT_KEYS = frozenset(
     }
 )
 ALLOWED_REPO_CONFIG_KEYS = frozenset(
-    {"default_mode", "min_oracle_score", "test_command", "lint_command", "model_tier_map", "intelligence"}
+    {
+        "default_mode",
+        "default_model",
+        "default_thinking_effort",
+        "min_oracle_score",
+        "test_command",
+        "lint_command",
+        "model_tier_map",
+        "intelligence",
+    }
 )
+ALLOWED_TEST_INTELLIGENCE_KEYS = frozenset()
+ALLOWED_INDEX_MEMORY_KEYS = frozenset({"all_repos"})
 ALLOWED_REPO_INTELLIGENCE_KEYS = frozenset(
     {"decision_enabled", "visual_qa_enabled", "memory_enabled"}
 )
@@ -130,7 +156,7 @@ _STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
         "department": "audit",
         "model_tier": "tier_3_deep",
         "goal": "Audit code paths and dependency manifests for security vulnerabilities, XSS, secret exposure, or unsafe deserialization.",
-        "instructions": "Operate read-only in semi mode: inspect input/output boundaries carefully and stage verified security findings for Morning Review.",
+        "instructions": "Operate read-only in semi mode: inspect input/output boundaries carefully and stage verified security findings for For Review.",
     },
     {
         "name": "improver",
@@ -145,8 +171,8 @@ _STARTER_BOT_DEFS: tuple[dict[str, str], ...] = (
         "role": "project_researcher",
         "department": "research",
         "model_tier": "tier_2_balanced",
-        "goal": "Synthesize read-only technical digests and architecture notes for Morning Review without modifying repository files.",
-        "instructions": "Operate strictly read-only. Never mutate repository files; publish concise verified digests for Morning Review.",
+        "goal": "Synthesize read-only technical digests and architecture notes for For Review without modifying repository files.",
+        "instructions": "Operate strictly read-only. Never mutate repository files; publish concise verified digests for For Review.",
     },
 )
 _CMD_SHELL_META_RE = re.compile(r"[;|&$`<>()!\n\r\t\x00\u0085\u2028\u2029]")
@@ -379,6 +405,12 @@ def _verify_proposal_for_ui(bundle_dir: Path) -> dict[str, Any]:
             summary_text = _read_contained_text(bundle_dir, "summary.md")
             if not summary_text.strip():
                 raise bundler.BundleIntegrityError(f"Research digest '{bundle_dir.name}' has empty summary.md.")
+            try:
+                check_no_secrets(summary_text, field_name="research digest summary.md")
+            except LintError as exc:
+                raise bundler.BundleIntegrityError(
+                    f"Research digest '{bundle_dir.name}' summary.md failed security check: {exc}"
+                ) from exc
             return {
                 "state_packet": dict(packet_raw),
                 "oracle": {},
@@ -423,7 +455,7 @@ def _verify_proposal_for_ui(bundle_dir: Path) -> dict[str, Any]:
 def _default_ui_state() -> dict[str, Any]:
     return {
         "selected_repo": None,
-        "active_tab": "morning_review",
+        "active_tab": DEFAULT_ACTIVE_TAB,
         "expanded_id": None,
         "filter_role": "all",
         "workshop_theme": "studio",
@@ -447,7 +479,7 @@ def load_ui_state(*, ui_state_path: str | Path | None = None) -> dict[str, Any]:
         return default
     active_tab = raw.get("active_tab")
     if not isinstance(active_tab, str) or active_tab not in VALID_TABS:
-        active_tab = "morning_review"
+        active_tab = DEFAULT_ACTIVE_TAB
     selected_repo = raw.get("selected_repo")
     if selected_repo is not None:
         if not isinstance(selected_repo, str) or not selected_repo.strip():
@@ -646,12 +678,27 @@ def discover_dashboard_workspaces(
     return entries
 
 
-def _read_contained_text(bundle_dir: Path, filename: str) -> str:
+def _read_contained_text(bundle_dir: Path, filename: str, *, max_bytes: int = 2_097_152) -> str:
     path = bundle_dir / filename
     _assert_inside_dir(path, bundle_dir, label=filename)
-    if not path.is_file():
+    if path.is_symlink() or not path.exists():
         return ""
-    return path.read_text(encoding="utf-8", errors="replace")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        if st.st_size > max_bytes:
+            raise ActionError(f"Contained file '{filename}' exceeds {max_bytes} byte limit.")
+        raw = os.read(fd, max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ActionError(f"Contained file '{filename}' exceeds {max_bytes} byte limit.")
+        return raw.decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
 
 
 def _read_contained_json(bundle_dir: Path, filename: str) -> dict[str, Any]:
@@ -702,7 +749,7 @@ def _scan_proposals(
             patch_diff = _read_contained_text(entry, "patch.diff")
             summary = _read_contained_text(entry, "summary.md")
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ActionError) as exc:
-            exceptions.append({"kind": "integrity", "source": entry.name, "detail": str(exc)})
+            exceptions.append({"kind": "integrity", "source": entry.name, "detail": redact_secrets(str(exc))})
             continue
 
         if not packet and not patch_diff:
@@ -713,7 +760,7 @@ def _scan_proposals(
         try:
             _verify_proposal_for_ui(entry)
         except (bundler.BundleError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            integrity_error = str(exc)
+            integrity_error = redact_secrets(str(exc))
             exceptions.append(
                 {
                     "kind": "integrity",
@@ -748,7 +795,7 @@ def _scan_proposals(
             upstream_dep_order = 0
             s_blast = 0.0
             if integrity_error is None:
-                integrity_error = f"Malformed judge.json in '{proposal_id}': {exc}"
+                integrity_error = redact_secrets(f"Malformed judge.json in '{proposal_id}': {exc}")
                 exceptions.append(
                     {
                         "kind": "integrity",
@@ -774,8 +821,8 @@ def _scan_proposals(
                 "integrity_error": integrity_error,
                 "files_touched": files_touched,
                 "blast_radius_loc": blast_radius_loc,
-                "summary": summary,
-                "patch_diff": patch_diff,
+                "summary": redact_secrets(summary),
+                "patch_diff": redact_secrets(patch_diff),
                 "branch_name": str(packet.get("branch_name") or ""),
                 "created_at": str(packet.get("created_at") or ""),
             }
@@ -834,6 +881,7 @@ def _scan_bots_and_exceptions(
     *,
     proposals: Sequence[Mapping[str, Any]] | None = None,
     now: datetime | None = None,
+    repo_config: RepoConfig | None = None,
 ) -> list[dict[str, Any]]:
     bots_by_key: dict[str, dict[str, Any]] = {}
     failure_sig_by_key: dict[str, str | None] = {}
@@ -1018,12 +1066,29 @@ def _scan_bots_and_exceptions(
                     "llm_endpoint": spec.llm_endpoint,
                     "model_tier": spec.model_tier,
                     "model_name": spec.model_name,
+                    "thinking_effort": spec.thinking_effort,
+                    "ephemeral": bool(spec.ephemeral),
+                    "ephemeral_sprint_id": spec.ephemeral_sprint_id,
+                    "skills": list(spec.skills),
                     "goal": spec.goal,
                     "instructions": spec.instructions,
                     "trigger_type": spec.trigger.type,
                     "cron": spec.trigger.cron,
                     "watch_globs": list(spec.trigger.watch_globs),
                     "cooldown_seconds": spec.trigger.cooldown_seconds,
+                }
+            )
+            eff_cfg = resolve_effective_bot_config(spec, repo_config)
+            bots_by_key[target_key].update(
+                {
+                    "effective_model": eff_cfg["model_name"],
+                    "effective_effort": eff_cfg["effective_effort"],
+                    "requested_effort": eff_cfg["requested_effort"],
+                    "thinking_budget_tokens": eff_cfg["thinking_budget_tokens"],
+                    "effort_clamped": bool(eff_cfg["clamped"]),
+                    "model_source": eff_cfg["model_source"],
+                    "effort_source": eff_cfg["effort_source"],
+                    "effective_mode": eff_cfg["mode"],
                 }
             )
             try:
@@ -1163,6 +1228,8 @@ def _scan_bots_and_exceptions(
 def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
     return {
         "default_mode": cfg.default_mode,
+        "default_model": cfg.default_model,
+        "default_thinking_effort": cfg.default_thinking_effort,
         "min_oracle_score": cfg.min_oracle_score,
         "test_command": list(cfg.test_command),
         "lint_command": list(cfg.lint_command),
@@ -1171,19 +1238,34 @@ def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
 
 
 def _intelligence_config_summary(cfg: RepoConfig) -> dict[str, Any]:
+    from better_call_bot.intelligence import resolve_gemini_api_key
+
     d_env = cfg.intelligence.decision.api_key_env
     m_env = cfg.intelligence.memory.api_key_env
+    try:
+        d_key, d_detected_env = resolve_gemini_api_key(d_env)
+    except ValueError:
+        d_key, d_detected_env = "", None
+    try:
+        m_key, m_detected_env = resolve_gemini_api_key(m_env)
+    except ValueError:
+        m_key, m_detected_env = "", None
+    detected_env = d_detected_env or m_detected_env
     return {
         "decision_enabled": bool(cfg.intelligence.decision.enabled),
         "decision_model": cfg.intelligence.decision.model,
         "decision_api_key_env": d_env,
-        "decision_api_key_detected": bool(os.environ.get(d_env, "").strip()),
+        "decision_api_key_detected": bool(d_key),
+        "decision_detected_env": d_detected_env,
         "visual_qa_enabled": bool(cfg.intelligence.decision.visual_qa_enabled),
         "memory_enabled": bool(cfg.intelligence.memory.enabled),
         "memory_model": cfg.intelligence.memory.model,
         "memory_dimensions": int(cfg.intelligence.memory.dimensions),
         "memory_api_key_env": m_env,
-        "memory_api_key_detected": bool(os.environ.get(m_env, "").strip()),
+        "memory_api_key_detected": bool(m_key),
+        "memory_detected_env": m_detected_env,
+        "api_key_detected": bool(d_key or m_key),
+        "detected_env_var": detected_env,
     }
 
 
@@ -1298,12 +1380,26 @@ def get_dashboard_state(
                 }
             )
 
+    for exc in exceptions:
+        if isinstance(exc, dict) and isinstance(exc.get("detail"), str):
+            exc["detail"] = redact_secrets(exc["detail"])
+
     proposals = _scan_proposals(repo_root, p_dir, exceptions) if p_dir_ok else []
     bots = (
-        _scan_bots_and_exceptions(repo_root, bcb_dir, exceptions, proposals=proposals, now=now)
+        _scan_bots_and_exceptions(
+            repo_root,
+            bcb_dir,
+            exceptions,
+            proposals=proposals,
+            now=now,
+            repo_config=repo_cfg,
+        )
         if bcb_dir_ok
         else []
     )
+    for exc in exceptions:
+        if isinstance(exc, dict) and isinstance(exc.get("detail"), str):
+            exc["detail"] = redact_secrets(exc["detail"])
 
     return {
         "repo_path": str(repo_root),
@@ -1325,7 +1421,7 @@ def _append_audit_event(repo_root: Path, record: dict[str, Any]) -> None:
     if audit_path.exists() or audit_path.is_symlink():
         _assert_inside_dir(audit_path, bcb_dir, label="audit.jsonl")
     sanitized = dict(record)
-    for field in ("note", "detail"):
+    for field in ("note", "detail", "reason"):
         val = sanitized.get(field)
         if isinstance(val, str) and val:
             sanitized[field] = redact_secrets(val)
@@ -1344,7 +1440,7 @@ def _dry_run_apply(repo_root: Path, patch_path: Path) -> tuple[bool, str]:
     if proc.returncode == 0 and "with conflicts" not in stderr_lower:
         return True, "Clean dry-run apply check passed; ready for git am --3way."
     detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-    return False, f"Dry-run apply check failed: {detail}"
+    return False, redact_secrets(f"Dry-run apply check failed: {detail}")
 
 
 def _mint_approval_token(
@@ -1515,6 +1611,10 @@ def _render_canonical_bot_manifest(
     version: str,
     model_tier: str,
     model_name: str | None = None,
+    thinking_effort: str | None = None,
+    ephemeral: bool = False,
+    ephemeral_sprint_id: str | None = None,
+    skills: tuple[str, ...] = (),
     llm_backend: str,
     llm_endpoint: str | None,
     goal: str,
@@ -1548,6 +1648,14 @@ def _render_canonical_bot_manifest(
     }
     if model_name is not None:
         fm["model_name"] = model_name
+    if thinking_effort is not None:
+        fm["thinking_effort"] = thinking_effort
+    if ephemeral:
+        fm["ephemeral"] = True
+    if ephemeral_sprint_id is not None:
+        fm["ephemeral_sprint_id"] = ephemeral_sprint_id
+    if skills:
+        fm["skills"] = list(skills)
     fm["llm_backend"] = llm_backend
     if llm_endpoint is not None:
         fm["llm_endpoint"] = llm_endpoint
@@ -1586,6 +1694,10 @@ def create_specialist_bot(
     llm_endpoint: str | None = None,
     model_tier: str = "tier_2_balanced",
     model_name: str | None = None,
+    thinking_effort: str | None = None,
+    ephemeral: bool = False,
+    ephemeral_sprint_id: str | None = None,
+    skills: Sequence[str] = (),
     goal: str,
     instructions: str = "",
     enabled: bool = True,
@@ -1605,6 +1717,25 @@ def create_specialist_bot(
         raise ActionError(f"Field 'mode' must be one of {sorted(VALID_MODES)}.")
     if model_tier not in VALID_TIERS:
         raise ActionError(f"Field 'model_tier' must be one of {sorted(VALID_TIERS)}.")
+    if type(ephemeral) is not bool:
+        raise ActionError("Field 'ephemeral' must be a boolean.")
+    clean_sprint_id: str | None = None
+    if ephemeral_sprint_id is not None and str(ephemeral_sprint_id).strip():
+        cand_sid = str(ephemeral_sprint_id).strip()
+        if not SPRINT_ID_SPEC_RE.match(cand_sid):
+            raise ActionError("Field 'ephemeral_sprint_id' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.")
+        clean_sprint_id = cand_sid
+    clean_skills: list[str] = []
+    for raw_sk in skills:
+        if not isinstance(raw_sk, str):
+            raise ActionError("Skill entries must be strings.")
+        cs = raw_sk.strip()
+        if not cs or ".." in cs or "/" in cs or "\\" in cs or not BOT_SKILL_NAME_RE.match(cs):
+            raise ActionError(f"Invalid skill name '{raw_sk}'.")
+        if cs not in clean_skills:
+            clean_skills.append(cs)
+    if len(clean_skills) > MAX_SKILLS_PER_BOT:
+        raise ActionError(f"Too many skills specified (max {MAX_SKILLS_PER_BOT}).")
     clean_dept = (
         department.strip().lower()
         if isinstance(department, str) and department.strip()
@@ -1622,11 +1753,21 @@ def create_specialist_bot(
     clean_endpoint = llm_endpoint.strip() if isinstance(llm_endpoint, str) and llm_endpoint.strip() else None
     if clean_backend in ("local_http", "official_api") and not clean_endpoint:
         raise ActionError(f"Field 'llm_endpoint' is required for llm_backend '{clean_backend}'.")
+    explicit_model_given = isinstance(model_name, str) and bool(model_name.strip())
     clean_model = (
         validate_model_id(model_name, field_name="model_name")
-        if (isinstance(model_name, str) and model_name.strip())
+        if explicit_model_given
         else default_model_for_bot(clean_name, role)
     )
+    if thinking_effort is not None and str(thinking_effort).strip():
+        try:
+            clean_effort: str | None = validate_thinking_effort(thinking_effort, field_name="thinking_effort")
+        except BotSpecError as exc:
+            raise ActionError(str(exc)) from exc
+    elif not explicit_model_given:
+        clean_effort = default_thinking_effort_for_bot(clean_name, role)
+    else:
+        clean_effort = None
     clean_goal = _validate_single_line_text(goal, field_name="goal", max_bytes=1024)
     clean_inst = normalize_line_breaks(instructions) if isinstance(instructions, str) else ""
     if "\x00" in clean_inst:
@@ -1659,6 +1800,10 @@ def create_specialist_bot(
         version="1.1.0",
         model_tier=model_tier,
         model_name=clean_model,
+        thinking_effort=clean_effort,
+        ephemeral=bool(ephemeral),
+        ephemeral_sprint_id=clean_sprint_id,
+        skills=tuple(clean_skills),
         llm_backend=clean_backend,
         llm_endpoint=clean_endpoint,
         goal=clean_goal,
@@ -1692,12 +1837,25 @@ def create_specialist_bot(
             _assert_inside_dir(bots_dir, root, label=".bots")
         _check_spec_history_paths(root, bcb_dir)
         target_path = bots_dir / f"{clean_name}.md"
-        if target_path.exists() or target_path.is_symlink():
-            _assert_inside_dir(target_path, bots_dir, label=f".bots/{clean_name}.md")
+        existing_manifest = _resolve_manifest_by_name(bots_dir, clean_name)
+        check_existing_path = existing_manifest if existing_manifest is not None else target_path
+        if check_existing_path.exists() or check_existing_path.is_symlink():
+            _assert_inside_dir(check_existing_path, bots_dir, label=f".bots/{check_existing_path.name}")
+            if ephemeral:
+                try:
+                    existing_spec = load_bot_spec(check_existing_path, bots_dir)
+                except (BotSpecError, OSError):
+                    existing_spec = None
+                if existing_spec is None or not existing_spec.ephemeral:
+                    raise ActionError(
+                        f"Cannot overwrite permanent bot '{clean_name}' (.bots/{check_existing_path.name}) with --ephemeral."
+                    )
             if not force:
                 raise ActionError(
-                    f"Bot '{clean_name}' already exists at .bots/{clean_name}.md (pass --force to archive & replace)."
+                    f"Bot '{clean_name}' already exists at .bots/{check_existing_path.name} (pass --force to archive & replace)."
                 )
+            if check_existing_path != target_path:
+                target_path = check_existing_path
         bots_dir.mkdir(parents=True, exist_ok=True)
         if target_path.exists():
             archived = _archive_copy_to_old(
@@ -1717,10 +1875,196 @@ def create_specialist_bot(
         "department": validated.department,
         "mode": validated.mode,
         "model_name": validated.model_name,
-        "path": str(bots_dir / f"{clean_name}.md"),
+        "thinking_effort": validated.thinking_effort,
+        "ephemeral": validated.ephemeral,
+        "ephemeral_sprint_id": validated.ephemeral_sprint_id,
+        "skills": list(validated.skills),
+        "path": str(target_path),
         "manifest_sha256": validated.manifest_sha256,
         "archived_path": archived_path,
     }
+
+
+def _pending_unapplied_proposals_for_bot(repo_root: Path, bot_name: str, *, sprint_id: str | None = None) -> list[str]:
+    p_dir = repo_root / ".bot-proposals"
+    if not p_dir.exists() or p_dir.is_symlink() or not p_dir.is_dir():
+        return []
+    pending: list[str] = []
+    for entry in sorted(p_dir.iterdir()):
+        if entry.name in _IGNORED_PROPOSAL_DIRS or entry.name.startswith("."):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        pkt_path = entry / "state-packet.v1.json"
+        if not pkt_path.is_file() or pkt_path.is_symlink():
+            continue
+        try:
+            raw_pkt = json.loads(_read_contained_text(entry, "state-packet.v1.json"))
+        except (ActionError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw_pkt, Mapping) or raw_pkt.get("bot_name") != bot_name:
+            continue
+        if sprint_id is not None:
+            pkt_sid = raw_pkt.get("sprint_id")
+            if isinstance(pkt_sid, str) and pkt_sid.strip() and pkt_sid.strip() != sprint_id:
+                continue
+        pending.append(entry.name)
+    return pending
+
+
+def retire_bot(
+    repo_root: str | Path,
+    name: str,
+    *,
+    reason: str = "",
+    force: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Zero-delete archive `.bots/<name>.md` -> `.bots/retired/<name>-<ts>.md`, settle stage `idle`, and audit."""
+    root = resolve_safe_repo_path(repo_root)
+    if not root.is_dir():
+        raise ActionError(f"Repository directory '{root}' does not exist.")
+    if not isinstance(name, str) or not BOT_NAME_RE.match(name.strip()):
+        raise ActionError("Field 'name' must match ^[a-z0-9][a-z0-9-]{0,63}$.")
+    clean_name = name.strip()
+    raw_reason = (
+        _validate_single_line_text(reason, field_name="reason", max_bytes=512)
+        if reason and reason.strip()
+        else "Retired specialist bot"
+    )
+    clean_reason = redact_secrets(raw_reason)
+    bots_dir = root / ".bots"
+    bcb_dir = root / ".bcb"
+    if not bots_dir.exists() or bots_dir.is_symlink() or not bots_dir.is_dir():
+        raise ActionError(f"Bots directory '{bots_dir}' missing or invalid.")
+    _assert_inside_dir(bots_dir, root, label=".bots")
+    if bcb_dir.exists() or bcb_dir.is_symlink():
+        _assert_inside_dir(bcb_dir, root, label=".bcb")
+    _check_spec_history_paths(root, bcb_dir)
+
+    target_path = _resolve_manifest_by_name(bots_dir, clean_name)
+    if target_path is None:
+        raise ActionError(f"Bot manifest not found at .bots/{clean_name}.md.")
+    _assert_inside_dir(target_path, bots_dir, label=target_path.name)
+    spec = load_bot_spec(target_path, bots_dir)
+
+    pending = _pending_unapplied_proposals_for_bot(root, spec.name)
+    if pending and not force:
+        raise ActionError(
+            f"Cannot retire '{spec.name}' with pending unapplied proposal(s): {', '.join(pending)}. Pass --force to retire anyway."
+        )
+
+    retired_dir = bots_dir / "retired"
+    if retired_dir.exists() or retired_dir.is_symlink():
+        _assert_inside_dir(retired_dir, bots_dir, label=".bots/retired")
+        if not retired_dir.is_dir():
+            raise ActionError("Invalid .bots/retired: expected a directory.")
+
+    now_dt = _utc_now(now)
+    ts_tag = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    bcb_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = bcb_dir / f".bot-config-{spec.name}"
+    with locking.AtomicFileLock(lock_path):
+        _assert_inside_dir(bots_dir, root, label=".bots")
+        if not target_path.exists() or target_path.is_symlink():
+            raise ActionError(f"Bot manifest '.bots/{target_path.name}' disappeared or is a symlink.")
+        retired_dir.mkdir(parents=True, exist_ok=True)
+        _assert_inside_dir(retired_dir, bots_dir, label=".bots/retired")
+        dest_path = retired_dir / f"{spec.name}-{ts_tag}-{secrets.token_hex(2)}.md"
+        while dest_path.exists():
+            dest_path = retired_dir / f"{spec.name}-{ts_tag}-{secrets.token_hex(4)}.md"
+        _assert_inside_dir(dest_path, retired_dir, label=dest_path.name)
+        os.replace(str(target_path), str(dest_path))
+
+    _sync_bot_enabled_ledger(bcb_dir, root, spec.name, False)
+    ledger_path = bcb_dir / "bot-ledger.json"
+    bot_key = f"{root.name}::{spec.name}"
+    candidate_keys = [bot_key]
+    if ledger_path.exists() and not ledger_path.is_symlink():
+        try:
+            existing_ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+        except (json.JSONDecodeError, locking.LockError, UnicodeDecodeError, OSError):
+            existing_ledger = {"version": 1, "bots": {}}
+        bot_key = _resolve_ledger_bot_key(root, existing_ledger, spec.name)
+        bots_map = existing_ledger.get("bots") if isinstance(existing_ledger, Mapping) else None
+        if isinstance(bots_map, Mapping):
+            for cand_key in (f"{root.name}::{spec.name}", spec.name):
+                if cand_key in bots_map and cand_key not in candidate_keys:
+                    candidate_keys.append(cand_key)
+    for k in candidate_keys:
+        stop_policy.clear_stuck_bot(ledger_path, k, now=now_dt)
+    stop_policy.record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="idle",
+        active_task_id=None,
+        active_sprint_id=None,
+        stage_note=f"Retired: {clean_reason}",
+        now=now_dt,
+    )
+    _append_audit_event(
+        root,
+        {
+            "timestamp": _iso_utc(now_dt),
+            "event": "retire_bot",
+            "action": "retire_bot",
+            "bot_name": spec.name,
+            "ephemeral": bool(spec.ephemeral),
+            "sprint_id": spec.ephemeral_sprint_id,
+            "archived_path": str(dest_path),
+            "reason": clean_reason,
+            "outcome": "ok",
+        },
+    )
+    return {
+        "ok": True,
+        "bot_name": spec.name,
+        "ephemeral": bool(spec.ephemeral),
+        "retired_path": str(dest_path),
+        "reason": clean_reason,
+        "pending_ignored": pending if force else [],
+    }
+
+
+def retire_sprint_ephemeral_bots(
+    repo_root: str | Path,
+    sprint_state: Mapping[str, Any],
+    *,
+    reason: str = "Sprint finished",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Auto-retire matching `ephemeral: true` sprint bots cleanly to `.bots/retired/` without touching permanent bots."""
+    root = resolve_safe_repo_path(repo_root)
+    bots_dir = root / ".bots"
+    if not bots_dir.is_dir() or bots_dir.is_symlink():
+        return {"retired": [], "skipped": []}
+    sprint_id = str(sprint_state.get("sprint_id") or "").strip() or None
+    participants = {str(p).strip() for p in (sprint_state.get("participants") or []) if isinstance(p, str)}
+    retired: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for md in sorted(bots_dir.glob("*.md")):
+        if md.is_symlink() or not md.is_file():
+            continue
+        try:
+            cand = load_bot_spec(md, bots_dir)
+        except (BotSpecError, OSError):
+            continue
+        if not cand.ephemeral:
+            continue
+        if cand.ephemeral_sprint_id and sprint_id and cand.ephemeral_sprint_id != sprint_id:
+            continue
+        if not cand.ephemeral_sprint_id and cand.name not in participants:
+            continue
+        pending = _pending_unapplied_proposals_for_bot(root, cand.name, sprint_id=sprint_id)
+        if pending:
+            skipped.append({"bot": cand.name, "reason": f"pending_proposals:{len(pending)}"})
+            continue
+        try:
+            res = retire_bot(root, cand.name, reason=reason, force=False, now=now)
+            retired.append({"bot": cand.name, "retired_path": res["retired_path"]})
+        except (ActionError, BotSpecError, locking.LockError, OSError, ValueError) as exc:
+            skipped.append({"bot": cand.name, "reason": redact_secrets(str(exc))})
+    return {"retired": retired, "skipped": skipped}
 
 
 def preview_upsert_bot(
@@ -1752,27 +2096,36 @@ def preview_upsert_bot(
     try:
         if bots_dir.exists() or bots_dir.is_symlink():
             _assert_inside_dir(bots_dir, repo_root, label=".bots")
-        target_path = bots_dir / f"{name}.md"
+        default_path = bots_dir / f"{name}.md"
+        resolved_existing = (
+            _resolve_manifest_by_name(bots_dir, name)
+            if bots_dir.is_dir() and not bots_dir.is_symlink()
+            else None
+        )
+        target_path = resolved_existing if resolved_existing is not None else default_path
         if target_path.exists() or target_path.is_symlink():
-            _assert_inside_dir(target_path, bots_dir, label=f".bots/{name}.md")
+            _assert_inside_dir(target_path, bots_dir, label=f".bots/{target_path.name}")
         _check_spec_history_paths(repo_root, bcb_dir)
     except ActionError as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     if create_only and target_path.exists():
-        return {"error": f"Bot '{name}' already exists at .bots/{name}.md (create_only=True)."}
+        return {"error": f"Bot '{name}' already exists at .bots/{target_path.name} (create_only=True)."}
 
     existing_spec: BotSpec | None = None
     prior_manifest_sha256: str | None = None
     prior_text = ""
     if target_path.exists():
         try:
+            st = target_path.lstat()
+            if st.st_size > MAX_NOTE_BYTES:
+                return {"error": f"Existing manifest '.bots/{name}.md' exceeds {MAX_NOTE_BYTES} byte limit."}
             prior_bytes = target_path.read_bytes()
             prior_manifest_sha256 = hashlib.sha256(prior_bytes).hexdigest()
             prior_text = normalize_line_breaks(prior_bytes.decode("utf-8"))
             existing_spec = load_bot_spec(target_path, bots_dir)
         except (OSError, UnicodeDecodeError, BotSpecError) as exc:
-            return {"error": f"Unable to read existing manifest '.bots/{name}.md': {exc}"}
+            return {"error": f"Unable to read existing manifest '.bots/{name}.md': {redact_secrets(str(exc))}"}
 
     try:
         role = payload["role"] if "role" in payload else (existing_spec.role if existing_spec else None)
@@ -1827,7 +2180,70 @@ def preview_upsert_bot(
         elif existing_spec is not None:
             model_name = existing_spec.model_name
         else:
-            model_name = default_model_for_bot(name, role)
+            model_name = None
+
+        if "thinking_effort" in payload:
+            raw_te = payload["thinking_effort"]
+            if raw_te is None or (isinstance(raw_te, str) and not raw_te.strip()):
+                thinking_effort: str | None = None
+            else:
+                thinking_effort = validate_thinking_effort(raw_te, field_name="thinking_effort")
+        elif existing_spec is not None:
+            thinking_effort = existing_spec.thinking_effort
+        else:
+            thinking_effort = None
+
+        if "ephemeral" in payload:
+            raw_eph = payload["ephemeral"]
+            if type(raw_eph) is not bool:
+                raise ActionError("Field 'ephemeral' must be a boolean.")
+            ephemeral = raw_eph
+        elif existing_spec is not None:
+            ephemeral = existing_spec.ephemeral
+        else:
+            ephemeral = False
+
+        if existing_spec is not None and not existing_spec.ephemeral and ephemeral:
+            raise ActionError(
+                f"Cannot convert permanent bot '{name}' (.bots/{name}.md) to ephemeral."
+            )
+
+        if "ephemeral_sprint_id" in payload:
+            raw_sid = payload["ephemeral_sprint_id"]
+            if raw_sid is None or (isinstance(raw_sid, str) and not raw_sid.strip()):
+                ephemeral_sprint_id: str | None = None
+            elif isinstance(raw_sid, str) and SPRINT_ID_SPEC_RE.match(raw_sid.strip()):
+                ephemeral_sprint_id = raw_sid.strip()
+            else:
+                raise ActionError("Field 'ephemeral_sprint_id' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ or null.")
+        elif existing_spec is not None:
+            ephemeral_sprint_id = existing_spec.ephemeral_sprint_id
+        else:
+            ephemeral_sprint_id = None
+
+        if "skills" in payload:
+            raw_skills = payload["skills"]
+            if raw_skills is None:
+                skills_tuple: tuple[str, ...] = ()
+            elif isinstance(raw_skills, list):
+                cleaned_sk: list[str] = []
+                for s_item in raw_skills:
+                    if not isinstance(s_item, str):
+                        raise ActionError("Field 'skills' entries must be strings.")
+                    cs = s_item.strip()
+                    if not cs or ".." in cs or "/" in cs or "\\" in cs or not BOT_SKILL_NAME_RE.match(cs):
+                        raise ActionError(f"Invalid skill name '{s_item}'.")
+                    if cs not in cleaned_sk:
+                        cleaned_sk.append(cs)
+                if len(cleaned_sk) > MAX_SKILLS_PER_BOT:
+                    raise ActionError(f"Too many skills specified (max {MAX_SKILLS_PER_BOT}).")
+                skills_tuple = tuple(cleaned_sk)
+            else:
+                raise ActionError("Field 'skills' must be a list of strings or null.")
+        elif existing_spec is not None:
+            skills_tuple = existing_spec.skills
+        else:
+            skills_tuple = ()
 
         raw_goal = payload["goal"] if "goal" in payload else (existing_spec.goal if existing_spec else None)
         goal = _validate_single_line_text(raw_goal, field_name="goal", max_bytes=1024)
@@ -1937,8 +2353,7 @@ def preview_upsert_bot(
             else list(_DEFAULT_READONLY_TOOLS)
         )
         if (
-            explicit_dept_in_payload
-            and mode == "auto"
+            mode == "auto"
             and department in ("research", "audit")
             and role in ("bug_hunter", "security_hunter", "recursive_improver")
         ):
@@ -1961,6 +2376,10 @@ def preview_upsert_bot(
             version=existing_spec.version if existing_spec else "1.1.0",
             model_tier=model_tier,
             model_name=model_name,
+            thinking_effort=thinking_effort,
+            ephemeral=ephemeral,
+            ephemeral_sprint_id=ephemeral_sprint_id,
+            skills=skills_tuple,
             llm_backend=llm_backend,
             llm_endpoint=llm_endpoint,
             goal=goal,
@@ -1981,10 +2400,10 @@ def preview_upsert_bot(
             tmp_md.write_text(rendered_manifest, encoding="utf-8")
             load_bot_spec(tmp_md, tmp_root)
     except (ActionError, BotSpecError, LintError, ValueError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     manifest_sha256 = hashlib.sha256(rendered_manifest.encode("utf-8")).hexdigest()
-    diff_detail = _unified_diff(prior_text, rendered_manifest, f".bots/{name}.md")
+    diff_detail = _unified_diff(prior_text, rendered_manifest, f".bots/{target_path.name}")
 
     now_dt = _utc_now(now)
     token_record: dict[str, Any] = {
@@ -2046,6 +2465,9 @@ def preview_update_repo_config(
     existing_raw: dict[str, Any] = {}
     if cfg_path.exists():
         try:
+            st = cfg_path.lstat()
+            if st.st_size > 262_144:
+                return {"error": "Existing .bcb/config.yaml exceeds 256 KiB limit."}
             prior_bytes = cfg_path.read_bytes()
             prior_config_sha256 = hashlib.sha256(prior_bytes).hexdigest()
             prior_text = normalize_line_breaks(prior_bytes.decode("utf-8"))
@@ -2055,7 +2477,7 @@ def preview_update_repo_config(
             existing_raw = dict(loaded or {})
             existing_cfg = load_repo_config(cfg_path, repo_root=repo_root)
         except (OSError, UnicodeDecodeError, yaml.YAMLError, BotSpecError) as exc:
-            return {"error": f"Unable to load existing .bcb/config.yaml: {exc}"}
+            return {"error": f"Unable to load existing .bcb/config.yaml: {redact_secrets(str(exc))}"}
     else:
         existing_cfg = RepoConfig()
 
@@ -2066,6 +2488,24 @@ def preview_update_repo_config(
                 raise ActionError("Field 'default_mode' must be 'semi', 'auto', or null.")
         else:
             dm = existing_cfg.default_mode
+
+        if "default_model" in payload:
+            raw_dmod = payload["default_model"]
+            if raw_dmod is None or (isinstance(raw_dmod, str) and not raw_dmod.strip()):
+                dmod: str | None = None
+            else:
+                dmod = validate_model_id(raw_dmod, field_name="default_model")
+        else:
+            dmod = existing_cfg.default_model
+
+        if "default_thinking_effort" in payload:
+            raw_deff = payload["default_thinking_effort"]
+            if raw_deff is None or (isinstance(raw_deff, str) and not raw_deff.strip()):
+                deff: str | None = None
+            else:
+                deff = validate_thinking_effort(raw_deff, field_name="default_thinking_effort")
+        else:
+            deff = existing_cfg.default_thinking_effort
 
         if "min_oracle_score" in payload:
             raw_score = payload["min_oracle_score"]
@@ -2111,6 +2551,14 @@ def preview_update_repo_config(
         updated_cfg = dict(existing_raw)
         updated_cfg["version"] = existing_cfg.version
         updated_cfg["default_mode"] = dm
+        if dmod is not None:
+            updated_cfg["default_model"] = dmod
+        else:
+            updated_cfg.pop("default_model", None)
+        if deff is not None:
+            updated_cfg["default_thinking_effort"] = deff
+        else:
+            updated_cfg.pop("default_thinking_effort", None)
         if "worker_overrides" not in updated_cfg or updated_cfg["worker_overrides"] is None:
             updated_cfg["worker_overrides"] = dict(existing_cfg.worker_overrides)
         if tier_map:
@@ -2188,7 +2636,7 @@ def preview_update_repo_config(
             tmp_cfg.write_text(rendered_config, encoding="utf-8")
             load_repo_config(tmp_cfg, repo_root=tmp_dir, index_repo_root=repo_root)
     except (ActionError, BotSpecError, LintError, yaml.YAMLError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     config_sha256 = hashlib.sha256(rendered_config.encode("utf-8")).hexdigest()
     diff_detail = _unified_diff(prior_text, rendered_config, ".bcb/config.yaml")
@@ -2349,7 +2797,7 @@ def preview_queue_task(
             _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
         repo_cfg = load_repo_config(cfg_path, repo_root=repo_root)
     except (ActionError, BotSpecError, OSError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     try:
         raw_goal = payload.get("goal")
@@ -2412,7 +2860,7 @@ def preview_queue_task(
                 raise ActionError(f"Generated task filename '{filename}' is invalid.")
             dispatcher.validate_task_against_verdict(parsed, verdict, repo_root)
     except (ActionError, ActionVerdictError, BotSpecError, dispatcher.TaskValidationError, LintError, ValueError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     task_sha256 = hashlib.sha256(rendered_task.encode("utf-8")).hexdigest()
     diff_detail = _unified_diff("", rendered_task, f"inbox/{filename}")
@@ -2450,6 +2898,169 @@ def preview_queue_task(
     }
 
 
+def preview_test_intelligence(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run read-only live Decisions + Embeddings connection probe (`0` config writes, `0` key leaks)."""
+    if payload is not None and not isinstance(payload, Mapping):
+        return {"error": "test_intelligence requires a mapping or null payload."}
+    if isinstance(payload, Mapping):
+        extra_keys = sorted(set(payload.keys()) - ALLOWED_TEST_INTELLIGENCE_KEYS)
+        if extra_keys:
+            return {"error": f"Unexpected payload keys in test_intelligence: {', '.join(extra_keys)}"}
+    cfg_path = bcb_dir / "config.yaml"
+    try:
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        repo_cfg = load_repo_config(cfg_path, repo_root=repo_root) if cfg_path.exists() else RepoConfig()
+    except (ActionError, BotSpecError, OSError) as exc:
+        return {"error": redact_secrets(str(exc))}
+
+    from better_call_bot.intelligence import probe_intelligence_connection
+
+    probe = probe_intelligence_connection(repo_cfg.intelligence)
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "test_intelligence",
+        "repo_path": str(repo_root),
+        "note": note,
+        "probe": probe,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": redact_secrets(f"Failed to update approval store: {exc}")}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "test_intelligence",
+        "probe": probe,
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": bool(probe.get("ok")),
+            "detail": redact_secrets(str(probe.get("detail") or "")),
+        },
+    }
+
+
+def preview_index_memory(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate project memory indexing parameters and mint a 300s confirmation `approval_id`."""
+    raw_payload: Mapping[str, Any] = {}
+    if payload is not None:
+        if not isinstance(payload, Mapping):
+            return {"error": "index_memory requires a mapping or null payload."}
+        raw_payload = payload
+    extra_keys = sorted(set(raw_payload.keys()) - ALLOWED_INDEX_MEMORY_KEYS)
+    if extra_keys:
+        return {"error": f"Unexpected payload keys in index_memory: {', '.join(extra_keys)}"}
+    all_repos = raw_payload.get("all_repos", False)
+    if type(all_repos) is not bool:
+        return {"error": "Field 'all_repos' must be a boolean."}
+
+    cfg_path = bcb_dir / "config.yaml"
+    try:
+        if cfg_path.exists() or cfg_path.is_symlink():
+            _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+        repo_cfg = load_repo_config(cfg_path, repo_root=repo_root) if cfg_path.exists() else RepoConfig()
+    except (ActionError, BotSpecError, OSError) as exc:
+        return {"error": redact_secrets(str(exc))}
+
+    mem_cfg = repo_cfg.intelligence.memory
+    detail = (
+        f"Ready to index workspace '{repo_root.name}' ({'all repos' if all_repos else 'current repo'}) "
+        f"using {'live embeddings (' + mem_cfg.model + ')' if mem_cfg.enabled else '$0 local lexical FTS5'}."
+    )
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "index_memory",
+        "repo_path": str(repo_root),
+        "note": note,
+        "all_repos": all_repos,
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": redact_secrets(f"Failed to update approval store: {exc}")}
+
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "index_memory",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": detail,
+        },
+    }
+
+
+def _confirm_test_intelligence(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+) -> tuple[str, str | None, str]:
+    cfg_path = bcb_dir / "config.yaml"
+    if cfg_path.exists() or cfg_path.is_symlink():
+        _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+    repo_cfg = load_repo_config(cfg_path, repo_root=repo_root) if cfg_path.exists() else RepoConfig()
+    from better_call_bot.intelligence import probe_intelligence_connection
+
+    probe = probe_intelligence_connection(repo_cfg.intelligence)
+    outcome = "ok" if probe.get("ok") else "error"
+    return outcome, None, redact_secrets(str(probe.get("detail") or "Intelligence probe complete."))
+
+
+def _confirm_index_memory(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+) -> tuple[str, str | None, str]:
+    cfg_path = bcb_dir / "config.yaml"
+    if cfg_path.exists() or cfg_path.is_symlink():
+        _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
+    repo_cfg = load_repo_config(cfg_path, repo_root=repo_root) if cfg_path.exists() else RepoConfig()
+    from better_call_bot.intelligence import index_workspace_memory
+
+    roots: list[Path] = [repo_root]
+    if token.get("all_repos"):
+        try:
+            adapter = resolve_adapter(repo_root)
+            discovered = [t.repo_path for t in adapter.discover_workspaces()]
+            if discovered:
+                roots = discovered
+        except (ActionError, OSError, ValueError):
+            roots = [repo_root]
+    res = index_workspace_memory(
+        roots,
+        config=repo_cfg.intelligence.memory,
+    )
+    chunks = int(res.get("indexed_count", 0))
+    mode = str(res.get("mode") or "lexical_only")
+    emb = int(res.get("embedded_count", 0))
+    idx_path = str(res.get("index_path") or "") or None
+    detail = f"Indexed {chunks} memory chunk(s) (mode={mode}, embedded={emb})."
+    return "ok", idx_path, redact_secrets(detail)
+
+
 def preview_clear_stuck(
     repo_root: Path,
     bcb_dir: Path,
@@ -2476,7 +3087,7 @@ def preview_clear_stuck(
         _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
         ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
     except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     bots = ledger.get("bots") if isinstance(ledger, Mapping) else None
     entry = bots.get(cleaned_key) if isinstance(bots, Mapping) else None
@@ -2613,6 +3224,7 @@ def preview_init_repo(
                     version="1.1.0",
                     model_tier=item["model_tier"],
                     model_name=default_model_for_bot(b_name, item["role"]),
+                    thinking_effort=default_thinking_effort_for_bot(b_name, item["role"]),
                     llm_backend="ide",
                     llm_endpoint=None,
                     goal=item["goal"],
@@ -2630,7 +3242,7 @@ def preview_init_repo(
                 starter_files[b_name] = rendered_md
                 planned_paths.append(f"+ .bots/{b_name}.md ({item['role']}, semi/ide, enabled)")
     except (ActionError, LintError, ValueError, OSError, yaml.YAMLError) as exc:
-        return {"error": str(exc)}
+        return {"error": redact_secrets(str(exc))}
 
     if not planned_paths:
         return {"error": "Repository already has .bcb/config.yaml, bot-ledger.json, and all starter bots."}
@@ -2796,18 +3408,20 @@ def preview_action(
     except ActionError as exc:
         return {"error": str(exc)}
 
-    if action in ("upsert_bot", "update_repo_config", "queue_task", "clear_stuck", "init_repo"):
+    non_proposal_previews = {
+        "upsert_bot": preview_upsert_bot,
+        "update_repo_config": preview_update_repo_config,
+        "queue_task": preview_queue_task,
+        "clear_stuck": preview_clear_stuck,
+        "init_repo": preview_init_repo,
+        "test_intelligence": preview_test_intelligence,
+        "index_memory": preview_index_memory,
+    }
+    handler = non_proposal_previews.get(action)
+    if handler is not None:
         if not isinstance(proposal_id, str) or proposal_id.strip():
             return {"error": f"Action '{action}' requires an empty proposal_id."}
-        if action == "upsert_bot":
-            return preview_upsert_bot(repo_root, bcb_dir, payload, note=note_str, now=now)
-        if action == "update_repo_config":
-            return preview_update_repo_config(repo_root, bcb_dir, payload, note=note_str, now=now)
-        if action == "queue_task":
-            return preview_queue_task(repo_root, bcb_dir, payload, note=note_str, now=now)
-        if action == "init_repo":
-            return preview_init_repo(repo_root, bcb_dir, payload, note=note_str, now=now)
-        return preview_clear_stuck(repo_root, bcb_dir, payload, note=note_str, now=now)
+        return handler(repo_root, bcb_dir, payload, note=note_str, now=now)
 
     try:
         p_dir = _proposals_dir(repo_root)
@@ -2823,7 +3437,7 @@ def preview_action(
         if action in ("dismiss", "revise"):
             packet = {}
         else:
-            return {"error": f"Malformed proposal state-packet: {exc}"}
+            return {"error": redact_secrets(f"Malformed proposal state-packet: {exc}")}
 
     safe_id = bundle_dir.name
     rebase_status = str(packet.get("rebase_status") or "UNKNOWN")
@@ -2886,7 +3500,7 @@ def preview_action(
             json.JSONDecodeError,
             locking.LockError,
         ) as exc:
-            return {"error": f"Verification failed for '{safe_id}': {exc}"}
+            return {"error": redact_secrets(f"Verification failed for '{safe_id}': {exc}")}
     elif action == "revise":
         dry_run_ok = True
         detail = "Will record revision feedback and archive bundle to .bot-proposals/old/."
@@ -2927,6 +3541,103 @@ def preview_action(
             "detail": detail,
         },
     }
+
+
+def _settle_ledger_after_proposal_review(
+    repo_root: Path,
+    p_dir: Path,
+    source_bot_name: str | None,
+    *,
+    action: str,
+    proposal_id: str,
+    now_dt: datetime | None = None,
+) -> None:
+    """Transition a finished proposal's source bot from `ready` -> `idle` (or next ready proposal) under lock."""
+    if not source_bot_name:
+        return
+    ts = _utc_now(now_dt)
+    bcb_dir = _bcb_dir(repo_root)
+    try:
+        ledger_path = bcb_dir / "bot-ledger.json"
+        if (
+            ledger_path.exists()
+            and not ledger_path.is_symlink()
+            and not bcb_dir.is_symlink()
+            and not p_dir.is_symlink()
+        ):
+            lock_root = Path(os.path.realpath(p_dir)) if p_dir.exists() else p_dir
+            with locking.AtomicFileLock(lock_root / ".proposals"):
+                remaining_for_bot = [
+                    p
+                    for p in bundler.list_proposals(p_dir)
+                    if isinstance(p, Mapping)
+                    and str(p.get("bot_name") or "").strip() == source_bot_name
+                    and (action != "draft_pr" or str(p.get("proposal_id") or "").strip() != proposal_id)
+                ]
+                if not remaining_for_bot:
+                    for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
+                        stop_policy.transition_bot_stage_if_ready(
+                            ledger_path,
+                            candidate_key,
+                            target_stage="idle",
+                            stage_note=f"Returned to Bot Desks ({action})",
+                            now=ts,
+                        )
+                else:
+                    next_pid = str(remaining_for_bot[0].get("proposal_id") or "").strip() or None
+                    for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
+                        stop_policy.transition_bot_stage_if_ready(
+                            ledger_path,
+                            candidate_key,
+                            target_stage="ready",
+                            active_task_id=next_pid,
+                            stage_note=f"Ready: {next_pid}" if next_pid else "Ready for review",
+                            now=ts,
+                        )
+    except (ActionError, OSError, ValueError, locking.LockError, bundler.BundleError):
+        pass
+
+
+def record_cli_review_resolution(
+    repo_root: Path,
+    p_dir: Path,
+    source_bot_name: str | None,
+    *,
+    action: str,
+    proposal_id: str,
+    outcome: str = "ok",
+    result_path: str | None = None,
+    detail: str = "",
+    note: str = "",
+    now_dt: datetime | None = None,
+) -> None:
+    """Shared helper for CLI `bcb review`: settle ledger `ready -> idle` and append `.bcb/audit.jsonl`."""
+    ts = _utc_now(now_dt)
+    _settle_ledger_after_proposal_review(
+        repo_root,
+        p_dir,
+        source_bot_name,
+        action=action,
+        proposal_id=proposal_id,
+        now_dt=ts,
+    )
+    try:
+        _append_audit_event(
+            repo_root,
+            {
+                "timestamp": _iso_utc(ts),
+                "event": "cli_review",
+                "action": action,
+                "proposal_id": proposal_id,
+                "repo_path": str(repo_root),
+                "outcome": outcome,
+                "path": result_path,
+                "detail": redact_secrets(detail),
+                "note": redact_secrets(note) if note else "",
+            },
+        )
+    except (ActionError, OSError, locking.LockError):
+        pass
 
 
 def create_draft_pr_or_fallback(
@@ -2981,8 +3692,11 @@ def create_draft_pr_or_fallback(
     q_score = _safe_float(judge_data.get("q_score", 0.0), field_name="q_score")
     files_touched = judge_data.get("files_touched") or []
     files_md = "\n".join(f"- `{f}`" for f in files_touched) if files_touched else "- (none recorded)"
-    note_section = f"\n## Operator Note\n\n{note_str.strip()}\n" if note_str.strip() else ""
-    draft_md = (
+    check_no_secrets(summary, field_name="proposal summary.md")
+    safe_summary = redact_secrets(summary.strip())
+    safe_note = redact_secrets(note_str.strip())
+    note_section = f"\n## Operator Note\n\n{safe_note}\n" if safe_note else ""
+    draft_md = redact_secrets(
         f"# Draft PR Artifact: {safe_id}\n\n"
         f"- **Branch:** `{branch}`\n"
         f"- **Bot:** `{packet.get('bot_name', '')}` (`{packet.get('role', '')}`)\n"
@@ -2990,7 +3704,7 @@ def create_draft_pr_or_fallback(
         f"- **Patch SHA-256:** `{packet.get('patch_sha256', '')}`\n\n"
         f"## Files Touched\n\n{files_md}\n"
         f"{note_section}\n"
-        f"## Summary\n\n{summary.strip()}\n\n"
+        f"## Summary\n\n{safe_summary}\n\n"
         f"## Manual Promotion Commands\n\n"
         f"```bash\n"
         f"git push -u origin -- refs/heads/{branch}:refs/heads/{branch}\n"
@@ -3018,9 +3732,9 @@ def create_draft_pr_or_fallback(
         if push_proc.returncode == 0:
             pushed_branch = True
             pr_body = (
-                f"{summary.strip()}\n\n## Operator Note\n\n{note_str.strip()}"
-                if note_str.strip()
-                else summary
+                f"{safe_summary}\n\n## Operator Note\n\n{safe_note}"
+                if safe_note
+                else safe_summary
             )
             pr_proc = locking.run_noninteractive_subprocess(
                 [
@@ -3158,9 +3872,14 @@ def _confirm_upsert_bot(
     bots_dir = repo_root / ".bots"
     if bots_dir.exists() or bots_dir.is_symlink():
         _assert_inside_dir(bots_dir, repo_root, label=".bots")
-    target_path = bots_dir / f"{bot_name}.md"
+    resolved_existing = (
+        _resolve_manifest_by_name(bots_dir, bot_name)
+        if bots_dir.is_dir() and not bots_dir.is_symlink()
+        else None
+    )
+    target_path = resolved_existing if resolved_existing is not None else (bots_dir / f"{bot_name}.md")
     if target_path.exists() or target_path.is_symlink():
-        _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
+        _assert_inside_dir(target_path, bots_dir, label=f".bots/{target_path.name}")
     spec_history_old = _check_spec_history_paths(repo_root, bcb_dir)
 
     validate_markdown_note(rendered_manifest, check_banned_prose=False, field_name="bot manifest")
@@ -3170,19 +3889,21 @@ def _confirm_upsert_bot(
         tmp_md.write_text(rendered_manifest, encoding="utf-8")
         validated_spec = load_bot_spec(tmp_md, tmp_root)
 
-    bots_dir.mkdir(parents=True, exist_ok=True)
     lock_base = bcb_dir / f".bot-config-{bot_name}"
     with locking.AtomicFileLock(lock_base):
         if bots_dir.is_symlink():
             raise ActionError("Invalid .bots directory: symlink is forbidden.")
+        bots_dir.mkdir(parents=True, exist_ok=True)
         _assert_inside_dir(bots_dir, repo_root, label=".bots")
+        locked_existing = _resolve_manifest_by_name(bots_dir, bot_name)
+        target_path = locked_existing if locked_existing is not None else (bots_dir / f"{bot_name}.md")
         if target_path.exists() or target_path.is_symlink():
-            _assert_inside_dir(target_path, bots_dir, label=f".bots/{bot_name}.md")
+            _assert_inside_dir(target_path, bots_dir, label=f".bots/{target_path.name}")
         if target_path.exists():
             actual_prior_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
             if expected_prior_sha != actual_prior_sha:
                 raise ActionError(
-                    f"Manifest '.bots/{bot_name}.md' changed since preview (TOCTOU rejected)."
+                    f"Manifest '.bots/{target_path.name}' changed since preview (TOCTOU rejected)."
                 )
             _archive_copy_to_old(
                 target_path,
@@ -3192,7 +3913,7 @@ def _confirm_upsert_bot(
             )
         elif expected_prior_sha is not None:
             raise ActionError(
-                f"Manifest '.bots/{bot_name}.md' disappeared since preview (TOCTOU rejected)."
+                f"Manifest '.bots/{target_path.name}' disappeared since preview (TOCTOU rejected)."
             )
         bundler._atomic_write_text(target_path, rendered_manifest)
 
@@ -3200,7 +3921,7 @@ def _confirm_upsert_bot(
     return (
         "ok",
         str(target_path),
-        f"Saved bot manifest '.bots/{bot_name}.md' (enabled={validated_spec.enabled}).",
+        f"Saved bot manifest '.bots/{target_path.name}' (enabled={validated_spec.enabled}).",
     )
 
 
@@ -3230,11 +3951,16 @@ def _confirm_update_repo_config(
         tmp_cfg.write_text(rendered_config, encoding="utf-8")
         load_repo_config(tmp_cfg, repo_root=tmp_dir, index_repo_root=repo_root)
 
-    bcb_dir.mkdir(parents=True, exist_ok=True)
     with locking.AtomicFileLock(cfg_path):
+        if bcb_dir.is_symlink():
+            raise ActionError("Invalid .bcb directory: symlink is forbidden.")
+        bcb_dir.mkdir(parents=True, exist_ok=True)
+        _assert_inside_dir(bcb_dir, repo_root, label=".bcb")
         if cfg_path.exists() or cfg_path.is_symlink():
             _assert_inside_dir(cfg_path, bcb_dir, label="config.yaml")
         if cfg_path.exists():
+            if cfg_path.lstat().st_size > 262_144:
+                raise ActionError("Repo config '.bcb/config.yaml' exceeds 256 KiB limit.")
             actual_prior_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
             if expected_prior_sha != actual_prior_sha:
                 raise ActionError("Repo config '.bcb/config.yaml' changed since preview (TOCTOU rejected).")
@@ -3281,10 +4007,13 @@ def _resolve_ledger_bot_key(repo_root: Path, ledger: Mapping[str, Any], bot_name
 
 
 def _spawn_detached_inbox_worker(repo_root: Path, bot_name: str) -> None:
-    """Spawn non-interactive `bcb run <bot> --from-inbox` detached so `bcb-mcp` never blocks or leaks zombies."""
+    """Spawn non-interactive `bcb run <bot> --from-inbox` detached with `-P` / `PYTHONSAFEPATH=1`."""
+    child_env = dict(os.environ)
+    child_env["PYTHONSAFEPATH"] = "1"
     proc = subprocess.Popen(
-        [sys.executable, "-m", "better_call_bot.cli", "run", bot_name, "--from-inbox", "--repo", str(repo_root)],
+        [sys.executable, "-P", "-m", "better_call_bot.cli", "run", bot_name, "--from-inbox", "--repo", str(repo_root)],
         cwd=str(repo_root),
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -3458,6 +4187,10 @@ def confirm_action(
             outcome, result_path, detail = _confirm_clear_stuck(repo_root, bcb_dir, token, now_dt=now_dt)
         elif action == "init_repo":
             outcome, result_path, detail = _confirm_init_repo(repo_root, bcb_dir, token)
+        elif action == "test_intelligence":
+            outcome, result_path, detail = _confirm_test_intelligence(repo_root, bcb_dir, token)
+        elif action == "index_memory":
+            outcome, result_path, detail = _confirm_index_memory(repo_root, bcb_dir, token)
         else:
             source_bot_name: str | None = None
             try:
@@ -3568,50 +4301,21 @@ def confirm_action(
                 detail = f"Unsupported action '{action}'."
 
             if outcome == "ok" and action in ("apply", "draft_pr", "revise", "dismiss") and source_bot_name:
-                try:
-                    ledger_path = bcb_dir / "bot-ledger.json"
-                    if (
-                        ledger_path.exists()
-                        and not ledger_path.is_symlink()
-                        and not bcb_dir.is_symlink()
-                        and not p_dir.is_symlink()
-                    ):
-                        lock_root = Path(os.path.realpath(p_dir)) if p_dir.exists() else p_dir
-                        with locking.AtomicFileLock(lock_root / ".proposals"):
-                            remaining_for_bot = [
-                                p
-                                for p in bundler.list_proposals(p_dir)
-                                if isinstance(p, Mapping)
-                                and str(p.get("bot_name") or "").strip() == source_bot_name
-                                and (action != "draft_pr" or str(p.get("proposal_id") or "").strip() != proposal_id)
-                            ]
-                            if not remaining_for_bot:
-                                for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
-                                    stop_policy.transition_bot_stage_if_ready(
-                                        ledger_path,
-                                        candidate_key,
-                                        target_stage="idle",
-                                        stage_note=f"Returned to couch ({action})",
-                                        now=now_dt,
-                                    )
-                            else:
-                                next_pid = str(remaining_for_bot[0].get("proposal_id") or "").strip() or None
-                                for candidate_key in (f"{repo_root.name}::{source_bot_name}", source_bot_name):
-                                    stop_policy.transition_bot_stage_if_ready(
-                                        ledger_path,
-                                        candidate_key,
-                                        target_stage="ready",
-                                        active_task_id=next_pid,
-                                        stage_note=f"Ready: {next_pid}" if next_pid else "Ready for review",
-                                        now=now_dt,
-                                    )
-                except (OSError, ValueError, locking.LockError, bundler.BundleError):
-                    pass
+                _settle_ledger_after_proposal_review(
+                    repo_root,
+                    p_dir,
+                    source_bot_name,
+                    action=action,
+                    proposal_id=proposal_id,
+                    now_dt=now_dt,
+                )
     except (
         bundler.BundleError,
         BotSpecError,
         LintError,
         ActionError,
+        ValueError,
+        sqlite3.Error,
         FileNotFoundError,
         OSError,
         UnicodeDecodeError,
@@ -3620,7 +4324,9 @@ def confirm_action(
     ) as exc:
         outcome = "error"
         result_path = None
-        detail = str(exc)
+        detail = redact_secrets(str(exc))
+
+    detail = redact_secrets(detail)
 
     audit_record: dict[str, Any] = {
         "timestamp": _iso_utc(now_dt),
@@ -3772,14 +4478,19 @@ def get_audit_log(
     clamped = max(1, min(200, int(limit)))
     bcb_dir = _bcb_dir(repo_root)
     audit_path = bcb_dir / "audit.jsonl"
+    if audit_path.is_symlink():
+        raise ActionError("Invalid .bcb/audit.jsonl: symlink is forbidden.")
     if not audit_path.exists():
         return {"entries": []}
     _assert_inside_dir(audit_path, bcb_dir, label="audit.jsonl")
 
     entries: deque[dict[str, Any]] = deque(maxlen=clamped)
     with locking.AtomicFileLock(audit_path):
+        if audit_path.is_symlink():
+            raise ActionError("Invalid .bcb/audit.jsonl: symlink is forbidden.")
         if audit_path.is_file():
-            with audit_path.open("r", encoding="utf-8", errors="replace") as fh:
+            fd = os.open(audit_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     stripped = line.strip()
                     if not stripped:

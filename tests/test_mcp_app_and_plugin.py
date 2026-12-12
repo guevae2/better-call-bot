@@ -167,7 +167,7 @@ def test_dashboard_entrypoint_open_with_empty_args(tmp_path: Path, monkeypatch: 
     text = result.content[0].text
     assert len(text.encode("utf-8")) <= 512
     assert result.structured_content["repo_path"] == str(tmp_path.resolve())
-    assert result.structured_content["tab"] == "morning_review"
+    assert result.structured_content["tab"] == "workshop"
     assert result.structured_content["explicit_repo"] is False
     assert result.structured_content["explicit_tab"] is False
     assert isinstance(result.structured_content["pending_count"], int)
@@ -190,7 +190,7 @@ def test_dashboard_entrypoint_metadata_and_dual_entrypoints() -> None:
     assert meta["ui"]["resourceUri"] == "ui://bcb/dashboard.html"
     entrypoints = meta["com.google.antigravity/ui"]["entrypoints"]
     assert entrypoints == [
-        {"type": "aux_pane", "title": "BCB Morning Review"},
+        {"type": "aux_pane", "title": "BCB For Review"},
         {"type": "global", "title": "BCB Command Center"},
     ]
 
@@ -325,7 +325,7 @@ def test_host_capabilities_ui_state_persistence_atomic(tmp_path: Path, monkeypat
     sym_state = tmp_path / "sym_ui_state.json"
     sym_state.symlink_to(state_file)
     monkeypatch.setenv("BCB_UI_STATE_PATH", str(sym_state))
-    assert actions.load_ui_state()["active_tab"] == "morning_review"
+    assert actions.load_ui_state()["active_tab"] == "workshop"
     with pytest.raises(ValueError, match="symlink"):
         actions.save_ui_state(active_tab="fleet")
 

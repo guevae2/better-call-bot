@@ -170,6 +170,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     {
       type: "button",
       className: "bcb-btn bcb-btn-sm",
+      dataset: { focusKey: "workshop:stream-toggle" },
       attrs: { "aria-expanded": "false", title: "Toggle collapsible Live Stream panel" },
     },
     "Stream",
@@ -177,12 +178,14 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   const motionBtnEl = el("button", {
     type: "button",
     className: "bcb-btn bcb-btn-sm",
+    dataset: { focusKey: "workshop:motion-toggle" },
   });
   const roomGuideBtnEl = el(
     "button",
     {
       type: "button",
       className: "bcb-btn bcb-btn-sm",
+      dataset: { focusKey: "workshop:room-guide" },
       attrs: { "aria-expanded": "false", title: "Show plain-English Workshop room guide" },
     },
     "? Rooms",
@@ -211,7 +214,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         {
           type: "button",
           className: "bcb-workshop-theme-btn",
-          dataset: { workshopTheme: opt.id },
+          dataset: { workshopTheme: opt.id, focusKey: `workshop:theme:${opt.id}` },
           attrs: { title: opt.title, "aria-pressed": "false" },
           onClick: () => {
             engine.setWorkshopTheme(opt.id);
@@ -370,16 +373,17 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         el(
           "div",
           { className: "bcb-confirm-detail" },
-          "Add a worker spec in Fleet to watch bots route across stations.",
+          "Add a worker spec in Bots-Profile to watch bots route across stations.",
         ),
         el(
           "button",
           {
             type: "button",
             className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+            dataset: { focusKey: "workshop:create-bot" },
             onClick: () => opts.onAddBotInFleet(),
           },
-          "+ Add Bot in Fleet",
+          "+ Create New Bot",
         ),
       );
     }
@@ -440,7 +444,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         ? el(
             "div",
             { className: "bcb-confirm-detail" },
-            `${matchingProposals} proposal${matchingProposals === 1 ? "" : "s"} in Morning Review.`,
+            `${matchingProposals} proposal${matchingProposals === 1 ? "" : "s"} in For Review.`,
           )
         : null,
       el(
@@ -454,6 +458,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
                 {
                   type: "button",
                   className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+                  dataset: { focusKey: `workshop:run:${w.id}` },
                   disabled: !w.enabled || isRunBlocked || isWorking,
                   title: isWorking
                     ? "Worker is already running in background"
@@ -476,6 +481,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               {
                 type: "button",
                 className: "bcb-btn bcb-btn-danger bcb-btn-sm",
+                dataset: { focusKey: `workshop:clear-stuck:${w.id}` },
                 onClick: () => opts.onClearStuck?.(w.id),
               },
               "Clear STUCK",
@@ -486,18 +492,20 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           {
             type: "button",
             className: "bcb-btn bcb-btn-sm",
+            dataset: { focusKey: "workshop:open-review" },
             onClick: () => opts.onOpenMorningReview(),
           },
-          "Morning Review",
+          "For Review",
         ),
         el(
           "button",
           {
             type: "button",
             className: "bcb-btn bcb-btn-sm",
+            dataset: { focusKey: "workshop:open-fleet" },
             onClick: () => opts.onOpenFleet(),
           },
-          "Open in Fleet",
+          "Open in Bots-Profile",
         ),
       ),
     );
@@ -565,18 +573,20 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
             {
               type: "button",
               className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+              dataset: { focusKey: "workshop:open-review" },
               onClick: () => opts.onOpenMorningReview(),
             },
-            "Open in Morning Review",
+            "Open in For Review",
           ),
           el(
             "button",
             {
               type: "button",
               className: "bcb-btn bcb-btn-sm",
+              dataset: { focusKey: "workshop:open-fleet" },
               onClick: () => opts.onOpenFleet(),
             },
-            "Open in Fleet",
+            "Open in Bots-Profile",
           ),
         ),
       );
@@ -613,18 +623,20 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           {
             type: "button",
             className: "bcb-btn bcb-btn-sm",
+            dataset: { focusKey: "workshop:open-review" },
             onClick: () => opts.onOpenMorningReview(),
           },
-          "Morning Review",
+          "For Review",
         ),
         el(
           "button",
           {
             type: "button",
             className: "bcb-btn bcb-btn-sm",
+            dataset: { focusKey: "workshop:open-fleet" },
             onClick: () => opts.onOpenFleet(),
           },
-          "Open in Fleet",
+          "Open in Bots-Profile",
         ),
       ),
     );
@@ -647,7 +659,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const dataSig = snap.workers
       .map(
         (w) =>
-          `${w.id}:${w.enabled ? 1 : 0}:${w.rawRole}:${w.station}:${w.stage}:${w.status}:${propCountByBot.get(w.name) ?? 0}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}:${botNoteByKey.get(w.id) ?? ""}`,
+          `${w.id}:${w.enabled ? 1 : 0}:${lastBootingKeys.has(w.id) ? 1 : 0}:${w.rawRole}:${w.station}:${w.stage}:${w.status}:${w.walkProgress < 1 ? 1 : 0}:${propCountByBot.get(w.name) ?? 0}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}:${botNoteByKey.get(w.id) ?? ""}`,
       )
       .join("|");
     const fullKey = `${snap.workshopTheme}::${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
@@ -668,6 +680,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               {
                 type: "button",
                 className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
+                dataset: { focusKey: "workshop:clear-sel" },
                 onClick: () => engine.setSelectedTarget(null),
               },
               "Clear",
@@ -993,7 +1006,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               `Thread ${threadInfo.conversationId.slice(0, 6)}`,
             )
           : null,
-        el("button", { type: "button", className: "bcb-btn bcb-btn-sm", onClick: () => opts.onOpenMorningReview() }, "Review"),
+        el("button", { type: "button", className: "bcb-btn bcb-btn-sm", dataset: { focusKey: "workshop:stream-review" }, onClick: () => opts.onOpenMorningReview() }, "For Review"),
       ),
     );
     const nextFeedEl = streamPanelEl.querySelector<HTMLElement>(".bcb-stream-feed");

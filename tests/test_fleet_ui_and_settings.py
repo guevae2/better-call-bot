@@ -294,6 +294,8 @@ def test_dashboard_state_populates_bot_spec_metadata_and_repo_config(
     state = mcp_server.app_get_dashboard_state(repo_path=str(repo), run_conflict_tagger=False)
     assert state["repo_config"] == {
         "default_mode": "semi",
+        "default_model": None,
+        "default_thinking_effort": None,
         "min_oracle_score": 0.75,
         "test_command": ["pytest", "-q"],
         "lint_command": [],
@@ -639,6 +641,8 @@ def test_repo_config_update_preview_diff_confirm_and_archive(tmp_path: Path) -> 
     state = mcp_server.app_get_dashboard_state(repo_path=str(repo), run_conflict_tagger=False)
     assert state["repo_config"] == {
         "default_mode": "auto",
+        "default_model": None,
+        "default_thinking_effort": None,
         "min_oracle_score": 0.85,
         "test_command": ["pytest", "-q", "-x"],
         "lint_command": ["ruff", "check", "."],
@@ -757,24 +761,24 @@ def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
 
 
 def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.8.1"
+    assert __version__ == "1.9.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.8.1"
+    assert pyproject["project"]["version"] == "1.9.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.8.1"
+    assert plugin_json["version"] == "1.9.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.8.1"
+    assert ui_pkg["version"] == "1.9.0"
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.8.1"
+    assert ui_lock["version"] == "1.9.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
 
     for doc_rel in (
         "README.md",

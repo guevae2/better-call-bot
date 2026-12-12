@@ -13,6 +13,57 @@ export const FLOOR_MAX = 6.25;
 
 export const CORRIDOR_WAYPOINT: readonly [number, number] = [3.0, 3.0];
 
+export interface BotHomeDesk {
+  slot: number;
+  gx: number;
+  gy: number;
+  label: string;
+}
+
+export interface OfficeWallSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/**
+ * 2x4 Bay of Individual Bot Home Desks inside the Bot Desks office room
+ * ([3.85..7.0, 2.35..4.65]), kept strictly within [FLOOR_MIN, FLOOR_MAX]
+ * with pairwise isometric screen separation >= 7.8px.
+ */
+export const BOT_HOME_DESKS: readonly BotHomeDesk[] = [
+  { slot: 0, gx: 4.55, gy: 2.65, label: "Desk 1" },
+  { slot: 1, gx: 5.85, gy: 2.65, label: "Desk 2" },
+  { slot: 2, gx: 4.55, gy: 3.25, label: "Desk 3" },
+  { slot: 3, gx: 5.85, gy: 3.25, label: "Desk 4" },
+  { slot: 4, gx: 4.55, gy: 3.85, label: "Desk 5" },
+  { slot: 5, gx: 5.85, gy: 3.85, label: "Desk 6" },
+  { slot: 6, gx: 4.55, gy: 4.45, label: "Desk 7" },
+  { slot: 7, gx: 5.85, gy: 4.45, label: "Desk 8" },
+];
+
+/**
+ * Cutaway interior office partition walls with clear doorway openings leading
+ * through the central routing hub at (3.0, 3.0).
+ */
+export const OFFICE_WALLS: readonly OfficeWallSegment[] = [
+  { x1: 2.45, y1: 0, x2: 2.45, y2: 1.85 },
+  { x1: 4.85, y1: 0, x2: 4.85, y2: 1.85 },
+  { x1: 0, y1: 2.35, x2: 1.35, y2: 2.35 },
+  { x1: 2.05, y1: 2.35, x2: 3.15, y2: 2.35 },
+  { x1: 3.85, y1: 2.35, x2: 5.15, y2: 2.35 },
+  { x1: 5.95, y1: 2.35, x2: 7.0, y2: 2.35 },
+  { x1: 2.55, y1: 2.35, x2: 2.55, y2: 3.05 },
+  { x1: 2.55, y1: 3.85, x2: 2.55, y2: 4.65 },
+  { x1: 3.85, y1: 2.35, x2: 3.85, y2: 3.1 },
+  { x1: 3.85, y1: 3.95, x2: 3.85, y2: 4.65 },
+  { x1: 0, y1: 4.65, x2: 2.05, y2: 4.65 },
+  { x1: 2.85, y1: 4.65, x2: 4.4, y2: 4.65 },
+  { x1: 5.2, y1: 4.65, x2: 7.0, y2: 4.65 },
+  { x1: 3.6, y1: 5.25, x2: 3.6, y2: 7.0 },
+];
+
 export const STATION_SLOT_OFFSETS: readonly (readonly [number, number])[] = [
   [0.0, 0.0],
   [0.33, -0.33],
@@ -76,14 +127,14 @@ export const STATIONS: readonly StationDef[] = [
     gx: 5.0,
     gy: 5.6,
     clickable: true,
-    hitW: 34,
-    hitH: 28,
-    hitOffsetY: 11,
+    hitW: 24,
+    hitH: 20,
+    hitOffsetY: 8,
   },
   {
     id: "waiting_couch",
-    label: "Waiting Couch",
-    subtitle: "Idle & Standby",
+    label: "Bot Desks",
+    subtitle: "Idle & Home Workstations",
     gx: 5.2,
     gy: 3.4,
     clickable: true,
@@ -182,6 +233,14 @@ export function computeSlotPosition(
   let gx: number;
   let gy: number;
   if (r === 0) {
+    if (stationId === "waiting_couch") {
+      const desk = BOT_HOME_DESKS[slot];
+      return {
+        gx: clampFloorCoord(desk.gx),
+        gy: clampFloorCoord(desk.gy),
+        slot,
+      };
+    }
     const [ox, oy] = STATION_SLOT_OFFSETS[slot];
     gx = clampFloorCoord(st.gx + ox);
     gy = clampFloorCoord(st.gy + oy);

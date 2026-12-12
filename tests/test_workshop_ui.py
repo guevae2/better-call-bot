@@ -95,7 +95,7 @@ def test_valid_tabs_includes_workshop_and_default_stays_morning_review(tmp_path:
     assert actions.VALID_TABS == frozenset({"morning_review", "fleet", "workshop", "history"})
 
     loaded = actions.load_ui_state(ui_state_path=tmp_path / "missing-ui-state.json")
-    assert loaded["active_tab"] == "morning_review"
+    assert loaded["active_tab"] == "workshop"
 
 
 def test_save_and_load_ui_state_workshop_tab_and_invalid_fallback(tmp_path: Path) -> None:
@@ -111,7 +111,7 @@ def test_save_and_load_ui_state_workshop_tab_and_invalid_fallback(tmp_path: Path
 
     state_path.write_text(json.dumps({"active_tab": "bogus"}), encoding="utf-8")
     fallback = actions.load_ui_state(ui_state_path=state_path)
-    assert fallback["active_tab"] == "morning_review"
+    assert fallback["active_tab"] == "workshop"
 
 
 def test_open_bcb_dashboard_workshop_tab_and_default_tab(
@@ -128,11 +128,11 @@ def test_open_bcb_dashboard_workshop_tab_and_default_tab(
 
     default_res = mcp_server.open_bcb_dashboard(repo_path=str(repo))
     assert default_res.structured_content["explicit_tab"] is False
-    assert default_res.structured_content["tab"] == "morning_review"
+    assert default_res.structured_content["tab"] == "workshop"
 
     invalid_res = mcp_server.open_bcb_dashboard(repo_path=str(repo), tab="not_a_tab")
     assert invalid_res.structured_content["explicit_tab"] is False
-    assert invalid_res.structured_content["tab"] == "morning_review"
+    assert invalid_res.structured_content["tab"] == "workshop"
 
 
 def test_mcp_server_preserves_exact_7_tool_contract() -> None:
@@ -626,24 +626,24 @@ def test_ui_node_unit_suite_passes() -> None:
 
 
 def test_v1_3_0_cross_file_version_parity(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.8.1"
+    assert __version__ == "1.9.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.8.1"
+    assert pyproject["project"]["version"] == "1.9.0"
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.8.1"
+    assert plugin_json["version"] == "1.9.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.8.1"
+    assert ui_pkg["version"] == "1.9.0"
 
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.8.1"
+    assert ui_lock["version"] == "1.9.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
 
 
 def test_workshop_theme_ui_state_persistence_validation_and_html_markers(

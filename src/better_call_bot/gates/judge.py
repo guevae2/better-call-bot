@@ -431,6 +431,7 @@ def score_proposal(
     role: str,
     s_test: int,
     patch_text: str,
+    is_digest: bool = False,
     blast_radius_loc: int = 0,
     files_touched: Sequence[str] = (),
     outside_module_ast_ratio: float = 0.0,
@@ -463,9 +464,15 @@ def score_proposal(
         files_touched=files_tuple,
         recent_blame_deleted=recent_blame_deleted,
     )
-    s_diff = compute_s_diff(patch_text)
+    valid_digest = bool(is_digest and role == "project_researcher" and not str(patch_text or "").strip())
+    if valid_digest:
+        s_diff = 1.0 if binary_test == 1 else 0.0
+        if binary_test == 1:
+            strength = max(strength, 1.0)
+    else:
+        s_diff = compute_s_diff(patch_text)
 
-    if s_diff == 0.0:
+    if s_diff == 0.0 and not valid_digest:
         return JudgeResult(
             proposal_id=proposal_id,
             role=role,

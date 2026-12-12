@@ -32,9 +32,17 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GitHub fine-grained PAT (github_pat_)", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
     ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}")),
     ("Google API key (AIza)", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("Google AI key (AQ.)", re.compile(r"\bAQ\.[0-9A-Za-z._-]{24,}")),
     ("Google OAuth client secret (GOCSPX)", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}")),
     ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
-    ("Bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}")),
+    (
+        "Bearer / API token",
+        re.compile(
+            r"(?i:\bAuthorization\s*[:=]\s*['\"]?(?:Bearer|Token|ApiKey)\s+[A-Za-z0-9._+/=-]{12,})"
+            r"|(?i:\bBearer\s+(?=[A-Za-z0-9._+/=-]{16,})(?=[A-Za-z0-9._+/=-]*(?:\d|[._+/=-]|[a-z][A-Z]))[A-Za-z0-9._+/=-]{16,})"
+        ),
+    ),
+    ("JWT token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     (
         "Basic auth header",
         re.compile(
@@ -46,11 +54,11 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Inline .env secret assignment",
         re.compile(
-            r"(?im)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]+_)?"
-            r"(?:api_?key|api_?token|secret(?:_key|_access_key)?|client_secret|"
-            r"(?:access|refresh|auth|bearer)_token|token|signing_key|"
-            r"private_key|password|passwd|pwd)\s*[:=]\s*"
-            r"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|[^\s'\"#]{8,})"
+            r"(?im)(?:^|[^A-Za-z0-9_-])['\"]?(?:x[-_](?:goog[-_])?api[-_]?key|"
+            r"(?:[A-Za-z0-9_-]+[-_])?(?:api[-_]?key|api[-_]?token|secret(?:[-_]key|[-_]access[-_]key)?|client[-_]secret|"
+            r"(?:access|refresh|auth|bearer)[-_]token|token|signing[-_]key|"
+            r"private[-_]key|password|passwd|pwd))['\"]?\s*[:=]\s*"
+            r"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|[^\s'\"#,;}{]{8,})"
         ),
     ),
     ("US SSN PII", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),

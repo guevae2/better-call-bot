@@ -139,7 +139,7 @@ def test_p11_confirm_resolution_idle_and_race_guard(
     after_entry = json.loads(ledger_path.read_text())["bots"]["demo-repo::bug-hunter"]
     assert after_entry["stage"] == "idle"
     assert after_entry["active_task_id"] is None
-    assert any("Returned to couch (apply)" in (e.get("note") or "") for e in after_entry["stage_log"])
+    assert any("Returned to Bot Desks (apply)" in (e.get("note") or "") for e in after_entry["stage_log"])
 
     # Race guard: transition_bot_stage_if_ready MUST NOT overwrite an active worktree stage
     stop_policy.record_bot_stage(ledger_path, "demo-repo::bug-hunter", stage="worktree", stage_note="New run")
@@ -276,15 +276,15 @@ def test_p11_keep_worktree_on_quarantine_and_status_merges_manifests(
 
 
 def test_p11_v1_6_0_parity_mcp_7_tools_and_skill_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.8.1"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.8.1"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.8.1"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.8.1"
+    assert __version__ == "1.9.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.9.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.9.0"
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.8.1"
+    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
 
     # Exact 7-tool MCP contract & 5-key ui_state preserved
     async def _list_tools() -> list[str]:
