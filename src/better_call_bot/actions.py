@@ -32,7 +32,7 @@ from better_call_bot.action_gate import (
     evaluate_action_verdict,
 )
 from better_call_bot.adapters import resolve_adapter
-from better_call_bot.gates import stop_policy
+from better_call_bot.gates import stop_policy, watchdog
 from better_call_bot.gates.judge import ROLE_CRITICALITY
 from better_call_bot.linter import (
     LintError,
@@ -885,9 +885,15 @@ def _scan_bots_and_exceptions(
 ) -> list[dict[str, Any]]:
     bots_by_key: dict[str, dict[str, Any]] = {}
     failure_sig_by_key: dict[str, str | None] = {}
+    ledger_blocked_reason_by_key: dict[str, str | None] = {}
     spec_mtime_by_key: dict[str, datetime] = {}
     ledger_path = bcb_dir / "bot-ledger.json"
     now_dt = _utc_now(now)
+    stall_threshold_s = (
+        repo_config.watchdog.stage_stall_seconds
+        if repo_config is not None
+        else 900
+    )
     live_lease_ids_cached: set[str] | None = None
 
     def _has_active_live_lease() -> bool:
@@ -916,6 +922,14 @@ def _scan_bots_and_exceptions(
         try:
             _assert_inside_dir(ledger_path, bcb_dir, label="bot-ledger.json")
             ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
+            stalled_by_key = {
+                item["bot_key"]: int(item["stale_seconds"])
+                for item in watchdog.check_stage_stalls(
+                    ledger,
+                    stall_seconds=stall_threshold_s,
+                    now=now_dt,
+                )
+            }
             raw_bots = ledger.get("bots") if isinstance(ledger, dict) else {}
             if isinstance(raw_bots, dict):
                 for key, entry in sorted(raw_bots.items()):
@@ -984,15 +998,23 @@ def _scan_bots_and_exceptions(
                         "active_task_id": active_task_id,
                         "stage_note": stage_note,
                         "stage_log": stop_policy.sanitize_stage_log(entry.get("stage_log")),
+                        "rescue_attempted": bool(entry.get("rescue_attempted", False)),
+                        "stale_stage_seconds": stalled_by_key.get(str(key)),
                     }
                     raw_sig = entry.get("last_failure_sig")
                     failure_sig_by_key[str(key)] = (
-                        str(raw_sig).strip()
+                        _redact_and_truncate(str(raw_sig), 128)
                         if raw_sig is not None and str(raw_sig).strip()
                         else None
                     )
+                    raw_br = entry.get("blocked_reason")
+                    ledger_blocked_reason_by_key[str(key)] = (
+                        _redact_and_truncate(raw_br, 140)
+                        if isinstance(raw_br, str) and raw_br.strip()
+                        else None
+                    )
                     if status == "STUCK":
-                        sig = entry.get("last_failure_sig")
+                        sig = failure_sig_by_key.get(str(key))
                         exceptions.append(
                             {
                                 "kind": "STUCK",
@@ -1050,6 +1072,8 @@ def _scan_bots_and_exceptions(
                     "active_task_id": None,
                     "stage_note": None,
                     "stage_log": [],
+                    "rescue_attempted": False,
+                    "stale_stage_seconds": None,
                     "department": spec.department,
                     "model_name": None,
                     "watch_globs": [],
@@ -1201,10 +1225,13 @@ def _scan_bots_and_exceptions(
         blocked_reason: str | None = None
         if bot.get("status") == "STUCK" or bot.get("stage") == "stuck":
             sig = failure_sig_by_key.get(key)
+            ledger_br = ledger_blocked_reason_by_key.get(key)
             exc_detail = stuck_detail_by_source.get(key) or (
                 stuck_detail_by_source.get(bot_name) if bot_name else None
             )
-            if sig and (not exc_detail or len(exc_detail) > 140):
+            if ledger_br:
+                raw_reason = ledger_br
+            elif sig and (not exc_detail or len(exc_detail) > 140):
                 raw_reason = f"STUCK (last_failure_sig={sig})"
             elif exc_detail:
                 raw_reason = exc_detail
@@ -1221,6 +1248,9 @@ def _scan_bots_and_exceptions(
         bot["last_updated"] = last_updated
         bot["last_title"] = last_title
         bot["blocked_reason"] = blocked_reason
+        bot["last_failure_sig"] = failure_sig_by_key.get(key)
+        bot.setdefault("rescue_attempted", False)
+        bot.setdefault("stale_stage_seconds", None)
         result.append(bot)
     return result
 
@@ -1415,16 +1445,24 @@ def get_dashboard_state(
     }
 
 
+def _redact_audit_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_secrets(val)
+    if isinstance(val, dict):
+        return {k: _redact_audit_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_audit_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_redact_audit_value(v) for v in val]
+    return val
+
+
 def _append_audit_event(repo_root: Path, record: dict[str, Any]) -> None:
     bcb_dir = _bcb_dir(repo_root)
     audit_path = bcb_dir / "audit.jsonl"
     if audit_path.exists() or audit_path.is_symlink():
         _assert_inside_dir(audit_path, bcb_dir, label="audit.jsonl")
-    sanitized = dict(record)
-    for field in ("note", "detail", "reason"):
-        val = sanitized.get(field)
-        if isinstance(val, str) and val:
-            sanitized[field] = redact_secrets(val)
+    sanitized = _redact_audit_value(dict(record))
     locking.append_jsonl_locked(audit_path, sanitized)
 
 

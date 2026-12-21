@@ -261,3 +261,16 @@ proposal without mutating the primary branch.
   - `bcb review --list|--show|--apply|--draft-pr|--revise|--dismiss --json` emits uniform `{"ok": true|false, ...}` envelopes while keeping legacy non-`--json` output backward-compatible.
   - `bcb skills list --match` and `bcb sprint fanout` strip stop words, enforce `min_score >= 0.75`, and surface explicit `skill_gap` / `filtered_low_confidence` signals instead of injecting noisy weak skills.
   - `bcb decide --kind route --phase <PHASE> --department <DEPT>` and `bcb sprint fanout` keep `decision_advice` strictly phase-coherent (`phase_coherent: true`), and mid-sprint `bcb stage` preserves `active_task_id` when `--task-id` is omitted.
+
+## Open-Plan Workshop, 2-Layer Watchdog & Alignment Gate, and 1-Shot Auto-Rescue (`v1.11.0`)
+
+- **Option A `8×8` Open-Plan Studio & Auto-Squad Visibility:**
+  - Workshop drops all `14` interior walls in favor of outer cutaway back walls (`x=0`, `y=0`), `4` colored recessed floor zone rugs, and `3` department **Team Desk Pods** (`12` primary desks, `>= 1.25`-tile spacing) rendered dynamically only for visible bots.
+  - Default **Auto-Squad** filter displays `participants ∪ active_bots` during active sprints (or completed sprints with unapplied proposals) and `enabled: true` bots when idle, while **Safety Override** keeps any `STUCK`, booting, or active bot visible at all times (`STUCK` routes to the clickable **Alert** station). Toggle **`Squad / All Bots`** and **`Spotlight: ON | OFF`** locally in the Workshop header (`7` MCP tools & `5` `ui_state` keys preserved; **Bots-Profile** always stays unfiltered).
+- **2-Layer Watchdog (`$0`) + Decisions API Alignment Gate (`0` Output Tokens):**
+  - `bcb sprint fanout` (`BUILD`) persists `sprint_owned_globs` on `.bcb/sprint.json` so file ownership survives `AUDIT` transitions.
+  - `bcb watchdog check` and `bcb submit` deterministically enforce `changed_files ⊆ allowed_owns` (`scope_fence_violation`, exit `2`), `0` writes for `audit`/`research` (`readonly_violation`, exit `2`), and diff-churn caps (`50` files / `3,000` LOC, `--allow-large-diff` audited bypass). `bcb watchdog sweep [--auto-trip-stuck]` detects stalled stages (`> 900 s`) while `get_dashboard_state` surfaces `stale_stage_seconds` read-only (`0` writes).
+  - `bcb decide --kind align` (`POST /v1beta/decisions`, `0` output tokens, fail-open offline) gates `bcb submit` during sprints (`--check-alignment` / `--skip-alignment`), bouncing `SCOPE_DRIFT` or `INCOMPLETE` at confidence `>= 0.70` with exit code `3` while preserving the worktree for Auto-Rescue.
+- **Strictly Bounded 1-Shot Auto-Rescue & Workshop Alert Recovery:**
+  - Rendered concurrent workflows embed `max_auto_rescues_per_bot = 1` (`--no-auto-rescue` to opt out) using `compute_rescue_escalation` (effort bump → Tier 3 Deep model escalation → distinct `bug_hunter` handoff → fresh diagnostic retry), re-activating the rescued bot via `bcb sprint fanout`, and failing closed to `STUCK` (`rescue_attempted: true`) on a second failure.
+  - Clicking a `STUCK` bot or the clickable **Alert** beacon in Workshop exposes `blocked_reason`, `rescue_attempted`, **Clear STUCK**, and 1-click **Retry Stronger** (reusing 2-step `clear_stuck` confirmation + pre-filled **Run Task** drawer).

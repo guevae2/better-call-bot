@@ -1,20 +1,24 @@
+import type { BotDepartment } from "../types.ts";
 import type { PropId, StationDef, StationId } from "./types.ts";
 
 export const LOGICAL_W = 320;
 export const LOGICAL_H = 180;
-export const GRID_SIZE = 7;
-export const TILE_W = 36;
-export const TILE_H = 18;
+export const GRID_SIZE = 8;
+export const TILE_W = 32;
+export const TILE_H = 16;
 export const ORIGIN_X = 160;
-export const ORIGIN_Y = 38;
+export const ORIGIN_Y = 32;
 
 export const FLOOR_MIN = 0.45;
-export const FLOOR_MAX = 6.25;
+export const FLOOR_MAX = 7.45;
 
-export const CORRIDOR_WAYPOINT: readonly [number, number] = [3.0, 3.0];
+export const CORRIDOR_WAYPOINT: readonly [number, number] = [3.8, 3.8];
+
+export type TeamPodId = "command_research" | "build" | "audit";
 
 export interface BotHomeDesk {
   slot: number;
+  pod: TeamPodId;
   gx: number;
   gy: number;
   label: string;
@@ -27,42 +31,64 @@ export interface OfficeWallSegment {
   y2: number;
 }
 
+export interface FloorZoneRug {
+  id: "pipeline" | "command_research" | "build" | "audit";
+  label: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  tint: "cyan" | "violet" | "amber" | "emerald";
+}
+
+export const FLOOR_ZONE_RUGS: readonly FloorZoneRug[] = [
+  { id: "pipeline", label: "Pipeline", x1: 0.35, y1: 0.35, x2: 3.85, y2: 3.85, tint: "cyan" },
+  { id: "command_research", label: "Command & Research", x1: 4.10, y1: 0.35, x2: 6.60, y2: 2.75, tint: "violet" },
+  { id: "build", label: "Build Pod", x1: 4.10, y1: 3.15, x2: 6.60, y2: 5.55, tint: "amber" },
+  { id: "audit", label: "Audit Pod", x1: 0.35, y1: 4.25, x2: 2.90, y2: 6.75, tint: "emerald" },
+];
+
+export function podForDepartment(dept: BotDepartment): TeamPodId {
+  if (dept === "command" || dept === "research") return "command_research";
+  if (dept === "audit") return "audit";
+  return "build";
+}
+
+export const POD_NEIGHBOR_ORDER: Record<TeamPodId, readonly TeamPodId[]> = {
+  command_research: ["command_research", "build", "audit"],
+  build: ["build", "command_research", "audit"],
+  audit: ["audit", "build", "command_research"],
+};
+
 /**
- * 2x4 Bay of Individual Bot Home Desks inside the Bot Desks office room
- * ([3.85..7.0, 2.35..4.65]), kept strictly within [FLOOR_MIN, FLOOR_MAX]
- * with pairwise isometric screen separation >= 7.8px.
+ * 3 Department Team Desk Pods (12 primary home desks: 4 Command/Research,
+ * 4 Build, 4 Audit) inside the 8x8 Option A Open-Plan Studio.
+ * Pairwise desk separation >= 1.25 tiles (>= 1.15 required);
+ * desk-to-station clearance >= 1.33 tiles (>= 1.10 required).
  */
 export const BOT_HOME_DESKS: readonly BotHomeDesk[] = [
-  { slot: 0, gx: 4.55, gy: 2.65, label: "Desk 1" },
-  { slot: 1, gx: 5.85, gy: 2.65, label: "Desk 2" },
-  { slot: 2, gx: 4.55, gy: 3.25, label: "Desk 3" },
-  { slot: 3, gx: 5.85, gy: 3.25, label: "Desk 4" },
-  { slot: 4, gx: 4.55, gy: 3.85, label: "Desk 5" },
-  { slot: 5, gx: 5.85, gy: 3.85, label: "Desk 6" },
-  { slot: 6, gx: 4.55, gy: 4.45, label: "Desk 7" },
-  { slot: 7, gx: 5.85, gy: 4.45, label: "Desk 8" },
+  // Command & Research Pod (slots 0..3)
+  { slot: 0, pod: "command_research", gx: 4.65, gy: 0.90, label: "Cmd/Res 1" },
+  { slot: 1, pod: "command_research", gx: 5.95, gy: 0.90, label: "Cmd/Res 2" },
+  { slot: 2, pod: "command_research", gx: 4.65, gy: 2.15, label: "Cmd/Res 3" },
+  { slot: 3, pod: "command_research", gx: 5.95, gy: 2.15, label: "Cmd/Res 4" },
+  // Build Pod (slots 4..7)
+  { slot: 4, pod: "build", gx: 4.65, gy: 3.70, label: "Build 1" },
+  { slot: 5, pod: "build", gx: 5.95, gy: 3.70, label: "Build 2" },
+  { slot: 6, pod: "build", gx: 4.65, gy: 4.95, label: "Build 3" },
+  { slot: 7, pod: "build", gx: 5.95, gy: 4.95, label: "Build 4" },
+  // Audit Pod (slots 8..11)
+  { slot: 8, pod: "audit", gx: 0.95, gy: 4.85, label: "Audit 1" },
+  { slot: 9, pod: "audit", gx: 2.25, gy: 4.85, label: "Audit 2" },
+  { slot: 10, pod: "audit", gx: 0.95, gy: 6.10, label: "Audit 3" },
+  { slot: 11, pod: "audit", gx: 2.25, gy: 6.10, label: "Audit 4" },
 ];
 
 /**
- * Cutaway interior office partition walls with clear doorway openings leading
- * through the central routing hub at (3.0, 3.0).
+ * Option A Open-Plan Studio: 0 interior partition walls.
+ * Only outer cutaway back walls on x=0 and y=0 are rendered.
  */
-export const OFFICE_WALLS: readonly OfficeWallSegment[] = [
-  { x1: 2.45, y1: 0, x2: 2.45, y2: 1.85 },
-  { x1: 4.85, y1: 0, x2: 4.85, y2: 1.85 },
-  { x1: 0, y1: 2.35, x2: 1.35, y2: 2.35 },
-  { x1: 2.05, y1: 2.35, x2: 3.15, y2: 2.35 },
-  { x1: 3.85, y1: 2.35, x2: 5.15, y2: 2.35 },
-  { x1: 5.95, y1: 2.35, x2: 7.0, y2: 2.35 },
-  { x1: 2.55, y1: 2.35, x2: 2.55, y2: 3.05 },
-  { x1: 2.55, y1: 3.85, x2: 2.55, y2: 4.65 },
-  { x1: 3.85, y1: 2.35, x2: 3.85, y2: 3.1 },
-  { x1: 3.85, y1: 3.95, x2: 3.85, y2: 4.65 },
-  { x1: 0, y1: 4.65, x2: 2.05, y2: 4.65 },
-  { x1: 2.85, y1: 4.65, x2: 4.4, y2: 4.65 },
-  { x1: 5.2, y1: 4.65, x2: 7.0, y2: 4.65 },
-  { x1: 3.6, y1: 5.25, x2: 3.6, y2: 7.0 },
-];
+export const OFFICE_WALLS: readonly OfficeWallSegment[] = [];
 
 export const STATION_SLOT_OFFSETS: readonly (readonly [number, number])[] = [
   [0.0, 0.0],
@@ -75,13 +101,24 @@ export const STATION_SLOT_OFFSETS: readonly (readonly [number, number])[] = [
   [-0.24, -0.64],
 ];
 
+const STUCK_ALARM_SLOT_OFFSETS: readonly (readonly [number, number])[] = [
+  [0.0, 0.0],
+  [-0.36, 0.36],
+  [-0.70, -0.26],
+  [-0.52, -0.68],
+  [0.06, -0.60],
+  [0.26, 0.70],
+  [-0.10, 1.05],
+  [-0.62, 0.88],
+];
+
 export const STATIONS: readonly StationDef[] = [
   {
     id: "inbox_bench",
     label: "Inbox Bench",
     subtitle: "Queue & Intake",
-    gx: 1.2,
-    gy: 1.2,
+    gx: 1.10,
+    gy: 1.10,
     clickable: true,
     hitW: 34,
     hitH: 24,
@@ -91,8 +128,8 @@ export const STATIONS: readonly StationDef[] = [
     id: "work_terminal",
     label: "Work Terminal",
     subtitle: "Active Coding & Fixing",
-    gx: 1.2,
-    gy: 3.4,
+    gx: 1.10,
+    gy: 3.10,
     clickable: true,
     hitW: 34,
     hitH: 26,
@@ -102,8 +139,8 @@ export const STATIONS: readonly StationDef[] = [
     id: "test_rig",
     label: "Test Rig",
     subtitle: "Oracle & Verification",
-    gx: 3.5,
-    gy: 1.2,
+    gx: 3.10,
+    gy: 1.10,
     clickable: true,
     hitW: 36,
     hitH: 26,
@@ -113,8 +150,8 @@ export const STATIONS: readonly StationDef[] = [
     id: "judge_desk",
     label: "Judge Desk",
     subtitle: "Scoring & Pending Review",
-    gx: 2.2,
-    gy: 5.6,
+    gx: 3.80,
+    gy: 6.60,
     clickable: true,
     hitW: 34,
     hitH: 26,
@@ -124,33 +161,33 @@ export const STATIONS: readonly StationDef[] = [
     id: "ready_shelf",
     label: "Ready Shelf",
     subtitle: "Approved & Merge Ready",
-    gx: 5.0,
-    gy: 5.6,
+    gx: 5.75,
+    gy: 6.60,
     clickable: true,
-    hitW: 24,
-    hitH: 20,
+    hitW: 26,
+    hitH: 22,
     hitOffsetY: 8,
   },
   {
     id: "waiting_couch",
     label: "Bot Desks",
-    subtitle: "Idle & Home Workstations",
-    gx: 5.2,
-    gy: 3.4,
+    subtitle: "Team Pods & Home Workstations",
+    gx: 3.30,
+    gy: 3.30,
     clickable: true,
-    hitW: 36,
+    hitW: 34,
     hitH: 24,
     hitOffsetY: 8,
   },
   {
     id: "stuck_alarm",
-    label: "Stuck Alarm",
-    subtitle: "Blocked Beacon",
-    gx: 5.8,
-    gy: 1.2,
-    clickable: false,
-    hitW: 20,
-    hitH: 26,
+    label: "Alert",
+    subtitle: "Blocked Beacon & Auto-Rescue",
+    gx: 7.05,
+    gy: 2.95,
+    clickable: true,
+    hitW: 26,
+    hitH: 28,
     hitOffsetY: 10,
   },
 ];
@@ -170,12 +207,9 @@ export function getClickableStations(): StationDef[] {
 /**
  * Returns the visual draw coordinates for a station prop, shifted slightly
  * back-left so workers standing at slot 0..7 remain cleanly visible in front
- * of tall furniture while staying inside room walls (>= 0.5).
+ * of tall furniture while staying inside floor bounds (>= 0.5).
  */
 export function getPropDrawCoords(prop: StationDef): { gx: number; gy: number } {
-  if (!prop.clickable) {
-    return { gx: prop.gx, gy: prop.gy };
-  }
   return {
     gx: Math.max(0.5, prop.gx - 0.35),
     gy: Math.max(0.5, prop.gy - 0.35),
@@ -199,7 +233,7 @@ export function clampFloorCoord(v: number): number {
   return Math.max(FLOOR_MIN, Math.min(FLOOR_MAX, v));
 }
 
-const OUTER_CHEVRON_OFFSETS: readonly (readonly [number, number])[] = [
+export const OUTER_CHEVRON_OFFSETS: readonly (readonly [number, number])[] = [
   [1.36, 0.0],
   [1.46, -0.58],
   [1.46, 0.58],
@@ -210,16 +244,159 @@ const OUTER_CHEVRON_OFFSETS: readonly (readonly [number, number])[] = [
   [2.52, 0.66],
 ];
 
-const STUCK_ALARM_OUTER_OFFSETS: readonly (readonly [number, number])[] = [
-  [-1.25, 0.55],
-  [-1.7, 0.15],
-  [-1.85, 0.9],
-  [-2.25, 1.45],
-  [-2.55, 0.95],
-  [-2.7, 1.8],
-  [-2.15, 2.2],
-  [-2.95, 2.3],
+const STATION_OUTER_RING_SLOTS: Record<StationId, readonly (readonly [number, number])[]> = {
+  inbox_bench: [
+    [2.15, 2.05],
+    [1.95, 3.85],
+    [3.85, 1.95],
+    [2.45, 4.35],
+    [4.35, 2.45],
+    [1.65, 4.45],
+    [4.45, 1.65],
+    [3.45, 4.35],
+  ],
+  work_terminal: [
+    [0.85, 4.35],
+    [1.65, 4.35],
+    [2.45, 4.35],
+    [0.85, 5.15],
+    [1.65, 5.15],
+    [2.45, 5.15],
+    [1.25, 5.95],
+    [2.05, 5.95],
+  ],
+  test_rig: [
+    [4.35, 0.85],
+    [4.35, 1.65],
+    [4.35, 2.45],
+    [5.15, 0.85],
+    [5.15, 1.65],
+    [5.15, 2.45],
+    [5.95, 0.95],
+    [5.75, 1.75],
+  ],
+  waiting_couch: [
+    [3.50, 2.05],
+    [3.50, 4.25],
+    [3.50, 4.95],
+    [2.15, 4.15],
+    [2.05, 2.05],
+    [4.15, 2.95],
+    [4.15, 4.45],
+    [2.85, 4.95],
+  ],
+  judge_desk: [
+    [3.65, 5.15],
+    [4.25, 5.35],
+    [2.95, 5.15],
+    [3.65, 4.45],
+    [4.45, 4.55],
+    [2.75, 4.45],
+    [4.65, 3.85],
+    [2.15, 5.35],
+  ],
+  ready_shelf: [
+    [5.55, 5.15],
+    [6.25, 5.25],
+    [4.85, 5.15],
+    [5.55, 4.45],
+    [6.35, 4.55],
+    [4.75, 4.45],
+    [5.55, 3.75],
+    [6.45, 3.85],
+  ],
+  stuck_alarm: [
+    [5.80, 3.50],
+    [5.35, 3.10],
+    [5.20, 3.85],
+    [4.80, 4.40],
+    [4.50, 3.90],
+    [4.35, 4.75],
+    [4.90, 5.15],
+    [4.10, 5.25],
+  ],
+};
+
+/**
+ * Clear perimeter & open-bay overflow desk slots for fleets exceeding the 12
+ * primary Team Pod desks (bots 13..22). Every slot maintains >= 1.20 tiles
+ * clearance from all 12 BOT_HOME_DESKS, >= 1.10 tiles from all 7 STATIONS,
+ * >= 1.20 tiles pairwise separation inside [FLOOR_MIN, FLOOR_MAX], and stays
+ * clear of the Painted Island water cove ([6.65..8, 6.65..8]).
+ */
+export const OVERFLOW_DESK_BANDS: readonly (readonly [number, number])[] = [
+  // East perimeter band (clear of Cmd/Res Pod, Build Pod, and Alert at 7.05, 2.95)
+  [7.25, 1.45],
+  [7.25, 4.45],
+  [7.25, 5.85],
+  // Open studio central bay (replaces old [7.25, 7.25] island water cove slot)
+  [3.45, 2.20],
+  // South perimeter band (clear of Audit Pod, Judge Desk, and Ready Shelf)
+  [1.45, 7.35],
+  [2.65, 7.35],
+  [4.75, 7.35],
+  // Open studio central bays (clear of Pipeline, Audit Pod, and Build Pod)
+  [3.45, 5.05],
+  [2.15, 2.15],
+  [2.15, 3.65],
 ];
+
+function clampOutOfIslandCove(gx: number, gy: number): { gx: number; gy: number } {
+  let x = clampFloorCoord(gx);
+  let y = clampFloorCoord(gy);
+  if (x > 6.65 && y > 6.65) {
+    if (x - 6.65 <= y - 6.65) x = 6.65;
+    else y = 6.65;
+  }
+  return { gx: x, gy: y };
+}
+
+export function computeOverflowDeskPosition(overflowIndex: number): { gx: number; gy: number } {
+  const idx = Math.max(0, Math.trunc(overflowIndex));
+  const ring = Math.floor(idx / OVERFLOW_DESK_BANDS.length);
+  const slot = idx % OVERFLOW_DESK_BANDS.length;
+  const [bx, by] = OVERFLOW_DESK_BANDS[slot];
+  if (ring === 0) {
+    return clampOutOfIslandCove(bx, by);
+  }
+
+  // Ring 1+ (23+ bots): offset deterministically and repel away from all 12
+  // primary desks and all 7 stations while staying inside [FLOOR_MIN, FLOOR_MAX]
+  // and clear of the Painted Island water cove ([6.65..8, 6.65..8]).
+  const angle = slot * 2.399963229728653 + ring * 0.85;
+  const radius = 0.45 * ring;
+  let { gx, gy } = clampOutOfIslandCove(bx + Math.cos(angle) * radius, by + Math.sin(angle) * radius);
+  const minClearance = 0.95;
+  for (let iter = 0; iter < 12; iter++) {
+    let moved = false;
+    for (const d of BOT_HOME_DESKS) {
+      const dx = gx - d.gx;
+      const dy = gy - d.gy;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minClearance) {
+        const push = minClearance - dist + 0.05;
+        const nx = dist > 1e-4 ? dx / dist : Math.cos(angle + iter);
+        const ny = dist > 1e-4 ? dy / dist : Math.sin(angle + iter);
+        ({ gx, gy } = clampOutOfIslandCove(gx + nx * push, gy + ny * push));
+        moved = true;
+      }
+    }
+    for (const st of STATIONS) {
+      const dx = gx - st.gx;
+      const dy = gy - st.gy;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minClearance) {
+        const push = minClearance - dist + 0.05;
+        const nx = dist > 1e-4 ? dx / dist : Math.cos(angle + iter);
+        const ny = dist > 1e-4 ? dy / dist : Math.sin(angle + iter);
+        ({ gx, gy } = clampOutOfIslandCove(gx + nx * push, gy + ny * push));
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  return clampOutOfIslandCove(gx, gy);
+}
 
 export function computeSlotPosition(
   stationId: StationId,
@@ -227,58 +404,35 @@ export function computeSlotPosition(
   ring = 0,
 ): { gx: number; gy: number; slot: number } {
   const st = getStationDef(stationId);
+  const r = Math.max(0, Math.trunc(ring));
+  if (r === 0 && stationId === "waiting_couch") {
+    const deskCount = BOT_HOME_DESKS.length;
+    const deskSlot = ((Math.trunc(slotIndex) % deskCount) + deskCount) % deskCount;
+    const desk = BOT_HOME_DESKS[deskSlot];
+    return {
+      gx: clampFloorCoord(desk.gx),
+      gy: clampFloorCoord(desk.gy),
+      slot: deskSlot,
+    };
+  }
+
   const slot = ((Math.trunc(slotIndex) % STATION_SLOT_OFFSETS.length) + STATION_SLOT_OFFSETS.length) %
     STATION_SLOT_OFFSETS.length;
-  const r = Math.max(0, Math.trunc(ring));
   let gx: number;
   let gy: number;
   if (r === 0) {
-    if (stationId === "waiting_couch") {
-      const desk = BOT_HOME_DESKS[slot];
-      return {
-        gx: clampFloorCoord(desk.gx),
-        gy: clampFloorCoord(desk.gy),
-        slot,
-      };
-    }
-    const [ox, oy] = STATION_SLOT_OFFSETS[slot];
+    const offsets = st.id === "stuck_alarm" ? STUCK_ALARM_SLOT_OFFSETS : STATION_SLOT_OFFSETS;
+    const [ox, oy] = offsets[slot];
     gx = clampFloorCoord(st.gx + ox);
     gy = clampFloorCoord(st.gy + oy);
-  } else if (st.id === "stuck_alarm") {
-    const [ox, oy] = STUCK_ALARM_OUTER_OFFSETS[slot];
-    const scale = 1 + (r - 1) * 0.18;
-    gx = clampFloorCoord(st.gx + ox * scale);
-    gy = clampFloorCoord(st.gy + oy * scale);
   } else {
-    const dx = 3.15 - st.gx;
-    const dy = 3.35 - st.gy;
-    const len = Math.hypot(dx, dy) || 1;
-    const fx = dx / len;
-    const fy = dy / len;
-    const lx = -fy;
-    const ly = fx;
-    const [fwd, lat] = OUTER_CHEVRON_OFFSETS[slot];
-    const f = fwd + (r - 1) * 0.45;
-    gx = clampFloorCoord(st.gx + fx * f + lx * lat);
-    gy = clampFloorCoord(st.gy + fy * f + ly * lat);
-    // Repel away from every other station's furniture prop so outer-ring bots never stand on neighbor stations.
-    for (let pass = 0; pass < 3; pass++) {
-      for (const other of STATIONS) {
-        if (other.id === st.id) continue;
-        const op = getPropDrawCoords(other);
-        const ox = gx - op.gx;
-        const oy = gy - op.gy;
-        const dist = Math.hypot(ox, oy);
-        if (dist < 1.05) {
-          const push = (1.08 - dist) / (dist || 1);
-          gx = clampFloorCoord(gx + ox * push);
-          gy = clampFloorCoord(gy + oy * push);
-        }
-      }
-    }
-    if (gx > 5.35 && gy > 5.35) {
-      if (gx - 5.35 <= gy - 5.35) gx = 5.35;
-      else gy = 5.35;
+    const [bx, by] = STATION_OUTER_RING_SLOTS[st.id][slot];
+    const step = (r - 1) * 0.35;
+    gx = clampFloorCoord(bx + step);
+    gy = clampFloorCoord(by + step);
+    if (gx > 6.35 && gy > 6.35) {
+      if (gx - 6.35 <= gy - 6.35) gx = 6.35;
+      else gy = 6.35;
     }
   }
   return {

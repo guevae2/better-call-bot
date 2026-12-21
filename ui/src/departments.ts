@@ -210,13 +210,13 @@ export const FIELD_HELP_TIPS: Record<string, string> = {
 };
 
 export const WORKSHOP_ROOM_GUIDE: ReadonlyArray<{ station: string; plain: string }> = [
-  { station: "Bot Desks", plain: "Idle at own station" },
+  { station: "Team Pods", plain: "Idle at Department Desk" },
   { station: "Inbox", plain: "Reading Task" },
-  { station: "Desk", plain: "Writing Code" },
-  { station: "Lab", plain: "Running Checks" },
-  { station: "Bench", plain: "Scoring Quality" },
-  { station: "Counter", plain: "Ready for Review" },
-  { station: "Alarm", plain: "Needs Attention" },
+  { station: "Work Terminal", plain: "Writing Code" },
+  { station: "Test Lab", plain: "Running Checks" },
+  { station: "Judge", plain: "Scoring Quality" },
+  { station: "For Review", plain: "Ready to Apply" },
+  { station: "Alert", plain: "STUCK / Retry Stronger" },
 ];
 
 export interface UserGuideSection {
@@ -255,10 +255,11 @@ export const BCB_USER_GUIDE_SECTIONS: readonly UserGuideSection[] = [
   },
   {
     id: "office",
-    title: "4. Office Workshop Rooms & Bot Desks",
+    title: "4. Open-Plan Studio Workshop, Team Pods & Auto-Squad",
     bullets: [
-      "Partitioned Office Rooms keep each workflow clear: Inbox Bench -> Work Desk -> Test Lab -> Scoring Bench -> For Review Counter (+ Stuck Alarm).",
-      "Bot Desks (2x4 bay): Every idle bot has its own home station (#1..#8). When triggered, bots walk through the central corridor and leave their home monitor dimmed until finished.",
+      "Open-Plan 8x8 Studio (0 interior walls): Outer architectural back walls and colored floor rugs frame Inbox -> Work Terminal -> Test Lab -> Judge -> For Review plus the clickable Alert beacon.",
+      "3 Department Team Pods (12 primary desks): Command & Research, Build, and Audit pods dynamically draw desks only for visible bots; use Squad / All Bots and Spotlight toggles in the Workshop header.",
+      "Safety Override & Alert Recovery: STUCK bots always appear at the clickable Alert beacon (even outside a sprint squad) with Clear STUCK and 1-click Retry Stronger recovery.",
     ],
   },
 ];

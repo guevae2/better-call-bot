@@ -325,6 +325,7 @@ def record_ledger_run(
     proposal_created: bool = False,
     last_proposal_id: str | None = None,
     failure_sig: str | None = None,
+    rescue_attempted: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically record a run into `.bcb/bot-ledger.json`."""
@@ -398,14 +399,23 @@ def record_ledger_run(
         elif status == "skipped_guard":
             # Never clear STUCK, consume daily run quota, or starve cooldown on a guard skip.
             final_status = "STUCK" if prev_stuck else status
-            final_failure_sig = prev_sig
+            final_failure_sig = (
+                redact_secrets(" ".join(str(prev_sig).splitlines()).strip())[:128]
+                if prev_sig is not None and str(prev_sig).strip()
+                else None
+            )
         else:
             consecutive_failures += 1
             if status == "STUCK" or (
                 failure_sig is not None and prev_sig == failure_sig and consecutive_failures >= 2
             ):
                 final_status = "STUCK"
-            final_failure_sig = failure_sig if failure_sig is not None else prev_sig
+            raw_sig_out = failure_sig if failure_sig is not None else prev_sig
+            final_failure_sig = (
+                redact_secrets(" ".join(str(raw_sig_out).splitlines()).strip())[:128]
+                if raw_sig_out is not None and str(raw_sig_out).strip()
+                else None
+            )
 
         # Only freeze last_trigger_hash on terminal outcomes ("ok" or "STUCK") so transient
         # failures/retries do not poison Gate 1 into skipping future runs on the same commit.
@@ -415,6 +425,12 @@ def record_ledger_run(
             next_trigger_hash = prev.get("last_trigger_hash")
 
         next_last_run_at = prev.get("last_run_at") if status == "skipped_guard" else iso_now
+        if rescue_attempted is not None:
+            next_rescue_attempted = bool(rescue_attempted)
+        elif status == "ok":
+            next_rescue_attempted = False
+        else:
+            next_rescue_attempted = bool(prev.get("rescue_attempted", False))
         next_entry: dict[str, Any] = {
             "enabled": bool(prev.get("enabled", True)),
             "status": final_status,
@@ -426,8 +442,11 @@ def record_ledger_run(
             "runs_date": today_str if (same_day or status != "skipped_guard") else prev.get("runs_date", today_str),
             "consecutive_failures": consecutive_failures,
             "last_failure_sig": final_failure_sig,
+            "rescue_attempted": next_rescue_attempted,
             "tokens_window": pruned_window,
         }
+        if isinstance(prev.get("blocked_reason"), str) and prev["blocked_reason"].strip() and final_status == "STUCK":
+            next_entry["blocked_reason"] = redact_secrets(" ".join(prev["blocked_reason"].splitlines()).strip())[:140]
         for stage_key in ("stage", "stage_updated_at"):
             if stage_key in prev:
                 next_entry[stage_key] = prev[stage_key]
@@ -553,6 +572,9 @@ def record_bot_stage(
     active_sprint_id: Any = _UNSET,
     stage_note: str | None = None,
     preserve_task_id: bool = False,
+    rescue_attempted: bool | None = None,
+    failure_sig: str | None = None,
+    blocked_reason: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically record bot lifecycle `stage`, `stage_updated_at`, `active_task_id`, `stage_note`, and `stage_log`."""
@@ -611,6 +633,18 @@ def record_bot_stage(
         entry["stage"] = stage
         if stage == "stuck":
             entry["status"] = "STUCK"
+            if failure_sig is not None:
+                clean_sig = redact_secrets(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip())[:128]
+                entry["last_failure_sig"] = clean_sig or None
+            if blocked_reason is not None:
+                clean_br = redact_secrets(" ".join(str(blocked_reason).replace("\x00", "").splitlines()).strip())
+                entry["blocked_reason"] = (clean_br[:137].rstrip() + "...") if len(clean_br) > 140 else (clean_br or None)
+            elif clean_note is not None:
+                entry["blocked_reason"] = clean_note
+        if rescue_attempted is not None:
+            entry["rescue_attempted"] = bool(rescue_attempted)
+        else:
+            entry.setdefault("rescue_attempted", False)
         entry["stage_updated_at"] = iso_now
         if stage == "idle":
             entry["active_task_id"] = None
@@ -977,7 +1011,10 @@ def clear_stuck_bot(
         entry = bots.get(cleaned_key)
         if not isinstance(entry, dict):
             return state
-        was_stuck = str(entry.get("status") or "").upper() == "STUCK" or entry.get("stage") == "stuck"
+        was_stuck = (
+            str(entry.get("status") or "").strip().upper() == "STUCK"
+            or str(entry.get("stage") or "").strip().lower() == "stuck"
+        )
         if not was_stuck:
             state_box["cleared"] = False
             return state
@@ -985,6 +1022,8 @@ def clear_stuck_bot(
         entry["status"] = "idle"
         entry["consecutive_failures"] = 0
         entry["last_failure_sig"] = None
+        entry["rescue_attempted"] = False
+        entry["blocked_reason"] = None
         entry["active_task_id"] = None
         entry["active_sprint_id"] = None
         entry["stage"] = "idle"
@@ -1004,3 +1043,36 @@ def clear_stuck_bot(
 
     updated = update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})
     return updated, bool(state_box["cleared"])
+
+
+def mark_bot_stuck(
+    ledger_path: str | Path,
+    bot_key: str,
+    *,
+    blocked_reason: str,
+    failure_sig: str | None = None,
+    rescue_attempted: bool = False,
+    active_task_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically mark a bot `STUCK` with redacted `blocked_reason`, `last_failure_sig`, and `rescue_attempted`."""
+    single_reason = " ".join(str(blocked_reason or "Bot marked STUCK").replace("\x00", "").splitlines()).strip()
+    redacted_reason = redact_secrets(single_reason) or "Bot marked STUCK"
+    if len(redacted_reason) > 140:
+        redacted_reason = redacted_reason[:137].rstrip() + "..."
+    clean_sig = (
+        redact_secrets(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip())[:128]
+        if failure_sig is not None
+        else None
+    )
+    return record_bot_stage(
+        ledger_path,
+        bot_key,
+        stage="stuck",
+        active_task_id=active_task_id,
+        stage_note=redacted_reason,
+        rescue_attempted=bool(rescue_attempted),
+        failure_sig=clean_sig,
+        blocked_reason=redacted_reason,
+        now=now,
+    )

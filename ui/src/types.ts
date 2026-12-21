@@ -114,6 +114,7 @@ export interface SprintStateSummary {
   max_parallel?: number;
   active_bots?: ActiveBotSlot[];
   participants?: string[];
+  sprint_owned_globs?: Record<string, string[]>;
   shared_worktree: string | null;
   shared_branch: string | null;
   proposal_id?: string | null;
@@ -164,6 +165,9 @@ export interface BotFleetItem {
   last_updated?: string | null;
   last_title?: string | null;
   blocked_reason?: string | null;
+  last_failure_sig?: string | null;
+  rescue_attempted?: boolean;
+  stale_stage_seconds?: number | null;
   stage_log?: BotStageLogEntry[];
 }
 
@@ -279,12 +283,20 @@ export interface HostCapabilityFlags {
   hasServerTools: boolean;
 }
 
+export interface RetryStrongerPrefill {
+  botKey: string;
+  goal: string;
+  body: string;
+}
+
 export interface PendingConfirmation {
   approvalId: string;
   expiresAt: string;
   expiresAtMs: number;
   proposalId: string;
   drawerKey?: string;
+  targetBotKey?: string;
+  retryStronger?: RetryStrongerPrefill;
   action: PreviewActionType;
   note: string;
   preview: PreviewSummary;

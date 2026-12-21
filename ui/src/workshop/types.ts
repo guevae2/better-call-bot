@@ -1,12 +1,17 @@
+import type { BotDepartment } from "../types.ts";
+
 export type StationId =
   | "inbox_bench"
   | "work_terminal"
   | "test_rig"
   | "judge_desk"
   | "ready_shelf"
-  | "waiting_couch";
+  | "waiting_couch"
+  | "stuck_alarm";
 
-export type PropId = StationId | "stuck_alarm";
+export type PropId = StationId;
+
+export type FloorFilterMode = "auto" | "all";
 
 export type RoleId = "scanner" | "fixer" | "tester" | "reviewer" | "worker";
 
@@ -36,11 +41,15 @@ export interface WorkshopWorkerState {
   name: string;
   role: RoleId;
   rawRole: string;
+  department: BotDepartment;
   stage: string;
   status: string;
   enabled: boolean;
   station: StationId;
-  slotIndex: number; // 0..7 deterministic collision ring slot
+  slotIndex: number; // 0..11 deterministic pod desk / collision ring slot
+  homeDeskGx: number;
+  homeDeskGy: number;
+  visibilityReason: string;
   fromX: number;
   fromY: number;
   x: number;
@@ -56,6 +65,9 @@ export interface WorkshopWorkerState {
   bubbleRemainingMs: number;
   lastTitle: string | null;
   blockedReason: string | null;
+  lastFailureSig?: string | null;
+  rescueAttempted?: boolean;
+  staleStageSeconds?: number | null;
   lastUpdated: string | null;
 }
 

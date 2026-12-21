@@ -11,12 +11,16 @@ import {
   CORRIDOR_WAYPOINT,
   FLOOR_MAX,
   FLOOR_MIN,
+  FLOOR_ZONE_RUGS,
+  GRID_SIZE,
   LOGICAL_H,
   LOGICAL_W,
   OFFICE_WALLS,
+  OVERFLOW_DESK_BANDS,
   STATION_SLOT_OFFSETS,
   STATIONS,
   computeIntegerScale,
+  computeOverflowDeskPosition,
   computeSlotPosition,
   getPropDrawCoords,
   getStationDef,
@@ -26,15 +30,23 @@ import {
 import { hitTestWorkshop } from "./src/workshop/hitTest.ts";
 import { DARK_PALETTE, LIGHT_PALETTE } from "./src/workshop/palettes.ts";
 import {
+  BACK_WALL_HEIGHT_HD,
+  HD_H,
+  HD_SCALE,
+  HD_W,
+  SPOTLIGHT_IDLE_ALPHA,
   buildRenderPassItems,
   computeHomeDeskDepth,
   computeOfficeWallDepth,
+  isWorkerDimmedBySpotlight,
   resolveBotAppearance,
   subdivideOfficeWall,
 } from "./src/workshop/renderer.ts";
 import {
   BUBBLE_DURATION_MS,
   WALK_DURATION_MS,
+  filterVisibleWorkshopBots,
+  isSprintFocusActive,
   mapBotToStation,
   mapRole,
   smoothstep,
@@ -84,9 +96,10 @@ test("FR-P7-02: dimetric gridToScreen/screenToGrid roundtrip, stations, and 3-pa
 
   assert.equal(STATIONS.length, 7);
   const stuckAlarm = getStationDef("stuck_alarm");
-  assert.equal(stuckAlarm.clickable, false);
-  assert.equal(stuckAlarm.gx, 5.8);
-  assert.equal(stuckAlarm.gy, 1.2);
+  assert.equal(stuckAlarm.clickable, true);
+  assert.equal(stuckAlarm.label, "Alert");
+  assert.equal(stuckAlarm.gx, 7.05);
+  assert.equal(stuckAlarm.gy, 2.95);
 
   for (const id of [
     "inbox_bench",
@@ -95,6 +108,7 @@ test("FR-P7-02: dimetric gridToScreen/screenToGrid roundtrip, stations, and 3-pa
     "judge_desk",
     "ready_shelf",
     "waiting_couch",
+    "stuck_alarm",
   ]) {
     assert.equal(getStationDef(id).clickable, true);
   }
@@ -181,7 +195,7 @@ test("FR-P7-04: role/stage mapping, 8-slot separation >= 7.8px, floor clamp, and
     ["scoring", "judge_desk"],
     ["ready", "ready_shelf"],
     ["idle", "waiting_couch"],
-    ["stuck", "waiting_couch"],
+    ["stuck", "stuck_alarm"],
   ];
   for (const [stage, expectedStation] of stageCases) {
     assert.equal(mapBotToStation({ stage, status: "active" }).station, expectedStation);
@@ -206,9 +220,9 @@ test("FR-P7-04: role/stage mapping, 8-slot separation >= 7.8px, floor clamp, and
   }
   assert.equal(pairsChecked, 28);
 
-  // Verify floor clamping AND >= 7.8px separation across ALL 6 stations (clamped positions)
+  // Verify floor clamping AND >= 7.8px separation across ALL clickable stations (clamped positions)
   assert.equal(FLOOR_MIN, 0.45);
-  assert.equal(FLOOR_MAX, 6.25);
+  assert.equal(FLOOR_MAX, 7.45);
   for (const st of STATIONS) {
     if (!st.clickable) continue;
     const positions = [];
@@ -385,7 +399,7 @@ test("FR-P7-05 & FR-P7-07: WorkshopEngine rAF gating (0/12/60 fps) and theme pre
   assert.equal(scheduled.size, 0);
 });
 
-test("FR-P7-08: hitTestWorkshop prioritizes frontmost worker and ignores stuck_alarm", () => {
+test("FR-P7-08: hitTestWorkshop prioritizes frontmost worker and resolves clickable Alert (stuck_alarm)", () => {
   const workers = syncWorkersSnapshot([], [
     { bot_key: "back-bot", name: "back-bot", role: "bug_hunter", enabled: true, status: "active", stage: "worktree", runs_today: 0, last_run_at: null },
     { bot_key: "front-bot", name: "front-bot", role: "project_researcher", enabled: true, status: "active", stage: "scoring", runs_today: 0, last_run_at: null },
@@ -421,10 +435,15 @@ test("FR-P7-08: hitTestWorkshop prioritizes frontmost worker and ignores stuck_a
     }
   }
 
-  // stuck_alarm MUST NOT be clickable
+  // Phase 16 FR-05: stuck_alarm ("Alert") MUST be clickable
   const alarm = getStationDef("stuck_alarm");
   const alarmPos = gridToScreen(alarm.gx, alarm.gy);
-  assert.equal(hitTestWorkshop(alarmPos.sx, alarmPos.sy - 8, []), null);
+  const hitAlarm = hitTestWorkshop(alarmPos.sx, alarmPos.sy - 6, []);
+  assert.ok(hitAlarm);
+  assert.equal(hitAlarm.kind, "station");
+  if (hitAlarm.kind === "station") {
+    assert.equal(hitAlarm.station, "stuck_alarm");
+  }
 });
 
 test("FR-P7-01 & FR-P7-09: UI integration markers and security scan compliance", () => {
@@ -714,7 +733,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.10\.0"/);
+  assert.match(appSrc, /version: "1\.11\.0"/);
   // Workshop onRunBot must NOT kick user to Bots-Profile tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -967,12 +986,15 @@ test("FR-P14: v1.9.0 plain UX helpers, 6-level effort clamping, 3-tier defaults,
   assert.equal(BOT_QUICK_TEMPLATES.every((t) => t.model_name === "" && t.thinking_effort === ""), true);
   assert.ok(BCB_USER_GUIDE_SECTIONS.length === 4);
   assert.ok(WORKSHOP_ROOM_GUIDE.length >= 7);
-  assert.equal(WORKSHOP_ROOM_GUIDE[0].station, "Bot Desks");
+  assert.equal(WORKSHOP_ROOM_GUIDE[0].station, "Team Pods");
+  assert.ok(WORKSHOP_ROOM_GUIDE.some((r) => r.station === "Alert"));
   assert.ok(Object.keys(FIELD_HELP_TIPS).length >= 21);
 
-  // Office floorplan geometry invariants (14 walls + 8 desks)
-  assert.equal(OFFICE_WALLS.length, 14);
-  assert.equal(BOT_HOME_DESKS.length, 8);
+  // Phase 16 Option A Open-Plan Studio geometry invariants (0 interior walls + 12 Team Pod desks)
+  assert.equal(GRID_SIZE, 8);
+  assert.equal(OFFICE_WALLS.length, 0);
+  assert.equal(FLOOR_ZONE_RUGS.length, 4);
+  assert.equal(BOT_HOME_DESKS.length, 12);
   assert.equal(getStationDef("waiting_couch").label, "Bot Desks");
   for (let i = 0; i < BOT_HOME_DESKS.length; i++) {
     const pos = computeSlotPosition("waiting_couch", i, 0);
@@ -980,77 +1002,20 @@ test("FR-P14: v1.9.0 plain UX helpers, 6-level effort clamping, 3-tier defaults,
     assert.equal(pos.gy, BOT_HOME_DESKS[i].gy);
     assert.ok(pos.gx >= FLOOR_MIN && pos.gx <= FLOOR_MAX);
     assert.ok(pos.gy >= FLOOR_MIN && pos.gy <= FLOOR_MAX);
-    const dScreen = gridToScreen(BOT_HOME_DESKS[i].gx, BOT_HOME_DESKS[i].gy);
-    assert.equal(hitTestWorkshop(dScreen.sx, dScreen.sy, [])?.station, "waiting_couch");
-    assert.equal(hitTestWorkshop(dScreen.sx, dScreen.sy - 6, [])?.station, "waiting_couch");
   }
   const rsDef = getStationDef("ready_shelf");
   const rsScreen = gridToScreen(rsDef.gx, rsDef.gy);
   assert.equal(hitTestWorkshop(rsScreen.sx, rsScreen.sy, [])?.station, "ready_shelf");
-  // Visible Ready Shelf pixels (including left counter tip & border near Desk #7) MUST resolve to ready_shelf
-  for (const [rx, ry] of [[151.9, 120.8], [155.9, 117.1], [155.2, 112.4], [137.5, 124]]) {
-    assert.equal(hitTestWorkshop(rx, ry, [])?.station, "ready_shelf");
-  }
-  assert.equal(hitTestWorkshop(161.8, 119.0, [])?.station, "waiting_couch");
-  assert.equal(hitTestWorkshop(161.8, 113.0, [])?.station, "waiting_couch");
-
-  // Subdivided Office walls stay <= 0.20 tiles and depth-sort cleanly against all desks & Ring-0/1 slots
-  const entities = [
-    ...BOT_HOME_DESKS.map((d) => ({
-      id: `desk:${d.slot}`,
-      gx: d.gx,
-      gy: d.gy,
-      sx: gridToScreen(d.gx - 0.14, d.gy - 0.14).sx,
-      depth: computeHomeDeskDepth(d),
-    })),
-    ...STATIONS.flatMap((st) =>
-      [0, 1].flatMap((ring) =>
-        Array.from({ length: 8 }, (_, slot) => {
-          const p = computeSlotPosition(st.id, slot, ring);
-          return {
-            id: `${st.id}:r${ring}:s${slot}`,
-            gx: p.gx,
-            gy: p.gy,
-            sx: gridToScreen(p.gx, p.gy).sx,
-            depth: p.gx + p.gy,
-          };
-        }),
-      ),
-    ),
-  ];
-  for (const wallSeg of OFFICE_WALLS) {
-    const slices = subdivideOfficeWall(wallSeg);
-    for (const slice of slices) {
-      const segLen = Math.hypot(slice.x2 - slice.x1, slice.y2 - slice.y1);
-      assert.ok(segLen <= 0.20 + 1e-9, `Wall slice length ${segLen} exceeded 0.20`);
-      const mx = (slice.x1 + slice.x2) * 0.5;
-      const my = (slice.y1 + slice.y2) * 0.5;
-      const wallDepth = computeOfficeWallDepth(slice);
-      const isX = Math.abs(slice.x2 - slice.x1) < 0.01;
-      for (const ent of entities) {
-        const wsx = gridToScreen(mx, my).sx;
-        const planeDist = isX ? ent.gx - slice.x1 : ent.gy - slice.y1;
-        // Centerline check (<= 2.2px horizontal, > 0.07 tiles from wall plane)
-        if (Math.abs(wsx - ent.sx) <= 2.2) {
-          if (planeDist > 0.07) {
-            assert.ok(wallDepth < ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort behind ${ent.id} [${ent.depth.toFixed(2)}]`);
-          }
-          if (planeDist < -0.07) {
-            assert.ok(wallDepth > ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort in front of ${ent.id} [${ent.depth.toFixed(2)}]`);
-          }
-        }
-        // Full sprite width check (<= 6.0px horizontal, outside 0.16-tile robot cylinder radius)
-        if (Math.abs(wsx - ent.sx) <= 6.0) {
-          if (planeDist > 0.16) {
-            assert.ok(wallDepth < ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort behind ${ent.id} [${ent.depth.toFixed(2)}]`);
-          }
-          if (planeDist < -0.16) {
-            assert.ok(wallDepth > ent.depth, `Wall slice (${mx.toFixed(2)},${my.toFixed(2)}) [${wallDepth.toFixed(2)}] should sort in front of ${ent.id} [${ent.depth.toFixed(2)}]`);
-          }
-        }
-      }
-    }
-  }
+  // Dynamic desk hit-testing: ONLY visible workers' home desks are hit-tested (zero empty clutter desks)
+  const soloWorker = syncWorkersSnapshot([], [
+    { bot_key: "r::builder", name: "builder", department: "build", role: "custom", enabled: true, status: "active", stage: "worktree", runs_today: 1, last_run_at: null },
+  ], { instant: true });
+  assert.equal(soloWorker.length, 1);
+  const soloDeskPos = gridToScreen(soloWorker[0].homeDeskGx, soloWorker[0].homeDeskGy);
+  assert.equal(hitTestWorkshop(soloDeskPos.sx, soloDeskPos.sy, soloWorker)?.station, "waiting_couch");
+  // An unoccupied desk NOT belonging to any visible worker must not hijack clicks when workers list is empty
+  const unusedDeskPos = gridToScreen(BOT_HOME_DESKS[1].gx, BOT_HOME_DESKS[1].gy);
+  assert.equal(hitTestWorkshop(unusedDeskPos.sx, unusedDeskPos.sy, []), null);
   // Prototype-safe tier fallback
   assert.equal(resolveModelAndEffortUi("gemini-4-hydrogen", "", "toString").effectiveEffort, "mid");
 
@@ -1947,6 +1912,393 @@ test("FR-P14 runtime DOM: createWorkshopController + startDashboard Sample A int
     const getLoads = toolCalls.filter((c) => c.name === "app_get_dashboard_state").map((c) => c.args.repo_path);
     assert.ok(getLoads.includes("/tmp/missing-repo"));
     assert.equal(getLoads.at(-1), "/tmp/repo-main", "Failed switchWorkspace must reload prevSelected");
+  } finally {
+    globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
+    await new Promise((r) => setTimeout(r, 25));
+    shim.restore();
+  }
+});
+
+test("FR-P16: Option A 8x8 geometry bounds, 12 Team Pod desks >=1.15, dynamic desks, Auto-Squad + STUCK override, and Spotlight", () => {
+  // FR-01: 8x8 floor corners & 52px back wall tops strictly inside [10..950] x [10..530] on 960x540
+  assert.equal(GRID_SIZE, 8);
+  assert.equal(OFFICE_WALLS.length, 0);
+  assert.equal(FLOOR_ZONE_RUGS.length, 4);
+  const corners = [
+    [0, 0, BACK_WALL_HEIGHT_HD],
+    [GRID_SIZE, 0, BACK_WALL_HEIGHT_HD],
+    [0, GRID_SIZE, BACK_WALL_HEIGHT_HD],
+    [GRID_SIZE, GRID_SIZE, 0],
+  ];
+  for (const [gx, gy, gzHd] of corners) {
+    const p = gridToScreen(gx, gy, 0);
+    const sxHd = p.sx * HD_SCALE;
+    const syHd = p.sy * HD_SCALE - gzHd;
+    assert.ok(sxHd >= 10 && sxHd <= HD_W - 10, `Corner (${gx},${gy}) x=${sxHd} clipped`);
+    assert.ok(syHd >= 10 && syHd <= HD_H - 10, `Corner (${gx},${gy}) y=${syHd} clipped`);
+  }
+
+  // FR-02: 12 pod desks (4 cmd/res, 4 build, 4 audit), pairwise >= 1.15 tiles, station clearance >= 1.10 tiles
+  assert.equal(BOT_HOME_DESKS.length, 12);
+  assert.equal(BOT_HOME_DESKS.filter((d) => d.pod === "command_research").length, 4);
+  assert.equal(BOT_HOME_DESKS.filter((d) => d.pod === "build").length, 4);
+  assert.equal(BOT_HOME_DESKS.filter((d) => d.pod === "audit").length, 4);
+  for (let i = 0; i < BOT_HOME_DESKS.length; i++) {
+    for (let j = i + 1; j < BOT_HOME_DESKS.length; j++) {
+      const dist = Math.hypot(BOT_HOME_DESKS[i].gx - BOT_HOME_DESKS[j].gx, BOT_HOME_DESKS[i].gy - BOT_HOME_DESKS[j].gy);
+      assert.ok(dist >= 1.15, `Desk pair (${i},${j}) dist ${dist.toFixed(3)} < 1.15`);
+    }
+    for (const st of STATIONS) {
+      if (st.id === "waiting_couch") continue;
+      const sDist = Math.hypot(BOT_HOME_DESKS[i].gx - st.gx, BOT_HOME_DESKS[i].gy - st.gy);
+      assert.ok(sDist >= 1.10, `Desk ${i} to station ${st.id} dist ${sDist.toFixed(3)} < 1.10`);
+    }
+  }
+
+  // FR-03 + FR-04: Auto-Squad filter, Idle enabled-only filter, STUCK safety override, and dynamic desk count
+  const elevenBots = [
+    { bot_key: "r::pm", name: "project-manager", department: "command", role: "custom", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::planner", name: "planner", department: "command", role: "custom", enabled: false, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::researcher", name: "researcher", department: "research", role: "project_researcher", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::builder", name: "builder", department: "build", role: "custom", enabled: true, status: "active", stage: "worktree", runs_today: 1, last_run_at: null },
+    { bot_key: "r::ui", name: "ui-designer", department: "build", role: "custom", enabled: true, status: "active", stage: "worktree", runs_today: 1, last_run_at: null },
+    { bot_key: "r::perf", name: "perf-fixer", department: "build", role: "bug_hunter", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::docs", name: "docs-writer", department: "build", role: "custom", enabled: false, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::logic", name: "logic-auditor", department: "audit", role: "custom", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::sec", name: "security-auditor", department: "audit", role: "security_hunter", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::ux", name: "ux-qa-auditor", department: "audit", role: "custom", enabled: true, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+    { bot_key: "r::a11y", name: "a11y-auditor", department: "audit", role: "custom", enabled: false, status: "idle", stage: "idle", runs_today: 0, last_run_at: null },
+  ];
+
+  // Idle auto mode: shows 8 enabled bots (3 disabled hidden)
+  const idleAuto = filterVisibleWorkshopBots({
+    bots: elevenBots.map((b) => ({ ...b, status: "idle", stage: "idle" })),
+    sprintState: null,
+    proposals: [],
+    floorFilter: "auto",
+  });
+  assert.equal(idleAuto.visibleBots.length, 8);
+  assert.equal(idleAuto.totalCount - idleAuto.visibleBots.length, 3);
+  assert.equal(idleAuto.isSprintFocus, false);
+
+  // Active sprint auto mode: shows 4 participants ONLY
+  const activeSprint = {
+    version: 2,
+    sprint_id: "sp-ui-polish",
+    status: "active",
+    goal: "Upgrade Workshop",
+    phase: "BUILD",
+    current_bot: "builder",
+    active_bots: [
+      { bot: "builder", department: "build", phase: "BUILD", stage: "worktree", owns: ["src/**"], started_at: "2026-12-21T00:00:00Z" },
+      { bot: "ui-designer", department: "build", phase: "BUILD", stage: "worktree", owns: ["ui/**"], started_at: "2026-12-21T00:00:00Z" },
+    ],
+    participants: ["builder", "ui-designer", "logic-auditor", "ux-qa-auditor"],
+    shared_worktree: null,
+    shared_branch: null,
+    proposal_id: null,
+    audit_loop: 0,
+    max_audit_loops: 3,
+    started_at: "2026-12-21T00:00:00Z",
+    updated_at: "2026-12-21T00:00:00Z",
+  };
+  assert.equal(isSprintFocusActive(activeSprint, []), true);
+  const sprintAuto = filterVisibleWorkshopBots({
+    bots: elevenBots,
+    sprintState: activeSprint,
+    proposals: [],
+    floorFilter: "auto",
+  });
+  assert.equal(sprintAuto.visibleBots.length, 4);
+
+  // Safety Override: outside STUCK bot MUST appear as 5th visible bot and route to stuck_alarm
+  const withStuck = elevenBots.map((b) =>
+    b.name === "perf-fixer"
+      ? { ...b, status: "STUCK", stage: "stuck", blocked_reason: "auto_rescue_exhausted", rescue_attempted: true }
+      : b,
+  );
+  const sprintWithStuck = filterVisibleWorkshopBots({
+    bots: withStuck,
+    sprintState: activeSprint,
+    proposals: [],
+    floorFilter: "auto",
+  });
+  assert.equal(sprintWithStuck.visibleBots.length, 5);
+  assert.ok(sprintWithStuck.visibleBots.some((b) => b.name === "perf-fixer"));
+
+  // All Bots mode shows all 11
+  const allMode = filterVisibleWorkshopBots({
+    bots: withStuck,
+    sprintState: activeSprint,
+    proposals: [],
+    floorFilter: "all",
+  });
+  assert.equal(allMode.visibleBots.length, 11);
+
+  // Dynamic render pass items: exactly N home_desk items for N visible workers
+  const synced4 = syncWorkersSnapshot([], sprintAuto.visibleBots, { instant: true });
+  const passItems4 = buildRenderPassItems(synced4);
+  assert.equal(passItems4.filter((it) => it.kind === "home_desk").length, 4);
+  assert.equal(passItems4.filter((it) => it.kind === "wall").length, 0);
+
+  // FR-05 + FR-06: STUCK worker routes to stuck_alarm & Spotlight dims idle parked bots cleanly
+  const synced5 = syncWorkersSnapshot([], sprintWithStuck.visibleBots, { instant: true });
+  const stuckW = synced5.find((w) => w.name === "perf-fixer");
+  assert.ok(stuckW);
+  assert.equal(stuckW.station, "stuck_alarm");
+  const idleAuditor = synced5.find((w) => w.name === "logic-auditor");
+  const activeBuilder = synced5.find((w) => w.name === "builder");
+  assert.ok(idleAuditor && activeBuilder);
+  assert.equal(SPOTLIGHT_IDLE_ALPHA, 0.58);
+  assert.equal(isWorkerDimmedBySpotlight(idleAuditor, { spotlightEnabled: true, selectedTarget: null, hoveredTarget: null }), true);
+  assert.equal(isWorkerDimmedBySpotlight(activeBuilder, { spotlightEnabled: true, selectedTarget: null, hoveredTarget: null }), false);
+  assert.equal(isWorkerDimmedBySpotlight(stuckW, { spotlightEnabled: true, selectedTarget: null, hoveredTarget: null }), false);
+  assert.equal(isWorkerDimmedBySpotlight(idleAuditor, { spotlightEnabled: false, selectedTarget: null, hoveredTarget: null }), false);
+  assert.equal(isWorkerDimmedBySpotlight(idleAuditor, { spotlightEnabled: true, selectedTarget: { kind: "worker", workerId: idleAuditor.id, station: idleAuditor.station, sx: 0, sy: 0 }, hoveredTarget: null }), false);
+
+  // FR-17: Retry Stronger callback wiring marker in app.ts + controller.ts
+  const controllerTs = fs.readFileSync(path.join(__dirname, "src", "workshop", "controller.ts"), "utf8");
+  const appTs = fs.readFileSync(path.join(__dirname, "src", "app.ts"), "utf8");
+  assert.ok(controllerTs.includes("Retry Stronger"));
+  assert.ok(controllerTs.includes("onRetryStronger"));
+  assert.ok(appTs.includes("onRetryStronger"));
+
+  // UI F4: 16-bot overflow desks NEVER enter Painted Island water cove ([6.65..8, 6.65..8])
+  assert.equal(OVERFLOW_DESK_BANDS.length, 10);
+  for (let i = 0; i < 16; i += 1) {
+    const pos = computeOverflowDeskPosition(i);
+    assert.ok(
+      !(pos.gx > 6.65 && pos.gy > 6.65),
+      `Overflow desk #${i} (${pos.gx.toFixed(2)}, ${pos.gy.toFixed(2)}) landed in island water cove`,
+    );
+    assert.ok(pos.gx >= FLOOR_MIN && pos.gx <= FLOOR_MAX);
+    assert.ok(pos.gy >= FLOOR_MIN && pos.gy <= FLOOR_MAX);
+  }
+});
+
+test("FR-P16-DOM: runtime Squad/All Bots, Spotlight, Bots-Profile unfiltered, Retry Stronger confirm->Run Task & MODEL_RE safety", async () => {
+  ensureTsLoaderHooks();
+  const shim = installNodeDomShim();
+  const { startDashboard, computeRetryStrongerPrefill } = await import("./src/app.ts");
+  const MODEL_RE = /\b(deep[- ]?seek|qwen\w*|haiku|sonnet|opus|claude|gemma|mistral|mixtral|gpt-?\d\w*|glm-?\d\w*|kimi|minimax|gemini|grok|llama(?![-.](cpp|server|bench|cli|quantize)))\b/i;
+
+  try {
+    // 1. computeRetryStrongerPrefill produces vendor-neutral goal & body across all models (never trips MODEL_RE)
+    for (const modelName of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-argon", "qwen3:32b", "claude-opus-4"]) {
+      const pre = computeRetryStrongerPrefill(
+        {
+          bot_key: "/tmp/repo-p16::builder",
+          name: "builder",
+          role: "custom",
+          department: "build",
+          mode: "semi",
+          llm_backend: "ide",
+          model_name: modelName,
+          thinking_effort: "xhigh",
+          enabled: true,
+          status: "STUCK",
+          stage: "stuck",
+          blocked_reason: "auto_rescue_exhausted",
+          last_failure_sig: "test_fail_sig",
+          rescue_attempted: true,
+          runs_today: 2,
+          last_run_at: null,
+        },
+        null,
+      );
+      assert.equal(MODEL_RE.test(pre.goal), false, `Retry Stronger goal leaked vendor token for ${modelName}: ${pre.goal}`);
+      assert.equal(MODEL_RE.test(pre.body), false, `Retry Stronger body leaked vendor token for ${modelName}: ${pre.body}`);
+      assert.ok(pre.goal.includes("tier ("));
+    }
+
+    // 2. Runtime DOM test: Squad/All Bots, Spotlight, Bots-Profile unfiltered, Alert -> Retry Stronger -> Confirm -> Run Task
+    const root = shim.doc.createElement("div");
+    root.id = "bcb-p16-dashboard";
+    shim.doc.body.appendChild(root);
+
+    let builderCleared = false;
+    const toolCalls = [];
+    const buildState = () => ({
+      repo_path: "/tmp/repo-p16",
+      proposals: [],
+      exceptions: builderCleared
+        ? []
+        : [{ kind: "stuck_bot", source: "/tmp/repo-p16::builder", detail: "auto_rescue_exhausted" }],
+      sprint_state: {
+        version: 2,
+        sprint_id: "sp-p16-dom",
+        status: "active",
+        goal: "Verify Workshop runtime",
+        phase: "BUILD",
+        current_bot: "builder",
+        active_bots: [
+          { bot: "builder", department: "build", phase: "BUILD", stage: builderCleared ? "idle" : "stuck", owns: ["src/**"], started_at: "2026-12-21T00:00:00Z" },
+        ],
+        participants: ["builder", "ui-designer"],
+        shared_worktree: null,
+        shared_branch: null,
+        proposal_id: null,
+        audit_loop: 0,
+        max_audit_loops: 3,
+        started_at: "2026-12-21T00:00:00Z",
+        updated_at: "2026-12-21T00:00:00Z",
+      },
+      bots: [
+        {
+          bot_key: "/tmp/repo-p16::builder",
+          name: "builder",
+          role: "custom",
+          department: "build",
+          mode: "semi",
+          llm_backend: "ide",
+          model_name: "gemini-4-hydrogen",
+          thinking_effort: "xhigh",
+          enabled: true,
+          status: builderCleared ? "idle" : "STUCK",
+          stage: builderCleared ? "idle" : "stuck",
+          blocked_reason: builderCleared ? null : "auto_rescue_exhausted",
+          last_failure_sig: builderCleared ? null : "pytest_fail_abc",
+          rescue_attempted: !builderCleared,
+          runs_today: 2,
+          last_run_at: null,
+        },
+        {
+          bot_key: "/tmp/repo-p16::ui-designer",
+          name: "ui-designer",
+          role: "custom",
+          department: "build",
+          mode: "semi",
+          llm_backend: "ide",
+          model_name: "gemini-4-hydrogen",
+          thinking_effort: "high",
+          enabled: true,
+          status: "idle",
+          stage: "idle",
+          runs_today: 0,
+          last_run_at: null,
+        },
+        {
+          bot_key: "/tmp/repo-p16::off-bot",
+          name: "off-bot",
+          role: "custom",
+          department: "audit",
+          mode: "semi",
+          llm_backend: "ide",
+          model_name: "gemini-4-hydrogen",
+          thinking_effort: "high",
+          enabled: false,
+          status: "idle",
+          stage: "idle",
+          runs_today: 0,
+          last_run_at: null,
+        },
+      ],
+      repo_config: {
+        default_mode: "semi",
+        default_model: null,
+        default_thinking_effort: null,
+        min_oracle_score: 0.75,
+        test_command: ["pytest", "-q"],
+        lint_command: [],
+        model_tier_map: {},
+      },
+      workspaces: [{ repo_path: "/tmp/repo-p16", name: "repo-p16", source: "active", has_bots: true }],
+      ui_state: { selected_repo: "/tmp/repo-p16", active_tab: "workshop", expanded_id: null, filter_role: "all", workshop_theme: "studio" },
+    });
+
+    const fakeApp = {
+      async connect() {},
+      getHostContext() { return { theme: "dark" }; },
+      getHostCapabilities() { return { message: { text: {} }, updateModelContext: { text: {} } }; },
+      async callServerTool({ name, arguments: args }) {
+        toolCalls.push({ name, args });
+        if (name === "app_get_dashboard_state") {
+          return { isError: false, structuredContent: buildState() };
+        }
+        if (name === "app_preview_action") {
+          return {
+            isError: false,
+            structuredContent: {
+              approval_id: "appr-clear-1",
+              expires_at: new Date(Date.now() + 300_000).toISOString(),
+              action: args.action,
+              proposal_id: "",
+              preview: { merge_ready: true, rebase_status: "CLEAN", dry_run_ok: true, detail: "Clear STUCK for builder" },
+            },
+          };
+        }
+        if (name === "app_confirm_action") {
+          builderCleared = true;
+          return { isError: false, structuredContent: { outcome: "ok", action: "clear_stuck", detail: "Cleared STUCK for builder" } };
+        }
+        return { isError: false, structuredContent: { saved: true } };
+      },
+      async sendMessage() { return { isError: false }; },
+      async updateModelContext() {},
+    };
+
+    await startDashboard(root, { app: fakeApp });
+
+    // FR-06: Squad (2) vs All Bots (3) + Spotlight toggle
+    const autoBtn = root.querySelector('[data-focus-key="workshop:filter:auto"]');
+    const allBtn = root.querySelector('[data-focus-key="workshop:filter:all"]');
+    const spotBtn = root.querySelector('[data-focus-key="workshop:spotlight-toggle"]');
+    assert.ok(autoBtn && allBtn && spotBtn);
+    assert.equal(autoBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(autoBtn.textContent, "Squad (2)");
+    assert.equal(allBtn.textContent, "All Bots (3)");
+
+    allBtn.click();
+    assert.equal(allBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(autoBtn.getAttribute("aria-pressed"), "false");
+
+    spotBtn.click();
+    assert.equal(spotBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(spotBtn.textContent, "Spotlight: OFF");
+    spotBtn.click();
+    assert.equal(spotBtn.getAttribute("aria-pressed"), "true");
+    autoBtn.click();
+
+    // FR-07: Bots-Profile shows all 3 bots unfiltered even while Workshop is in Squad (2) mode
+    root.querySelector('[data-tab="fleet"]')?.click();
+    assert.match(root.textContent, /off-bot/);
+    assert.match(root.textContent, /builder/);
+    assert.match(root.textContent, /ui-designer/);
+    root.querySelector('[data-tab="workshop"]')?.click();
+
+    // FR-17: Click Alert legend chip -> Retry Stronger -> Confirm bar notice -> Confirm -> Run Task pre-filled cleanly
+    const alertChip = root.querySelector('[data-station-id="stuck_alarm"]');
+    assert.ok(alertChip, "Alert station legend chip must have data-station-id=stuck_alarm");
+    alertChip.click();
+    assert.equal(
+      root.querySelector('[data-station-id="stuck_alarm"]')?.getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.ok(root.querySelector(".bcb-workshop-alert-list"), "Alert station must use dedicated non-clipping .bcb-workshop-alert-list");
+
+    const retryBtn = root.querySelector('[data-focus-key="workshop:alert-retry-stronger:/tmp/repo-p16::builder"]');
+    assert.ok(retryBtn, "Retry Stronger button must render inside Alert station card");
+    retryBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.ok(
+      toolCalls.some((c) => c.name === "app_preview_action" && c.args.action === "clear_stuck"),
+      "Retry Stronger must preview clear_stuck",
+    );
+    const confirmBar = root.querySelector(".bcb-confirm-bar");
+    assert.ok(confirmBar);
+    assert.match(confirmBar.textContent, /Confirming will clear STUCK and open Run Task pre-filled for Retry Stronger/);
+
+    root.querySelector("#bcb-confirm-submit")?.click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.ok(toolCalls.some((c) => c.name === "app_confirm_action"));
+    const goalInp = root.querySelector('[data-focus-key="drawer:Task Goal"]');
+    const bodyInp = root.querySelector('[data-focus-key="drawer:Task Details / Prompt"]');
+    assert.ok(goalInp && bodyInp, "Confirming Retry Stronger must open Run Task drawer with pre-filled goal & details");
+    assert.match(goalInp.value, /Retry stronger \(Deep Planning tier \(XHigh\)\)/);
+    assert.equal(MODEL_RE.test(goalInp.value), false, "Run Task goal must not trigger MODEL_RE");
+    assert.equal(MODEL_RE.test(bodyInp.value), false, "Run Task body must not trigger MODEL_RE");
   } finally {
     globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
     await new Promise((r) => setTimeout(r, 25));

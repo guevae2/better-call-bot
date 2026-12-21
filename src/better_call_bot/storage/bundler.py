@@ -193,6 +193,7 @@ def write_proposal_bundle(
     summary_md: str,
     bot_execution_id: str,
     rebase_status: str = "CLEAN",
+    alignment_check: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> Path:
     """Validate and serialize an observed-oracle-verified `.bot-proposals/<id>/` bundle."""
@@ -209,7 +210,7 @@ def write_proposal_bundle(
     patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
     created_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    state_packet = {
+    state_packet: dict[str, Any] = {
         "schema_version": 1,
         "proposal_id": safe_id,
         "bot_name": verdict.bot_name,
@@ -224,6 +225,8 @@ def write_proposal_bundle(
         "claim_boundary": "observed_local_oracle",
         "created_at": created_at,
     }
+    if alignment_check is not None:
+        state_packet["alignment_check"] = dict(alignment_check)
     oracle_payload = oracle_result.to_dict()
     oracle_payload["patch_sha256"] = patch_sha256
 

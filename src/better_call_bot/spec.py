@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -193,6 +194,15 @@ class IntelligenceConfig:
 
 
 @dataclass(frozen=True)
+class WatchdogConfig:
+    stage_stall_seconds: int = 900
+    max_changed_files_per_submit: int = 50
+    max_diff_loc_per_submit: int = 3000
+    alignment_min_confidence: float = 0.70
+    auto_rescue_enabled: bool = True
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     version: int = 1
     default_mode: str | None = None
@@ -206,6 +216,7 @@ class RepoConfig:
     github_allow_member: bool = False
     model_tier_map: dict[str, str] = field(default_factory=dict)
     intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
+    watchdog: WatchdogConfig = field(default_factory=WatchdogConfig)
 
 
 @dataclass(frozen=True)
@@ -964,6 +975,51 @@ def load_repo_config(
                 index_path=m_index,
             )
 
+    raw_watchdog = data.get("watchdog")
+    watchdog_cfg = WatchdogConfig()
+    if raw_watchdog is not None:
+        if not isinstance(raw_watchdog, dict):
+            raise BotSpecError("config.watchdog must be a mapping.", line=1, path=p)
+        w_stall = raw_watchdog.get("stage_stall_seconds", 900)
+        if isinstance(w_stall, bool) or not isinstance(w_stall, int) or not (60 <= w_stall <= 86400):
+            raise BotSpecError("config.watchdog.stage_stall_seconds must be an integer in [60, 86400].", line=1, path=p)
+        w_max_files = raw_watchdog.get("max_changed_files_per_submit", 50)
+        if isinstance(w_max_files, bool) or not isinstance(w_max_files, int) or not (1 <= w_max_files <= 500):
+            raise BotSpecError(
+                "config.watchdog.max_changed_files_per_submit must be an integer in [1, 500].",
+                line=1,
+                path=p,
+            )
+        w_max_loc = raw_watchdog.get("max_diff_loc_per_submit", 3000)
+        if isinstance(w_max_loc, bool) or not isinstance(w_max_loc, int) or not (50 <= w_max_loc <= 50000):
+            raise BotSpecError(
+                "config.watchdog.max_diff_loc_per_submit must be an integer in [50, 50000].",
+                line=1,
+                path=p,
+            )
+        w_align_conf = raw_watchdog.get("alignment_min_confidence", 0.70)
+        if (
+            isinstance(w_align_conf, bool)
+            or not isinstance(w_align_conf, (int, float))
+            or not math.isfinite(float(w_align_conf))
+            or not (0.50 <= float(w_align_conf) <= 0.99)
+        ):
+            raise BotSpecError(
+                "config.watchdog.alignment_min_confidence must be a finite number in [0.50, 0.99].",
+                line=1,
+                path=p,
+            )
+        w_auto_rescue = raw_watchdog.get("auto_rescue_enabled", True)
+        if type(w_auto_rescue) is not bool:
+            raise BotSpecError("config.watchdog.auto_rescue_enabled must be a boolean.", line=1, path=p)
+        watchdog_cfg = WatchdogConfig(
+            stage_stall_seconds=w_stall,
+            max_changed_files_per_submit=w_max_files,
+            max_diff_loc_per_submit=w_max_loc,
+            alignment_min_confidence=float(w_align_conf),
+            auto_rescue_enabled=w_auto_rescue,
+        )
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
@@ -977,6 +1033,7 @@ def load_repo_config(
         github_allow_member=raw_allow_member,
         model_tier_map=tier_map,
         intelligence=IntelligenceConfig(decision=decision_cfg, memory=memory_cfg),
+        watchdog=watchdog_cfg,
     )
 
 

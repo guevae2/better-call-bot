@@ -1,5 +1,5 @@
-import { BOT_HOME_DESKS, STATIONS, getPropDrawCoords, gridToScreen } from "./geometry.ts";
-import type { HitTarget, StationDef, WorkshopWorkerState } from "./types.ts";
+import { STATIONS, getPropDrawCoords, gridToScreen } from "./geometry.ts";
+import type { HitTarget, StationDef, StationId, WorkshopWorkerState } from "./types.ts";
 
 export function hitTestWorkshop(
   sx: number,
@@ -33,24 +33,30 @@ export function hitTestWorkshop(
     }
   }
 
-  // 2. Check clickable stations + 2x4 Bot Desks unified in descending isometric depth order
-  // so foreground props (e.g. Ready Shelf) win on any overlapping border pixels cleanly.
-  const clickableStations = stations.filter((st) => st.clickable && st.id !== "stuck_alarm");
+  // 2. Check all clickable stations (including Alert / stuck_alarm) + dynamic visible home desks
+  // unified in descending isometric depth order so foreground props win cleanly.
+  const clickableStations = stations.filter((st) => st.clickable);
   const waitingDef = clickableStations.find((st) => st.id === "waiting_couch");
   const waitingMat = waitingDef ? gridToScreen(waitingDef.gx, waitingDef.gy) : null;
 
   type HitCandidate =
     | { kind: "station"; depth: number; st: StationDef }
-    | { kind: "desk"; depth: number; desk: (typeof BOT_HOME_DESKS)[number] };
+    | { kind: "desk"; depth: number; gx: number; gy: number };
 
   const candidates: HitCandidate[] = clickableStations.map((st) => ({
     kind: "station",
     depth: st.gx + st.gy,
     st,
   }));
+
   if (waitingDef) {
-    for (const desk of BOT_HOME_DESKS) {
-      candidates.push({ kind: "desk", depth: desk.gx + desk.gy, desk });
+    for (const w of workers) {
+      candidates.push({
+        kind: "desk",
+        depth: w.homeDeskGx + w.homeDeskGy,
+        gx: w.homeDeskGx,
+        gy: w.homeDeskGy,
+      });
     }
   }
   candidates.sort((a, b) => b.depth - a.depth);
@@ -58,8 +64,8 @@ export function hitTestWorkshop(
   for (const cand of candidates) {
     if (cand.kind === "desk") {
       if (!waitingMat) continue;
-      const dp = gridToScreen(cand.desk.gx, cand.desk.gy);
-      const drawDp = gridToScreen(cand.desk.gx - 0.14, cand.desk.gy - 0.14);
+      const dp = gridToScreen(cand.gx, cand.gy);
+      const drawDp = gridToScreen(cand.gx - 0.14, cand.gy - 0.14);
       const hitsDeskProp =
         sx >= drawDp.sx - 10 &&
         sx <= drawDp.sx + 10 &&
@@ -94,7 +100,7 @@ export function hitTestWorkshop(
     if (hitsProp || hitsMat) {
       return {
         kind: "station",
-        station: st.id as Exclude<StationDef["id"], "stuck_alarm">,
+        station: st.id as StationId,
         sx: matPos.sx,
         sy: matPos.sy,
       };

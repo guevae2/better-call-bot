@@ -1,6 +1,7 @@
 import type { BotFleetItem } from "../types.ts";
 import { stepWorkers, syncWorkersSnapshot } from "./router.ts";
 import type {
+  FloorFilterMode,
   HitTarget,
   MotionMode,
   ThemeMode,
@@ -34,6 +35,8 @@ export interface EngineSnapshot {
   hasActiveWalk: boolean;
   selectedTarget: HitTarget | null;
   hoveredTarget: HitTarget | null;
+  spotlightEnabled: boolean;
+  floorFilter: FloorFilterMode;
 }
 
 function defaultHooks(): EngineHooks {
@@ -60,6 +63,8 @@ export class WorkshopEngine {
   private lastTickMs: number | null = null;
   private selectedTarget: HitTarget | null = null;
   private hoveredTarget: HitTarget | null = null;
+  private spotlightEnabled = true;
+  private floorFilter: FloorFilterMode = "auto";
   private disposed = false;
 
   constructor(onRender: (snap: EngineSnapshot) => void, hooks?: Partial<EngineHooks>) {
@@ -104,6 +109,8 @@ export class WorkshopEngine {
       hasActiveWalk: this.hasActiveWalk,
       selectedTarget: this.selectedTarget,
       hoveredTarget: this.hoveredTarget,
+      spotlightEnabled: this.spotlightEnabled,
+      floorFilter: this.floorFilter,
     };
   }
 
@@ -166,6 +173,22 @@ export class WorkshopEngine {
     }
   }
 
+  setSpotlightEnabled(enabled: boolean): void {
+    if (this.disposed || this.spotlightEnabled === enabled) return;
+    this.spotlightEnabled = enabled;
+    if (this.visible) {
+      this.emitRender();
+    }
+  }
+
+  setFloorFilter(filter: FloorFilterMode): void {
+    if (this.disposed || this.floorFilter === filter) return;
+    this.floorFilter = filter;
+    if (this.visible) {
+      this.emitRender();
+    }
+  }
+
   setSelectedTarget(target: HitTarget | null): void {
     this.selectedTarget = target;
     if (this.visible) this.emitRender();
@@ -192,10 +215,14 @@ export class WorkshopEngine {
     if (this.visible) this.emitRender();
   }
 
-  syncBots(bots: readonly BotFleetItem[], stuckExceptionsCount = 0): void {
+  syncBots(
+    bots: readonly BotFleetItem[],
+    stuckExceptionsCount = 0,
+    visibilityReasons?: ReadonlyMap<string, string>,
+  ): void {
     if (this.disposed) return;
     const instant = !this.visible || this.motionMode === "static";
-    this.workers = syncWorkersSnapshot(this.workers, bots, { instant });
+    this.workers = syncWorkersSnapshot(this.workers, bots, { instant, visibilityReasons });
     const stuckWorkers = this.workers.filter(
       (w) => w.stage === "stuck" || w.status.toUpperCase() === "STUCK" || Boolean(w.blockedReason),
     ).length;

@@ -31,10 +31,12 @@ import {
   CUSTOM_MODEL_SENTINEL,
   CUSTOM_PRESET_SENTINEL,
   DEFAULT_HYDROGEN_MODEL,
+  DEFAULT_NEON_MODEL,
   DEFAULT_THINKING_EFFORT,
   DEPARTMENT_LABELS,
   FIELD_HELP_TIPS,
   GEMINI_MODEL_PRESETS,
+  MODEL_EFFORT_CEILINGS,
   READ_ONLY_DEPARTMENTS,
   READ_ONLY_ROLES,
   SCHEDULE_PRESETS,
@@ -95,6 +97,7 @@ import type {
   ProposalItem,
   RepoConfigDraft,
   RepoConfigSummary,
+  RetryStrongerPrefill,
   RunTaskDraft,
   ScheduleStatusSummary,
   SprintStateSummary,
@@ -2213,7 +2216,83 @@ function createBotDraft(bot?: BotFleetItem, overrideEnabled?: boolean): BotFormD
   return draft;
 }
 
-function createRunTaskDraft(bot: BotFleetItem): RunTaskDraft {
+function redactClientDiagnostics(raw: string): string {
+  return raw
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[REDACTED]")
+    .replace(/\bAQ\.[0-9A-Za-z._-]{12,}/g, "[REDACTED]")
+    .replace(/\bsk-[0-9A-Za-z_-]{12,}/g, "[REDACTED]")
+    .replace(/\bgh[pousr]_[0-9A-Za-z]{16,}/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[0-9A-Za-z_]{16,}/g, "[REDACTED]")
+    .replace(/\bBearer\s+[0-9A-Za-z._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+}
+
+function formatVendorNeutralTierLabel(modelId: string): string {
+  const norm = modelId.trim().toLowerCase();
+  if (norm === "gemini-4-neon") return "Deep Planning tier";
+  if (norm === "gemini-4-hydrogen") return "Standard Build tier";
+  if (norm === "gemini-4-argon" || norm === "gemini-4-carbon") return "Fast Balanced tier";
+  return "Escalated tier";
+}
+
+export function computeRetryStrongerPrefill(
+  bot: BotFleetItem,
+  repoConfig?: RepoConfigSummary | null,
+): { targetModel: string; targetEffort: ThinkingEffort; strategy: string; goal: string; body: string } {
+  const name = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
+  const resolved = resolveEffectiveBotConfigUi(bot, repoConfig);
+  const baseModel = resolved.baseModel || DEFAULT_HYDROGEN_MODEL;
+  const currentEffort = resolved.effectiveEffort;
+  const ceiling = Object.hasOwn(MODEL_EFFORT_CEILINGS, baseModel) ? MODEL_EFFORT_CEILINGS[baseModel] : null;
+
+  let targetModel = baseModel;
+  let targetEffort: ThinkingEffort = currentEffort;
+  let strategy = "effort_bump";
+
+  const curIdx = THINKING_EFFORT_LEVELS.indexOf(currentEffort);
+  const ceilIdx = ceiling ? THINKING_EFFORT_LEVELS.indexOf(ceiling) : -1;
+
+  if (ceilIdx >= 0 && curIdx >= 0 && curIdx < ceilIdx) {
+    targetEffort = curIdx < THINKING_EFFORT_LEVELS.indexOf("high") ? "high" : THINKING_EFFORT_LEVELS[Math.min(ceilIdx, curIdx + 1)];
+    strategy = "effort_bump";
+  } else if (
+    baseModel === "gemini-4-hydrogen" ||
+    baseModel === "gemini-4-argon" ||
+    baseModel === "gemini-4-carbon"
+  ) {
+    targetModel = DEFAULT_NEON_MODEL;
+    targetEffort = currentEffort === "xhigh" || currentEffort === "max" ? "xhigh" : "high";
+    strategy = "model_upgrade_neon";
+  } else {
+    targetModel = baseModel;
+    targetEffort = currentEffort;
+    strategy = "diagnostic_retry";
+  }
+
+  const targetLabel = `${formatVendorNeutralTierLabel(targetModel)} (${formatEffortShortLabel(targetEffort)})`;
+  const strategyLabel = strategy === "model_upgrade_neon" ? "tier_upgrade" : strategy;
+  const blockedClean = redactClientDiagnostics(String(bot.blocked_reason || "Previous pass reported STUCK.")).slice(0, 400);
+  const sigClean = bot.last_failure_sig ? redactClientDiagnostics(String(bot.last_failure_sig)).slice(0, 120) : "";
+  const noteClean = bot.stage_note ? redactClientDiagnostics(String(bot.stage_note)).slice(0, 240) : "";
+  const goal = `Retry stronger (${targetLabel}): recover ${name} from prior failure`;
+  const lines = [
+    `Recommended escalation: ${targetLabel} [${strategyLabel}]`,
+    `Previous blocked reason: ${blockedClean}`,
+    ...(sigClean ? [`Failure signature: ${sigClean}`] : []),
+    ...(noteClean ? [`Last stage note: ${noteClean}`] : []),
+    `Prior auto-rescue attempted: ${bot.rescue_attempted ? "Yes" : "No"}`,
+    ...(bot.goal ? [`Original bot goal: ${redactClientDiagnostics(bot.goal).slice(0, 300)}`] : []),
+    "Diagnose the root cause cleanly inside an isolated worktree and verify all checks before submitting.",
+  ];
+  return {
+    targetModel,
+    targetEffort,
+    strategy,
+    goal,
+    body: lines.join("\n"),
+  };
+}
+
+function createRunTaskDraft(bot: BotFleetItem, prefill?: { goal?: string; body?: string }): RunTaskDraft {
   const name = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
   const backend: LlmBackend =
     bot.llm_backend === "local_http" || bot.llm_backend === "official_api" || bot.llm_backend === "ide"
@@ -2224,8 +2303,8 @@ function createRunTaskDraft(bot: BotFleetItem): RunTaskDraft {
     botKey: bot.bot_key,
     backend,
     mode: bot.mode === "auto" ? "auto" : "semi",
-    goal: "",
-    body: bot.goal || "",
+    goal: prefill?.goal ?? "",
+    body: prefill?.body ?? bot.goal ?? "",
     target_files: "",
     run_now: backend !== "ide",
   };
@@ -2290,7 +2369,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 export async function startDashboard(root: HTMLElement, testOverrides?: { app?: App }): Promise<void> {
-  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.10.0" }, {}, { autoResize: true });
+  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.11.0" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
@@ -2328,6 +2407,27 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     },
     onClearStuck: (botKey) => {
       void handlePreviewClearStuck(botKey);
+    },
+    onRetryStronger: (botKey) => {
+      if (!botKey || s.pendingConfirm?.submitting) return;
+      const bot = s.rawBots.find((b) => b.bot_key === botKey) || s.bots.find((b) => b.bot_key === botKey);
+      if (!bot) return;
+      const statusUpper = String(bot.status || "").trim().toUpperCase();
+      const stageLower = String(bot.stage || "").trim().toLowerCase();
+      const canClear = statusUpper === "STUCK" || stageLower === "stuck";
+      if (!canClear || !bot.enabled) {
+        s.banner = {
+          kind: "warning",
+          title: `Cannot retry ${bot.name || botKey}`,
+          detail: !canClear
+            ? "Only STUCK workers can be cleared and retried stronger."
+            : "Enable bot before retrying.",
+        };
+        render();
+        return;
+      }
+      const prefill = computeRetryStrongerPrefill(bot, s.repoConfig);
+      void handlePreviewClearStuck(botKey, { botKey, goal: prefill.goal, body: prefill.body });
     },
     onCopyThread: (convId) => {
       void handleCopyThreadId(convId);
@@ -2623,6 +2723,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       bots: s.bots,
       proposals: s.proposals,
       exceptions: s.exceptions,
+      sprintState: s.sprintState,
       bootingBotKeys: bootKeys ?? new Set(Object.keys(s.optimisticBooting)),
       summonedThreads: s.summonedThreads,
     });
@@ -2944,6 +3045,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     errorTitle: string,
     expectedActionSeq: number,
     drawerKey?: string,
+    meta?: { targetBotKey?: string; retryStronger?: RetryStrongerPrefill },
   ): Promise<void> {
     try {
       const args: Record<string, unknown> = { proposal_id: proposalId, action };
@@ -2959,12 +3061,21 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       }
       const parsedExp = res.expires_at ? Date.parse(res.expires_at) : Number.NaN;
       const expiresAtMs = Number.isNaN(parsedExp) ? Date.now() + 300_000 : parsedExp;
+      const boundRetry =
+        action === "clear_stuck" &&
+        meta?.retryStronger &&
+        meta.targetBotKey &&
+        meta.retryStronger.botKey === meta.targetBotKey
+          ? meta.retryStronger
+          : undefined;
       s.pendingConfirm = {
         approvalId: res.approval_id,
         expiresAt: res.expires_at || new Date(expiresAtMs).toISOString(),
         expiresAtMs,
         proposalId: res.proposal_id ?? proposalId,
         drawerKey,
+        ...(meta?.targetBotKey ? { targetBotKey: meta.targetBotKey } : {}),
+        ...(boundRetry ? { retryStronger: boundRetry } : {}),
         action,
         note,
         preview: res.preview,
@@ -3062,11 +3173,29 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         s.intelTestResult = { ok: true, detail: res.detail || "Workspace memory indexed." };
         showSavedToast("Indexed memory \u2713");
       }
+      const retryPlan =
+        pending.action === "clear_stuck" &&
+        pending.retryStronger &&
+        pending.targetBotKey &&
+        pending.retryStronger.botKey === pending.targetBotKey
+          ? pending.retryStronger
+          : null;
       if (s.pendingConfirm === pending) {
         s.pendingConfirm = null;
         clearCountdown();
       }
+      while (activeLoad) {
+        await activeLoad;
+      }
       await loadDashboard(true, true);
+      if (retryPlan && !disposed && mySeq === actionSeq) {
+        const refreshedBot =
+          s.bots.find((b) => b.bot_key === retryPlan.botKey) ||
+          s.rawBots.find((b) => b.bot_key === retryPlan.botKey);
+        if (refreshedBot && refreshedBot.enabled) {
+          openDrawer("run_task", refreshedBot, undefined, { goal: retryPlan.goal, body: retryPlan.body });
+        }
+      }
       if (s.uiState.active_tab === "history") await loadAuditLog(true);
       else s.auditLoadedForRepo = null;
     } catch (err) {
@@ -3080,7 +3209,12 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     }
   }
 
-  function openDrawer(kind: "bot" | "repo_config" | "guide" | "run_task" | "open_repo", bot?: BotFleetItem, overrideEnabled?: boolean): boolean {
+  function openDrawer(
+    kind: "bot" | "repo_config" | "guide" | "run_task" | "open_repo",
+    bot?: BotFleetItem,
+    overrideEnabled?: boolean,
+    runTaskPrefill?: { goal?: string; body?: string },
+  ): boolean {
     if (kind === "guide" && s.activeDrawer?.kind === "guide") {
       closeDrawer(true);
       return false;
@@ -3103,7 +3237,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     if (kind === "guide") {
       s.activeDrawer = { kind: "guide", openSection: 0 };
     } else if (kind === "run_task" && bot) {
-      s.activeDrawer = { kind: "run_task", draft: createRunTaskDraft(bot), submitting: false };
+      s.activeDrawer = { kind: "run_task", draft: createRunTaskDraft(bot, runTaskPrefill), submitting: false };
     } else if (kind === "bot") {
       const draft = createBotDraft(bot, overrideEnabled);
       s.activeDrawer = { kind: "bot", draft, submitting: false };
@@ -3206,11 +3340,16 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     }
   }
 
-  async function handlePreviewClearStuck(botKey: string): Promise<void> {
+  async function handlePreviewClearStuck(
+    botKey: string,
+    retryStronger?: RetryStrongerPrefill,
+  ): Promise<void> {
     if (!botKey || s.pendingConfirm?.submitting) return;
     const mySeq = ++actionSeq;
     s.banner = null;
     render();
+    const boundRetry =
+      retryStronger && retryStronger.botKey === botKey ? retryStronger : undefined;
     await requestPreview(
       "clear_stuck",
       "",
@@ -3218,8 +3357,13 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       { bot_key: botKey },
       `Clear STUCK preview failed for ${botKey}`,
       mySeq,
+      undefined,
+      { targetBotKey: botKey, retryStronger: boundRetry },
     );
     render();
+    if (s.pendingConfirm?.action === "clear_stuck") {
+      (root.querySelector(".bcb-confirm-bar") as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
+    }
   }
 
   async function handlePreviewInitRepo(): Promise<void> {
@@ -4119,6 +4263,9 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
               pending.action === "index_memory"
               ? pending.preview.detail
               : `${pending.preview.detail} (rebase: ${pending.preview.rebase_status})`,
+            pending.action === "clear_stuck" && pending.retryStronger
+              ? " \u2014 Confirming will clear STUCK and open Run Task pre-filled for Retry Stronger."
+              : "",
             pending.note ? ` — Note: "${pending.note}"` : "",
           ),
     );

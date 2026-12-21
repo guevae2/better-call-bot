@@ -7,7 +7,7 @@ Both modules default to `enabled=False` ($0.00/mo, 0 outbound HTTP calls).
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -430,6 +430,31 @@ def _parse_decisions_answers(
             )
         return {"ranking": ranking}
 
+    if kind == "align":
+        align_ans = answers.get("alignment")
+        if not isinstance(align_ans, dict):
+            return None
+        verdict = str(align_ans.get("choice") or "").strip().upper()
+        if verdict not in ("ON_TRACK", "SCOPE_DRIFT", "INCOMPLETE"):
+            return None
+        raw_conf = align_ans.get("confidence")
+        if (
+            isinstance(raw_conf, bool)
+            or not isinstance(raw_conf, (int, float))
+            or not math.isfinite(float(raw_conf))
+        ):
+            conf_val = 0.0
+        else:
+            conf_val = max(0.0, min(1.0, float(raw_conf)))
+        matches_p = _extract_noul_prob(answers, "matches_goal")
+        if matches_p is None:
+            matches_p = 1.0 if verdict == "ON_TRACK" else 0.0
+        return {
+            "verdict": verdict,
+            "confidence": round(conf_val, 4),
+            "matches_goal_prob": round(matches_p, 4),
+        }
+
     # visual
     passed_p = _extract_noul_prob(answers, "passed")
     if passed_p is None:
@@ -502,6 +527,13 @@ def _apply_phase_coherence(
     return out
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def decide_action(
     *,
     kind: str,
@@ -512,12 +544,16 @@ def decide_action(
     screenshot_path: str | Path | None = None,
     current_phase: str | None = None,
     target_department: str | None = None,
+    summary: str = "",
+    files_touched: Sequence[str] | None = None,
+    diff_stat: str = "",
+    contract: str = "",
     http_post_fn: Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run opt-in `gemini-decision-1` (`POST /v1beta/decisions`) with fail-open deterministic fallback."""
     clean_kind = str(kind or "").strip().lower()
-    if clean_kind not in ("route", "rank", "visual"):
-        raise ValueError("decide kind must be one of: route, rank, visual.")
+    if clean_kind not in ("route", "rank", "visual", "align"):
+        raise ValueError("decide kind must be one of: route, rank, visual, align.")
 
     def _fallback(reason: str) -> dict[str, Any]:
         if clean_kind == "route":
@@ -529,6 +565,13 @@ def decide_action(
             )
         elif clean_kind == "rank":
             dec = {"ranking": _local_rank_proposals(proposals or [])}
+        elif clean_kind == "align":
+            dec = {
+                "verdict": "ON_TRACK",
+                "confidence": 0.0,
+                "matches_goal_prob": 1.0,
+                "note": "Alignment check skipped (local fallback — enable intelligence.decision.enabled with API key).",
+            }
         else:
             dec = {
                 "passed": True,
@@ -637,6 +680,46 @@ def decide_action(
             "input": "\n".join(input_lines),
             "questions": questions,
         }
+    elif clean_kind == "align":
+        safe_summary = _truncate_utf8_bytes(redact_secrets(summary or ""), 4096)
+        safe_contract = _truncate_utf8_bytes(redact_secrets(contract or ""), 4096)
+        safe_diff_stat = _truncate_utf8_bytes(redact_secrets(diff_stat or ""), 4096)
+        safe_files = [
+            redact_secrets(str(f).strip())[:256]
+            for f in (files_touched or ())
+            if isinstance(f, str) and f.strip()
+        ][:100]
+        align_parts = [
+            "Evaluate whether the completed code diff stays aligned with the sprint/task goal and locked contract.",
+            f"Goal: {safe_prompt}",
+        ]
+        if safe_contract:
+            align_parts.append(f"Locked Contract:\n{safe_contract}")
+        if safe_summary:
+            align_parts.append(f"Summary:\n{safe_summary}")
+        if safe_files:
+            align_parts.append(f"Files Touched ({len(safe_files)}): {json.dumps(safe_files)}")
+        if safe_diff_stat:
+            align_parts.append(f"Diff Stat:\n{safe_diff_stat}")
+        payload = {
+            "model": safe_model,
+            "input": "\n\n".join(align_parts),
+            "questions": {
+                "alignment": {
+                    "type": "choice",
+                    "instructions": "Classify how well the summary and diff align with the stated goal and contract.",
+                    "criteria": {
+                        "ON_TRACK": "Changes match the goal/contract cleanly without unrelated scope drift or missing core deliverables.",
+                        "SCOPE_DRIFT": "Changes touch unrelated subsystems, refactor out-of-scope files, or deviate from the requested goal.",
+                        "INCOMPLETE": "Core deliverables from the goal/contract are clearly missing or only stubbed.",
+                    },
+                },
+                "matches_goal": {
+                    "type": "noul",
+                    "instructions": "Does the resulting diff substantially deliver the requested goal without drifting out of scope?",
+                },
+            },
+        }
     else:
         if screenshot_path is None:
             return _fallback("missing_screenshot")
@@ -682,7 +765,7 @@ def decide_action(
             _GEMINI_DECISIONS_URL,
             api_key or "test-key",
             payload,
-            timeout=float(config.timeout_seconds),
+            timeout=min(15.0, float(config.timeout_seconds)),
             http_post_fn=http_post_fn,
         )
         if status != 200:

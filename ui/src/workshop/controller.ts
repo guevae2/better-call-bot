@@ -1,6 +1,6 @@
-import { formatPlainStage, formatRelativeTime, WORKSHOP_ROOM_GUIDE } from "../departments.ts";
+import { DEPARTMENT_LABELS, formatPlainStage, formatRelativeTime, WORKSHOP_ROOM_GUIDE } from "../departments.ts";
 import { el, formatShortTime } from "../dom.ts";
-import type { BotFleetItem, ExceptionItem, ProposalItem } from "../types.ts";
+import type { BotFleetItem, ExceptionItem, ProposalItem, SprintStateSummary } from "../types.ts";
 import { WorkshopEngine, type EngineSnapshot } from "./engine.ts";
 import {
   LOGICAL_H,
@@ -12,8 +12,9 @@ import {
 } from "./geometry.ts";
 import { hitTestWorkshop } from "./hitTest.ts";
 import { HD_H, HD_SCALE, HD_W, renderWorkshopFrame, resolveBotAppearance } from "./renderer.ts";
-import { getStationWorkerCounts } from "./router.ts";
+import { filterVisibleWorkshopBots, getStationWorkerCounts, isSprintFocusActive } from "./router.ts";
 import type {
+  FloorFilterMode,
   HitTarget,
   MotionMode,
   StationId,
@@ -21,6 +22,8 @@ import type {
   WorkshopThemeId,
   WorkshopWorkerState,
 } from "./types.ts";
+
+export { filterVisibleWorkshopBots, isSprintFocusActive };
 
 const THEME_OPTIONS: ReadonlyArray<{ id: WorkshopThemeId; label: string; title: string }> = [
   { id: "studio", label: "Studio", title: "Architectural Studio" },
@@ -76,6 +79,7 @@ export interface WorkshopControllerOptions {
   onAddBotInFleet: () => void;
   onRunBot?: (botKey: string) => void;
   onClearStuck?: (botKey: string) => void;
+  onRetryStronger?: (botKey: string) => void;
   onCopyThread?: (convId: string) => void;
 }
 
@@ -83,6 +87,7 @@ export interface WorkshopSnapshotInput {
   bots: readonly BotFleetItem[];
   proposals: readonly ProposalItem[];
   exceptions: readonly ExceptionItem[];
+  sprintState?: SprintStateSummary | null;
   bootingBotKeys?: ReadonlySet<string>;
   summonedThreads?: Readonly<Record<string, { conversationId: string; startedAtMs: number }>>;
 }
@@ -114,9 +119,15 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let lastBots: readonly BotFleetItem[] = [];
   let lastProposals: readonly ProposalItem[] = [];
   let lastExceptions: readonly ExceptionItem[] = [];
+  let lastSprintState: SprintStateSummary | null = null;
   let lastBootingKeys: ReadonlySet<string> = new Set();
   let lastSummonedThreads: Readonly<Record<string, { conversationId: string; startedAtMs: number }>> =
     Object.create(null);
+  let floorFilter: FloorFilterMode = "auto";
+  let spotlightEnabled = true;
+  let lastIsSprintFocus = false;
+  let lastAutoCount = 0;
+  let lastTotalCount = 0;
   let lastPointerClient: { clientX: number; clientY: number } | null = null;
   let lastInspectorKey = "";
   let lastLegendKey = "";
@@ -124,6 +135,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let lastTooltipKey = "";
   let lastStreamKey = "";
   let lastStreamBotId = "";
+  let lastEmptyCtaMode = "";
   let streamOpen = false;
   let streamBotId: string | null = null;
   let roomGuideOpen = false;
@@ -180,6 +192,45 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     className: "bcb-btn bcb-btn-sm",
     dataset: { focusKey: "workshop:motion-toggle" },
   });
+  const autoFilterBtnEl = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-workshop-theme-btn is-active",
+      dataset: { floorFilter: "auto", focusKey: "workshop:filter:auto" },
+      attrs: { "aria-pressed": "true", title: "Show active sprint squad (or enabled bots when idle) + STUCK safety override" },
+    },
+    "Enabled (0)",
+  );
+  const allFilterBtnEl = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-workshop-theme-btn",
+      dataset: { floorFilter: "all", focusKey: "workshop:filter:all" },
+      attrs: { "aria-pressed": "false", title: "Show all configured bots on the floor" },
+    },
+    "All Bots (0)",
+  );
+  const filterGroupEl = el(
+    "div",
+    {
+      className: "bcb-workshop-filter-group",
+      attrs: { role: "group", "aria-label": "Workshop floor visibility filter" },
+    },
+    autoFilterBtnEl,
+    allFilterBtnEl,
+  );
+  const spotlightBtnEl = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-btn bcb-btn-sm bcb-workshop-spotlight-btn is-active",
+      dataset: { focusKey: "workshop:spotlight-toggle" },
+      attrs: { "aria-pressed": "true", title: "Dim parked idle bots to keep active and stuck workers prominent" },
+    },
+    "Spotlight: ON",
+  );
   const roomGuideBtnEl = el(
     "button",
     {
@@ -246,6 +297,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       { className: "bcb-workshop-toolbar-left" },
       el("strong", {}, "Workshop Floor"),
       statusPillEl,
+      filterGroupEl,
+      spotlightBtnEl,
       streamBtnEl,
       roomGuideBtnEl,
     ),
@@ -291,6 +344,21 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
     motionBtnEl.setAttribute("aria-pressed", snap.motionMode === "static" ? "true" : "false");
 
+    const autoLabel = lastIsSprintFocus ? `Squad (${lastAutoCount})` : `Enabled (${lastAutoCount})`;
+    const allLabel = `All Bots (${lastTotalCount})`;
+    if (autoFilterBtnEl.textContent !== autoLabel) autoFilterBtnEl.textContent = autoLabel;
+    if (allFilterBtnEl.textContent !== allLabel) allFilterBtnEl.textContent = allLabel;
+    const isAuto = snap.floorFilter === "auto";
+    autoFilterBtnEl.classList.toggle("is-active", isAuto);
+    autoFilterBtnEl.setAttribute("aria-pressed", isAuto ? "true" : "false");
+    allFilterBtnEl.classList.toggle("is-active", !isAuto);
+    allFilterBtnEl.setAttribute("aria-pressed", !isAuto ? "true" : "false");
+
+    const spotLabel = snap.spotlightEnabled ? "Spotlight: ON" : "Spotlight: OFF";
+    if (spotlightBtnEl.textContent !== spotLabel) spotlightBtnEl.textContent = spotLabel;
+    spotlightBtnEl.classList.toggle("is-active", snap.spotlightEnabled);
+    spotlightBtnEl.setAttribute("aria-pressed", snap.spotlightEnabled ? "true" : "false");
+
     for (const [id, btn] of themeButtons.entries()) {
       const act = id === snap.workshopTheme;
       btn.classList.toggle("is-active", act);
@@ -325,14 +393,22 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (key === lastLegendKey) return;
     lastLegendKey = key;
 
+    const activeEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    const focusedStationId =
+      activeEl && legendBarEl.contains(activeEl) ? activeEl.dataset?.stationId ?? null : null;
+
     const chips: HTMLElement[] = getClickableStations().map((st) => {
-      const count = counts[st.id as StationId] ?? 0;
+      const rawCount = counts[st.id as StationId] ?? 0;
+      const count = st.id === "stuck_alarm" ? Math.max(rawCount, snap.stuckCount) : rawCount;
       const isSelected = selStation === st.id;
+      const isAlertHot = st.id === "stuck_alarm" && count > 0;
       return el(
         "button",
         {
           type: "button",
-          className: `bcb-workshop-legend-chip${isSelected ? " is-active" : ""}`,
+          className: `bcb-workshop-legend-chip${isSelected ? " is-active" : ""}${isAlertHot ? " is-alert" : ""}`,
+          dataset: { stationId: st.id },
+          attrs: { "aria-pressed": isSelected ? "true" : "false" },
           onClick: () => {
             const pos = gridToScreen(st.gx, st.gy);
             engine.setSelectedTarget({
@@ -344,60 +420,107 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           },
         },
         el("span", {}, st.label),
-        el("span", { className: "bcb-badge bcb-badge-neutral" }, String(count)),
+        el("span", { className: `bcb-badge ${isAlertHot ? "bcb-badge-danger" : "bcb-badge-neutral"}` }, String(count)),
       );
     });
-
-    if (snap.stuckCount > 0) {
-      chips.push(
-        el(
-          "span",
-          { className: "bcb-badge bcb-badge-danger" },
-          `Alarm: ${snap.stuckCount} stuck`,
-        ),
-      );
-    }
     legendBarEl.replaceChildren(...chips);
+    if (focusedStationId) {
+      const match = legendBarEl.querySelector(`[data-station-id="${focusedStationId}"]`) as HTMLElement | null;
+      match?.focus?.();
+    }
   }
 
   function updateEmptyCta(snap: EngineSnapshot): void {
     if (snap.workers.length > 0) {
       emptyCtaEl.setAttribute("hidden", "hidden");
       if (emptyCtaEl.childElementCount > 0) emptyCtaEl.replaceChildren();
+      lastEmptyCtaMode = "";
       return;
     }
     emptyCtaEl.removeAttribute("hidden");
-    if (emptyCtaEl.childElementCount === 0) {
+    const nextMode = lastBots.length > 0 && snap.floorFilter === "auto"
+      ? `filtered:${lastBots.length}:${lastIsSprintFocus ? 1 : 0}`
+      : "none";
+    if (nextMode === lastEmptyCtaMode && emptyCtaEl.childElementCount > 0) return;
+    lastEmptyCtaMode = nextMode;
+
+    if (lastBots.length > 0 && snap.floorFilter === "auto") {
       emptyCtaEl.replaceChildren(
-        el("div", { className: "bcb-empty-title" }, "No bots on the workshop floor"),
+        el(
+          "div",
+          { className: "bcb-empty-title" },
+          lastIsSprintFocus ? "No sprint squad bots visible yet" : "No enabled bots on the workshop floor",
+        ),
         el(
           "div",
           { className: "bcb-confirm-detail" },
-          "Add a worker spec in Bots-Profile to watch bots route across stations.",
+          lastIsSprintFocus
+            ? `${lastBots.length} configured bot${lastBots.length === 1 ? "" : "s"} hidden outside the active sprint squad.`
+            : `${lastBots.length} configured bot${lastBots.length === 1 ? "" : "s"} currently disabled. Switch to All Bots to view them.`,
         ),
         el(
           "button",
           {
             type: "button",
             className: "bcb-btn bcb-btn-primary bcb-btn-sm",
-            dataset: { focusKey: "workshop:create-bot" },
-            onClick: () => opts.onAddBotInFleet(),
+            dataset: { focusKey: "workshop:show-all-bots" },
+            onClick: () => setFloorFilter("all"),
           },
-          "+ Create New Bot",
+          `Show All Bots (${lastBots.length})`,
         ),
       );
+      return;
     }
+
+    emptyCtaEl.replaceChildren(
+      el("div", { className: "bcb-empty-title" }, "No bots on the workshop floor"),
+      el(
+        "div",
+        { className: "bcb-confirm-detail" },
+        "Add a worker spec in Bots-Profile to watch bots route across stations.",
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+          dataset: { focusKey: "workshop:create-bot" },
+          onClick: () => opts.onAddBotInFleet(),
+        },
+        "+ Create New Bot",
+      ),
+    );
+  }
+
+  function getBotClearableState(w: WorkshopWorkerState): {
+    rawBot: BotFleetItem | undefined;
+    rawStatusUpper: string;
+    rawStage: string;
+    canClearStuck: boolean;
+  } {
+    const rawBot = lastBots.find((b) => b.bot_key === w.id);
+    const rawStatusUpper = (rawBot?.status || w.status || "idle").toUpperCase();
+    const rawStage = (
+      rawBot
+        ? (rawBot.stage ?? "")
+        : rawStatusUpper === "ERROR" || rawStatusUpper === "BLOCKED"
+          ? ""
+          : (w.stage || "")
+    ).toLowerCase();
+    const canClearStuck = rawStatusUpper === "STUCK" || rawStage === "stuck";
+    return { rawBot, rawStatusUpper, rawStage, canClearStuck };
   }
 
   function renderWorkerCard(w: WorkshopWorkerState): HTMLElement {
     const st = getStationDef(w.station);
     const matchingProposals = lastProposals.filter((p) => p.bot_name === w.name).length;
-    const rawBot = lastBots.find((b) => b.bot_key === w.id);
-    const rawStatusUpper = (rawBot?.status || w.status || "idle").toUpperCase();
-    const rawStage = (rawBot?.stage || w.stage || "idle").toLowerCase();
-    const canClearStuck = rawStatusUpper === "STUCK" || rawStage === "stuck";
-    const isRunBlocked = canClearStuck || rawStatusUpper === "ERROR";
+    const { rawBot, rawStatusUpper, canClearStuck } = getBotClearableState(w);
+    const isRunBlocked = canClearStuck || rawStatusUpper === "ERROR" || w.stage === "stuck";
     const isStuck = w.stage === "stuck" || canClearStuck || Boolean(w.blockedReason);
+    const lastFailureSig = rawBot?.last_failure_sig ?? w.lastFailureSig ?? null;
+    const rescueAttempted = rawBot?.rescue_attempted ?? w.rescueAttempted ?? false;
+    const staleSec = rawBot?.stale_stage_seconds ?? w.staleStageSeconds ?? null;
+    const showRecoveryRows = isStuck || Boolean(lastFailureSig) || rescueAttempted;
     return el(
       "div",
       { className: "bcb-workshop-inspector-body" },
@@ -405,7 +528,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         "div",
         { className: "bcb-card-title-row" },
         el("strong", { className: "bcb-bot-name bcb-mono" }, w.name),
-        el("span", { className: "bcb-badge bcb-badge-info" }, w.role),
+        el("span", { className: "bcb-badge bcb-badge-info" }, DEPARTMENT_LABELS[w.department] || w.department),
+        !w.enabled ? el("span", { className: "bcb-badge bcb-badge-neutral" }, "Off") : null,
         el(
           "span",
           {
@@ -414,6 +538,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           },
           formatPlainStage(w.stage, w.status),
         ),
+        typeof staleSec === "number" && staleSec > 0
+          ? el("span", { className: "bcb-badge bcb-badge-warning" }, `Stale ${Math.max(1, Math.round(staleSec / 60))}m`)
+          : null,
       ),
       rawBot?.stage_note
         ? el("div", { className: "bcb-confirm-detail bcb-stage-note", title: rawBot.stage_note }, rawBot.stage_note)
@@ -437,8 +564,20 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               ? "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge"
               : "bcb-confirm-detail",
           },
-          w.blockedReason || "—",
+          w.blockedReason || "\u2014",
         ),
+        ...(showRecoveryRows
+          ? [
+              el("span", { className: "bcb-fl" }, "Failure Sig"),
+              el("span", { className: "bcb-mono" }, lastFailureSig || "\u2014"),
+              el("span", { className: "bcb-fl" }, "Rescue Attempted"),
+              el(
+                "span",
+                { className: `bcb-badge ${rescueAttempted ? "bcb-badge-warning" : "bcb-badge-neutral"}` },
+                rescueAttempted ? "Yes" : "No",
+              ),
+            ]
+          : []),
       ),
       matchingProposals > 0
         ? el(
@@ -474,6 +613,25 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
                 isWorking ? "Working..." : "Run / Summon",
               );
             })()
+          : null,
+        canClearStuck && opts.onRetryStronger
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+                dataset: { focusKey: `workshop:retry-stronger:${w.id}` },
+                disabled: !w.enabled,
+                title: !w.enabled
+                  ? "Enable bot before retrying"
+                  : "Clear STUCK and open Run Task pre-filled with escalated tier & failure log",
+                onClick: () => {
+                  if (!w.enabled) return;
+                  opts.onRetryStronger?.(w.id);
+                },
+              },
+              "Retry Stronger",
+            )
           : null,
         canClearStuck && opts.onClearStuck
           ? el(
@@ -519,7 +677,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       const workersHere = snap.workers
         .filter((w) => w.station === stationId)
         .sort((a, b) => a.name.localeCompare(b.name));
-      const overflow = Math.max(0, workersHere.length - 8);
+      const capacity = stationId === "waiting_couch" ? 12 : 8;
+      const overflow = Math.max(0, workersHere.length - capacity);
+      const isAlertStation = stationId === "stuck_alarm";
       return el(
         "div",
         { className: "bcb-workshop-inspector-body" },
@@ -527,44 +687,143 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           "div",
           { className: "bcb-card-title-row" },
           el("strong", {}, st.label),
-          el("span", { className: "bcb-badge bcb-badge-neutral" }, `${workersHere.length} bot${workersHere.length === 1 ? "" : "s"}`),
+          el(
+            "span",
+            { className: `bcb-badge ${isAlertStation && workersHere.length > 0 ? "bcb-badge-danger" : "bcb-badge-neutral"}` },
+            `${workersHere.length} bot${workersHere.length === 1 ? "" : "s"}`,
+          ),
           overflow > 0
             ? el("span", { className: "bcb-badge bcb-badge-warning" }, `+${overflow} overflow`)
             : null,
         ),
         el("div", { className: "bcb-confirm-detail" }, st.subtitle),
         workersHere.length === 0
-          ? el("div", { className: "bcb-confirm-detail" }, "No workers currently assigned to this station.")
-          : el(
+          ? el(
               "div",
-              { className: "bcb-workshop-worker-list" },
-              ...workersHere.map((w) => {
-                const pos = gridToScreen(w.x, w.y);
-                return el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "bcb-workshop-worker-row",
-                    onClick: () => {
-                      engine.setSelectedTarget({
-                        kind: "worker",
-                        workerId: w.id,
-                        station: w.station,
-                        sx: pos.sx,
-                        sy: pos.sy,
-                      });
-                      if (streamOpen) {
-                        streamBotId = w.id;
-                        lastStreamKey = "";
-                        updateStreamPanel(engine.getSnapshot());
-                      }
+              { className: "bcb-confirm-detail" },
+              isAlertStation ? "No blocked or STUCK bots right now." : "No workers currently assigned to this station.",
+            )
+          : isAlertStation
+            ? el(
+                "div",
+                { className: "bcb-workshop-alert-list" },
+                ...workersHere.map((w) => {
+                  const pos = gridToScreen(w.x, w.y);
+                  const { rawBot, rawStatusUpper, canClearStuck } = getBotClearableState(w);
+                  const failSig = rawBot?.last_failure_sig ?? w.lastFailureSig ?? null;
+                  const rescued = rawBot?.rescue_attempted ?? w.rescueAttempted ?? false;
+                  const alertBadge = canClearStuck
+                    ? "STUCK"
+                    : rawStatusUpper === "ERROR"
+                      ? "ERROR"
+                      : rawStatusUpper === "BLOCKED" || Boolean(w.blockedReason)
+                        ? "BLOCKED"
+                        : rawStatusUpper || "ALERT";
+                  return el(
+                    "div",
+                    { className: "bcb-workshop-alert-card" },
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "bcb-workshop-worker-row",
+                        onClick: () => {
+                          engine.setSelectedTarget({
+                            kind: "worker",
+                            workerId: w.id,
+                            station: w.station,
+                            sx: pos.sx,
+                            sy: pos.sy,
+                          });
+                        },
+                      },
+                      el("span", { className: "bcb-mono" }, w.name),
+                      el("span", { className: "bcb-badge bcb-badge-danger" }, alertBadge),
+                    ),
+                    w.blockedReason
+                      ? el("div", { className: "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge" }, w.blockedReason)
+                      : null,
+                    el(
+                      "div",
+                      { className: "bcb-confirm-detail" },
+                      `Sig: ${failSig || "\u2014"} \u00b7 Rescue attempted: ${rescued ? "Yes" : "No"}`,
+                    ),
+                    canClearStuck && (opts.onRetryStronger || opts.onClearStuck)
+                      ? el(
+                          "div",
+                          { className: "bcb-actions-group" },
+                          opts.onRetryStronger
+                            ? el(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+                                  dataset: { focusKey: `workshop:alert-retry-stronger:${w.id}` },
+                                  disabled: !w.enabled,
+                                  title: !w.enabled
+                                    ? "Enable bot before retrying"
+                                    : "Clear STUCK and open Run Task pre-filled with escalated tier & failure log",
+                                  onClick: () => {
+                                    if (!w.enabled) return;
+                                    opts.onRetryStronger?.(w.id);
+                                  },
+                                },
+                                "Retry Stronger",
+                              )
+                            : null,
+                          opts.onClearStuck
+                            ? el(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "bcb-btn bcb-btn-danger bcb-btn-sm",
+                                  dataset: { focusKey: `workshop:alert-clear-stuck:${w.id}` },
+                                  onClick: () => opts.onClearStuck?.(w.id),
+                                },
+                                "Clear STUCK",
+                              )
+                            : null,
+                        )
+                      : el(
+                          "div",
+                          { className: "bcb-confirm-detail" },
+                          rawStatusUpper === "ERROR"
+                            ? "Resolve worker error before running."
+                            : "Click worker to inspect blocked details.",
+                        ),
+                  );
+                }),
+              )
+            : el(
+                "div",
+                { className: "bcb-workshop-worker-list" },
+                ...workersHere.map((w) => {
+                  const pos = gridToScreen(w.x, w.y);
+                  return el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "bcb-workshop-worker-row",
+                      onClick: () => {
+                        engine.setSelectedTarget({
+                          kind: "worker",
+                          workerId: w.id,
+                          station: w.station,
+                          sx: pos.sx,
+                          sy: pos.sy,
+                        });
+                        if (streamOpen) {
+                          streamBotId = w.id;
+                          lastStreamKey = "";
+                          updateStreamPanel(engine.getSnapshot());
+                        }
+                      },
                     },
-                  },
-                  el("span", { className: "bcb-mono" }, w.name),
-                  el("span", { className: "bcb-badge bcb-badge-neutral" }, w.stage),
-                );
-              }),
-            ),
+                    el("span", { className: "bcb-mono" }, w.name),
+                    el("span", { className: "bcb-badge bcb-badge-neutral" }, w.stage),
+                  );
+                }),
+              ),
         el(
           "div",
           { className: "bcb-actions-group" },
@@ -657,12 +916,12 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       if (b.stage_note) botNoteByKey.set(b.bot_key, b.stage_note);
     }
     const dataSig = snap.workers
-      .map(
-        (w) =>
-          `${w.id}:${w.enabled ? 1 : 0}:${lastBootingKeys.has(w.id) ? 1 : 0}:${w.rawRole}:${w.station}:${w.stage}:${w.status}:${w.walkProgress < 1 ? 1 : 0}:${propCountByBot.get(w.name) ?? 0}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastUpdated ?? ""}:${botNoteByKey.get(w.id) ?? ""}`,
-      )
+      .map((w) => {
+        const { rawStage, canClearStuck } = getBotClearableState(w);
+        return `${w.id}:${w.department}:${w.enabled ? 1 : 0}:${lastBootingKeys.has(w.id) ? 1 : 0}:${w.rawRole}:${w.station}:${w.stage}:${rawStage}:${canClearStuck ? 1 : 0}:${w.status}:${w.walkProgress < 1 ? 1 : 0}:${propCountByBot.get(w.name) ?? 0}:${w.lastTitle ?? ""}:${w.blockedReason ?? ""}:${w.lastFailureSig ?? ""}:${w.rescueAttempted ? 1 : 0}:${w.staleStageSeconds ?? ""}:${w.lastUpdated ?? ""}:${botNoteByKey.get(w.id) ?? ""}`;
+      })
       .join("|");
-    const fullKey = `${snap.workshopTheme}::${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
+    const fullKey = `${snap.workshopTheme}::${snap.floorFilter}::${snap.spotlightEnabled ? 1 : 0}::${selKey}::${dataSig}::${lastProposals.length}::${lastExceptions.length}`;
     if (fullKey === lastInspectorKey) return;
     lastInspectorKey = fullKey;
 
@@ -715,6 +974,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       selectedTarget: snap.selectedTarget,
       hoveredTarget: snap.hoveredTarget,
       omitBubbles: true,
+      spotlightEnabled: snap.spotlightEnabled,
+      floorFilter: snap.floorFilter,
     });
   }
 
@@ -804,7 +1065,6 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (streamBtnEl.textContent !== btnLabel) streamBtnEl.textContent = btnLabel;
     if (!streamOpen) return;
 
-    const botByKey = new Map(lastBots.map((b) => [b.bot_key, b]));
     const priorityOf = (w: WorkshopWorkerState): number => {
       if (lastBootingKeys.has(w.id) || ACTIVE_WORK_STAGES.has(w.stage)) return 0;
       if (w.stage === "stuck" || w.status.toUpperCase() === "STUCK") return 1;
@@ -848,11 +1108,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           : sorted[0].id;
     }
     const selWorker = sorted.find((w) => w.id === streamBotId) ?? sorted[0];
-    const selBot = botByKey.get(selWorker.id);
+    const { rawBot: selBot, rawStatusUpper: rawBotStatus, canClearStuck } = getBotClearableState(selWorker);
     const isBooting = lastBootingKeys.has(selWorker.id);
     const isWorking = isBooting || ACTIVE_WORK_STAGES.has(selWorker.stage);
-    const rawBotStatus = (selBot?.status || selWorker.status || "").toUpperCase();
-    const canClearStuck = rawBotStatus === "STUCK" || selBot?.stage === "stuck";
     const isRunBlocked = canClearStuck || rawBotStatus === "ERROR" || selWorker.stage === "stuck";
     const threadInfo = Object.hasOwn(lastSummonedThreads, selWorker.id) ? lastSummonedThreads[selWorker.id] : undefined;
     const logs = Array.isArray(selBot?.stage_log) ? selBot.stage_log : [];
@@ -861,6 +1119,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       selWorker.id,
       selWorker.stage,
       selWorker.status,
+      canClearStuck ? "1" : "0",
       selWorker.enabled ? "1" : "0",
       isBooting ? "1" : "0",
       threadInfo?.conversationId ?? "",
@@ -1019,6 +1278,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     interface CalloutCandidate {
       worker: WorkshopWorkerState;
       isStuck: boolean;
+      isMuted: boolean;
       isSel: boolean;
       isHovered: boolean;
       isBooting: boolean;
@@ -1034,12 +1294,25 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       const isBooting = lastBootingKeys.has(w.id);
       const isActive = isBooting || ACTIVE_WORK_STAGES.has(w.stage);
       const isReady = w.stage === "ready";
-      if (!isStuck && !isActive && !isReady && !isSel && !isHovered) {
+      const isDisabledInAll = snap.floorFilter === "all" && !w.enabled && !isStuck && !isActive;
+      if (!isStuck && !isActive && !isReady && !isSel && !isHovered && !isDisabledInAll) {
         continue;
       }
-      const statusWord = formatCompactBotStatus(w.stage, w.rawRole, w.status, w.name, isBooting);
-      const priority = isStuck ? 0 : isActive ? 1 : isSel ? 2 : isReady ? 3 : 4;
-      candidates.push({ worker: w, isStuck, isSel, isHovered, isBooting, isActive, priority, statusWord });
+      const statusWord = isDisabledInAll
+        ? "Off"
+        : formatCompactBotStatus(w.stage, w.rawRole, w.status, w.name, isBooting);
+      const priority = isStuck ? 0 : isActive ? 1 : isSel ? 2 : isReady ? 3 : isHovered ? 4 : 5;
+      candidates.push({
+        worker: w,
+        isStuck,
+        isMuted: isDisabledInAll,
+        isSel,
+        isHovered,
+        isBooting,
+        isActive,
+        priority,
+        statusWord,
+      });
     }
     candidates.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.worker.name.localeCompare(b.worker.name)));
 
@@ -1066,7 +1339,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       return list.some((prev) => Math.abs(x - prev.cx) < bumpX && Math.abs(y - prev.cy) < bumpY);
     };
 
-    const placed: Array<{ cx: number; cy: number; name: string; statusWord: string; isStuck: boolean; accent: string }> = [];
+    const placed: Array<{ cx: number; cy: number; name: string; statusWord: string; isStuck: boolean; isMuted: boolean; accent: string }> = [];
     for (const c of toPlace) {
       const w = c.worker;
       const pos = gridToScreen(w.x, w.y);
@@ -1094,7 +1367,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         }
       }
       const prof = resolveBotAppearance(w);
-      placed.push({ cx, cy, name: w.name, statusWord: c.statusWord, isStuck: c.isStuck, accent: prof.accent });
+      placed.push({ cx, cy, name: w.name, statusWord: c.statusWord, isStuck: c.isStuck, isMuted: c.isMuted, accent: prof.accent });
     }
 
     if (overflowCount > 0) {
@@ -1113,7 +1386,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
 
     const nextKey = `${Math.round(cssW)}::${overflowCount}::` + placed
-      .map((p) => `${p.cx}:${p.cy}:${p.name}:${p.statusWord}:${p.isStuck ? 1 : 0}:${p.accent}`)
+      .map((p) => `${p.cx}:${p.cy}:${p.name}:${p.statusWord}:${p.isStuck ? 1 : 0}:${p.isMuted ? 1 : 0}:${p.accent}`)
       .join("|");
     if (nextKey === lastCalloutsKey) return;
     lastCalloutsKey = nextKey;
@@ -1121,10 +1394,10 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const pills: HTMLElement[] = placed.map((p) => {
       const pill = el(
         "div",
-        { className: `bcb-workshop-callout${p.isStuck ? " is-alert" : ""}` },
+        { className: `bcb-workshop-callout${p.isStuck ? " is-alert" : ""}${p.isMuted ? " is-muted" : ""}` },
         el("span", {
           className: "bcb-workshop-callout-dot",
-          attrs: { style: `background:${p.isStuck ? "#f43f5e" : p.accent}` },
+          attrs: { style: `background:${p.isStuck ? "#f43f5e" : p.isMuted ? "#64748b" : p.accent}` },
         }),
         el("span", { className: "bcb-workshop-callout-name" }, p.name),
         el("span", { className: "bcb-workshop-callout-status" }, `\u00b7 ${p.statusWord}`),
@@ -1195,6 +1468,51 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (target?.kind === "worker") {
       setStreamPanelOpen(true, target.workerId);
     }
+  });
+
+  function applyFloorFilterAndSync(): void {
+    const res = filterVisibleWorkshopBots({
+      bots: lastBots,
+      sprintState: lastSprintState,
+      proposals: lastProposals,
+      bootingBotKeys: lastBootingKeys,
+      floorFilter,
+    });
+    lastIsSprintFocus = res.isSprintFocus;
+    lastAutoCount = res.autoCount;
+    lastTotalCount = res.totalCount;
+    const stuckExceptions = lastExceptions.filter((e) => e.kind === "STUCK").length;
+    engine.setFloorFilter(floorFilter);
+    engine.syncBots(res.visibleBots, stuckExceptions, res.reasons);
+    const snap = engine.getSnapshot();
+    updateStatusAndControls(snap);
+    updateEmptyCta(snap);
+    updateLegend(snap);
+    updateInspector(snap);
+    updateStreamPanel(snap);
+    updateDomCallouts(snap);
+  }
+
+  function setFloorFilter(next: FloorFilterMode): void {
+    if (floorFilter === next) return;
+    floorFilter = next;
+    applyFloorFilterAndSync();
+  }
+
+  autoFilterBtnEl.addEventListener("click", () => {
+    setFloorFilter("auto");
+  });
+
+  allFilterBtnEl.addEventListener("click", () => {
+    setFloorFilter("all");
+  });
+
+  spotlightBtnEl.addEventListener("click", () => {
+    spotlightEnabled = !spotlightEnabled;
+    engine.setSpotlightEnabled(spotlightEnabled);
+    const snap = engine.getSnapshot();
+    updateStatusAndControls(snap);
+    updateInspector(snap);
   });
 
   streamBtnEl.addEventListener("click", () => {
@@ -1270,11 +1588,10 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       lastBots = input.bots;
       lastProposals = input.proposals;
       lastExceptions = input.exceptions;
+      lastSprintState = input.sprintState ?? null;
       lastBootingKeys = input.bootingBotKeys ?? new Set();
       lastSummonedThreads = input.summonedThreads ?? Object.create(null);
-      const stuckExceptions = input.exceptions.filter((e) => e.kind === "STUCK").length;
-      engine.syncBots(lastBots, stuckExceptions);
-      updateStreamPanel(engine.getSnapshot());
+      applyFloorFilterAndSync();
       updateCanvasScale();
     },
     setVisible(visible: boolean): void {

@@ -1,9 +1,28 @@
-import type { BotFleetItem, BotStage } from "../types.ts";
-import { CORRIDOR_WAYPOINT, computeSlotPosition, getStationDef } from "./geometry.ts";
-import type { RoleId, StationId, WorkshopWorkerState } from "./types.ts";
+import { resolveBotDepartment } from "../departments.ts";
+import type { BotDepartment, BotFleetItem, BotStage, ProposalItem, SprintStateSummary } from "../types.ts";
+import {
+  BOT_HOME_DESKS,
+  CORRIDOR_WAYPOINT,
+  POD_NEIGHBOR_ORDER,
+  clampFloorCoord,
+  computeOverflowDeskPosition,
+  computeSlotPosition,
+  getStationDef,
+  podForDepartment,
+  type TeamPodId,
+} from "./geometry.ts";
+import type { FloorFilterMode, RoleId, StationId, WorkshopWorkerState } from "./types.ts";
 
 export const WALK_DURATION_MS = 2400;
 export const BUBBLE_DURATION_MS = 3000;
+
+const ACTIVE_NON_IDLE_STAGES = new Set<BotStage>([
+  "pulling_inbox",
+  "worktree",
+  "running_tests",
+  "scoring",
+  "ready",
+]);
 
 export function smoothstep(t: number): number {
   const x = Math.max(0, Math.min(1, t));
@@ -53,10 +72,10 @@ const STAGE_STATION_ALIASES: Record<string, { stage: BotStage; station: StationI
   standby: { stage: "idle", station: "waiting_couch" },
   paused: { stage: "idle", station: "waiting_couch" },
   disabled: { stage: "idle", station: "waiting_couch" },
-  stuck: { stage: "stuck", station: "waiting_couch" },
-  blocked: { stage: "stuck", station: "waiting_couch" },
-  error: { stage: "stuck", station: "waiting_couch" },
-  failed: { stage: "stuck", station: "waiting_couch" },
+  stuck: { stage: "stuck", station: "stuck_alarm" },
+  blocked: { stage: "stuck", station: "stuck_alarm" },
+  error: { stage: "stuck", station: "stuck_alarm" },
+  failed: { stage: "stuck", station: "stuck_alarm" },
 };
 
 export function mapBotToStation(bot: {
@@ -69,7 +88,7 @@ export function mapBotToStation(bot: {
   const statusKey = (bot.status ?? "").trim().toLowerCase();
 
   if (stageKey === "stuck" || statusKey === "stuck" || statusKey === "blocked" || statusKey === "error") {
-    return { stage: "stuck", station: "waiting_couch", isStuck: true };
+    return { stage: "stuck", station: "stuck_alarm", isStuck: true };
   }
   if (stageKey && Object.hasOwn(STAGE_STATION_ALIASES, stageKey)) {
     const mapped = STAGE_STATION_ALIASES[stageKey];
@@ -80,9 +99,124 @@ export function mapBotToStation(bot: {
     return { stage: mapped.stage, station: mapped.station, isStuck: mapped.stage === "stuck" };
   }
   if (bot.blocked_reason) {
-    return { stage: "stuck", station: "waiting_couch", isStuck: true };
+    return { stage: "stuck", station: "stuck_alarm", isStuck: true };
   }
   return { stage: "idle", station: "waiting_couch", isStuck: false };
+}
+
+export function isSprintFocusActive(
+  sprintState: SprintStateSummary | null | undefined,
+  proposals: readonly Pick<ProposalItem, "proposal_id">[] = [],
+): boolean {
+  if (!sprintState) return false;
+  const st = String(sprintState.status || "").trim().toLowerCase();
+  if (st === "active") return true;
+  if (st === "completed" && sprintState.proposal_id) {
+    return proposals.some((p) => p.proposal_id === sprintState.proposal_id);
+  }
+  return false;
+}
+
+function botLeafName(bot: Pick<BotFleetItem, "bot_key" | "name">): string {
+  return (bot.name || (bot.bot_key || "").split("::").pop() || bot.bot_key || "").trim().toLowerCase();
+}
+
+export function getBotSafetyOverrideReason(
+  bot: BotFleetItem,
+  bootingBotKeys?: ReadonlySet<string>,
+): string | null {
+  const { stage, isStuck } = mapBotToStation(bot);
+  const statusUpper = String(bot.status || "").trim().toUpperCase();
+  if (isStuck || stage === "stuck" || statusUpper === "STUCK" || statusUpper === "ERROR" || Boolean(bot.blocked_reason)) {
+    return "safety_override:stuck";
+  }
+  if (bootingBotKeys && bootingBotKeys.has(bot.bot_key)) {
+    return "safety_override:booting";
+  }
+  if (ACTIVE_NON_IDLE_STAGES.has(stage)) {
+    return "safety_override:active";
+  }
+  return null;
+}
+
+export interface FilterWorkshopBotsInput {
+  bots: readonly BotFleetItem[];
+  sprintState?: SprintStateSummary | null;
+  proposals?: readonly Pick<ProposalItem, "proposal_id">[];
+  bootingBotKeys?: ReadonlySet<string>;
+  floorFilter?: FloorFilterMode;
+}
+
+export interface FilterWorkshopBotsResult {
+  visibleBots: BotFleetItem[];
+  reasons: Map<string, string>;
+  isSprintFocus: boolean;
+  autoCount: number;
+  totalCount: number;
+}
+
+export function filterVisibleWorkshopBots(input: FilterWorkshopBotsInput): FilterWorkshopBotsResult {
+  const floorFilter: FloorFilterMode = input.floorFilter ?? "auto";
+  const proposals = input.proposals ?? [];
+  const sprintFocus = isSprintFocusActive(input.sprintState, proposals);
+
+  const squadNames = new Set<string>();
+  if (sprintFocus && input.sprintState) {
+    if (Array.isArray(input.sprintState.participants)) {
+      for (const p of input.sprintState.participants) {
+        if (typeof p === "string" && p.trim()) squadNames.add(p.trim().toLowerCase());
+      }
+    }
+    if (Array.isArray(input.sprintState.active_bots)) {
+      for (const slot of input.sprintState.active_bots) {
+        if (slot && typeof slot.bot === "string" && slot.bot.trim()) {
+          squadNames.add(slot.bot.trim().toLowerCase());
+        }
+      }
+    }
+  }
+
+  const visibleBots: BotFleetItem[] = [];
+  const reasons = new Map<string, string>();
+  let autoCount = 0;
+
+  for (const bot of input.bots) {
+    const id = bot.bot_key || bot.name || "bot";
+    const safety = getBotSafetyOverrideReason(bot, input.bootingBotKeys);
+    const leaf = botLeafName(bot);
+    const keyLower = (bot.bot_key || "").trim().toLowerCase();
+
+    let autoReason: string | null = safety;
+    if (!autoReason) {
+      if (sprintFocus) {
+        if (squadNames.has(leaf) || (keyLower && squadNames.has(keyLower))) {
+          autoReason = "sprint_squad";
+        }
+      } else if (bot.enabled === true) {
+        autoReason = "idle_enabled";
+      }
+    }
+
+    if (autoReason) {
+      autoCount += 1;
+    }
+
+    if (floorFilter === "all") {
+      visibleBots.push(bot);
+      reasons.set(id, autoReason ?? (bot.enabled ? "all:enabled" : "all:disabled"));
+    } else if (autoReason) {
+      visibleBots.push(bot);
+      reasons.set(id, autoReason);
+    }
+  }
+
+  return {
+    visibleBots,
+    reasons,
+    isSprintFocus: sprintFocus,
+    autoCount,
+    totalCount: input.bots.length,
+  };
 }
 
 export function formatArrivalBubble(stage: string, station: StationId): string {
@@ -97,37 +231,118 @@ export function formatArrivalBubble(stage: string, station: StationId): string {
       return "Review";
     case "ready_shelf":
       return "Ready!";
+    case "stuck_alarm":
+      return "Alert!";
     case "waiting_couch":
-      return stage === "stuck" ? "Stuck!" : "Idle";
+      return stage === "stuck" ? "Alert!" : "Idle";
   }
+}
+
+interface ResolvedBot {
+  id: string;
+  name: string;
+  bot: BotFleetItem;
+  department: BotDepartment;
+  pod: TeamPodId;
+  role: RoleId;
+  stage: BotStage;
+  station: StationId;
+  visibilityReason: string;
+}
+
+function assignHomeDesks(
+  resolved: readonly ResolvedBot[],
+): Map<string, { gx: number; gy: number; slot: number }> {
+  const out = new Map<string, { gx: number; gy: number; slot: number }>();
+  const usedSlots = new Set<number>();
+  const desksByPod: Record<TeamPodId, typeof BOT_HOME_DESKS[number][]> = {
+    command_research: [],
+    build: [],
+    audit: [],
+  };
+  for (const d of BOT_HOME_DESKS) {
+    desksByPod[d.pod].push(d);
+  }
+
+  const byPod: Record<TeamPodId, ResolvedBot[]> = {
+    command_research: [],
+    build: [],
+    audit: [],
+  };
+  for (const item of resolved) {
+    byPod[item.pod].push(item);
+  }
+  for (const pod of Object.keys(byPod) as TeamPodId[]) {
+    byPod[pod].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  const overflow: ResolvedBot[] = [];
+
+  // Pass 1: assign each bot to a primary slot inside its own department's Team Pod (up to 4 per pod).
+  for (const pod of ["command_research", "build", "audit"] as const) {
+    const podDesks = desksByPod[pod];
+    const members = byPod[pod];
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      if (i < podDesks.length) {
+        const desk = podDesks[i];
+        usedSlots.add(desk.slot);
+        out.set(m.id, { gx: clampFloorCoord(desk.gx), gy: clampFloorCoord(desk.gy), slot: desk.slot });
+      } else {
+        overflow.push(m);
+      }
+    }
+  }
+
+  // Pass 2: deterministically overflow bots 5+ into unused slots in neighboring pods, then OUTER_CHEVRON_OFFSETS.
+  overflow.sort((a, b) => a.id.localeCompare(b.id));
+  let outerIdx = 0;
+  for (const m of overflow) {
+    let assigned = false;
+    for (const neighborPod of POD_NEIGHBOR_ORDER[m.pod]) {
+      for (const desk of desksByPod[neighborPod]) {
+        if (!usedSlots.has(desk.slot)) {
+          usedSlots.add(desk.slot);
+          out.set(m.id, { gx: clampFloorCoord(desk.gx), gy: clampFloorCoord(desk.gy), slot: desk.slot });
+          assigned = true;
+          break;
+        }
+      }
+      if (assigned) break;
+    }
+    if (!assigned) {
+      const pos = computeOverflowDeskPosition(outerIdx);
+      out.set(m.id, { gx: pos.gx, gy: pos.gy, slot: BOT_HOME_DESKS.length + outerIdx });
+      outerIdx += 1;
+    }
+  }
+
+  return out;
 }
 
 export function syncWorkersSnapshot(
   prevWorkers: readonly WorkshopWorkerState[],
   bots: readonly BotFleetItem[],
-  opts?: { instant?: boolean },
+  opts?: { instant?: boolean; visibilityReasons?: ReadonlyMap<string, string> },
 ): WorkshopWorkerState[] {
   const instant = Boolean(opts?.instant);
+  const visibilityReasons = opts?.visibilityReasons;
   const prevById = new Map<string, WorkshopWorkerState>(prevWorkers.map((w) => [w.id, w]));
-
-  interface ResolvedBot {
-    id: string;
-    name: string;
-    bot: BotFleetItem;
-    role: RoleId;
-    stage: BotStage;
-    station: StationId;
-  }
 
   const resolved: ResolvedBot[] = bots.map((bot) => {
     const id = bot.bot_key || bot.name || "bot";
     const name = bot.name || (bot.bot_key || "").split("::").pop() || id;
+    const department = resolveBotDepartment(bot);
+    const pod = podForDepartment(department);
     const role = mapRole(bot.role, name);
     const { stage, station } = mapBotToStation(bot);
-    return { id, name, bot, role, stage, station };
+    const visibilityReason = visibilityReasons?.get(id) ?? "visible";
+    return { id, name, bot, department, pod, role, stage, station, visibilityReason };
   });
 
-  // Group by station and sort deterministically by id so slots 0..7 are stable.
+  const homeDesks = assignHomeDesks(resolved);
+
+  // Group by station and sort deterministically by id so collision slots are stable.
   const byStation = new Map<StationId, ResolvedBot[]>();
   for (const item of resolved) {
     let arr = byStation.get(item.station);
@@ -145,12 +360,24 @@ export function syncWorkersSnapshot(
   for (const [station, group] of byStation.entries()) {
     const stationDef = getStationDef(station);
     group.forEach((item, idx) => {
-      const slot = idx % 8;
+      const assignedDesk = homeDesks.get(item.id) ?? {
+        gx: clampFloorCoord(BOT_HOME_DESKS[0].gx),
+        gy: clampFloorCoord(BOT_HOME_DESKS[0].gy),
+        slot: 0,
+      };
+      const slot = station === "waiting_couch" ? assignedDesk.slot : idx % 8;
       const ring = Math.floor(idx / 8);
-      const pos = computeSlotPosition(station, slot, ring);
+      const pos =
+        station === "waiting_couch"
+          ? { gx: assignedDesk.gx, gy: assignedDesk.gy, slot: assignedDesk.slot }
+          : computeSlotPosition(station, slot, ring);
+
       const prev = prevById.get(item.id);
       const lastTitle = item.bot.last_title ?? null;
       const blockedReason = item.bot.blocked_reason ?? null;
+      const lastFailureSig = item.bot.last_failure_sig ?? null;
+      const rescueAttempted = Boolean(item.bot.rescue_attempted);
+      const staleStageSeconds = item.bot.stale_stage_seconds ?? null;
       const lastUpdated = item.bot.last_updated ?? item.bot.last_run_at ?? null;
       const status = item.bot.status || item.stage;
 
@@ -161,11 +388,15 @@ export function syncWorkersSnapshot(
           name: item.name,
           role: item.role,
           rawRole: item.bot.role || "custom",
+          department: item.department,
           stage: item.stage,
           status,
           enabled: item.bot.enabled,
           station,
           slotIndex: slot,
+          homeDeskGx: assignedDesk.gx,
+          homeDeskGy: assignedDesk.gy,
+          visibilityReason: item.visibilityReason,
           fromX: pos.gx,
           fromY: pos.gy,
           x: pos.gx,
@@ -181,6 +412,9 @@ export function syncWorkersSnapshot(
           bubbleRemainingMs: 0,
           lastTitle,
           blockedReason,
+          lastFailureSig,
+          rescueAttempted,
+          staleStageSeconds,
           lastUpdated,
         });
         return;
@@ -190,17 +424,31 @@ export function syncWorkersSnapshot(
       const targetChanged =
         Math.abs(prev.targetX - pos.gx) > 1e-4 || Math.abs(prev.targetY - pos.gy) > 1e-4;
 
+      const commonMeta = {
+        name: item.name,
+        role: item.role,
+        rawRole: item.bot.role || prev.rawRole,
+        department: item.department,
+        stage: item.stage,
+        status,
+        enabled: item.bot.enabled,
+        station,
+        slotIndex: slot,
+        homeDeskGx: assignedDesk.gx,
+        homeDeskGy: assignedDesk.gy,
+        visibilityReason: item.visibilityReason,
+        lastTitle,
+        blockedReason,
+        lastFailureSig,
+        rescueAttempted,
+        staleStageSeconds,
+        lastUpdated,
+      };
+
       if (instant) {
         nextWorkers.push({
           ...prev,
-          name: item.name,
-          role: item.role,
-          rawRole: item.bot.role || prev.rawRole,
-          stage: item.stage,
-          status,
-          enabled: item.bot.enabled,
-          station,
-          slotIndex: slot,
+          ...commonMeta,
           fromX: pos.gx,
           fromY: pos.gy,
           x: pos.gx,
@@ -213,9 +461,6 @@ export function syncWorkersSnapshot(
           viaCorridor: false,
           bubbleText: null,
           bubbleRemainingMs: 0,
-          lastTitle,
-          blockedReason,
-          lastUpdated,
         });
         return;
       }
@@ -223,14 +468,7 @@ export function syncWorkersSnapshot(
       if (stationChanged) {
         nextWorkers.push({
           ...prev,
-          name: item.name,
-          role: item.role,
-          rawRole: item.bot.role || prev.rawRole,
-          stage: item.stage,
-          status,
-          enabled: item.bot.enabled,
-          station,
-          slotIndex: slot,
+          ...commonMeta,
           fromX: prev.x,
           fromY: prev.y,
           targetX: pos.gx,
@@ -241,9 +479,6 @@ export function syncWorkersSnapshot(
           viaCorridor: true,
           bubbleText: null,
           bubbleRemainingMs: 0,
-          lastTitle,
-          blockedReason,
-          lastUpdated,
         });
         return;
       }
@@ -251,14 +486,7 @@ export function syncWorkersSnapshot(
       if (targetChanged && prev.walkProgress >= 1) {
         nextWorkers.push({
           ...prev,
-          name: item.name,
-          role: item.role,
-          rawRole: item.bot.role || prev.rawRole,
-          stage: item.stage,
-          status,
-          enabled: item.bot.enabled,
-          station,
-          slotIndex: slot,
+          ...commonMeta,
           fromX: prev.x,
           fromY: prev.y,
           targetX: pos.gx,
@@ -267,28 +495,15 @@ export function syncWorkersSnapshot(
           walkElapsedMs: 0,
           walkFrame: 0,
           viaCorridor: false,
-          lastTitle,
-          blockedReason,
-          lastUpdated,
         });
         return;
       }
 
       nextWorkers.push({
         ...prev,
-        name: item.name,
-        role: item.role,
-        rawRole: item.bot.role || prev.rawRole,
-        stage: item.stage,
-        status,
-        enabled: item.bot.enabled,
-        station,
-        slotIndex: slot,
+        ...commonMeta,
         targetX: pos.gx,
         targetY: pos.gy,
-        lastTitle,
-        blockedReason,
-        lastUpdated,
       });
     });
   }
@@ -389,6 +604,7 @@ export function getStationWorkerCounts(workers: readonly WorkshopWorkerState[]):
     judge_desk: 0,
     ready_shelf: 0,
     waiting_couch: 0,
+    stuck_alarm: 0,
   };
   for (const w of workers) {
     counts[w.station] = (counts[w.station] ?? 0) + 1;

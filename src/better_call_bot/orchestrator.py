@@ -1,4 +1,4 @@
-"""Proactive role-driven concurrent multi-bot wave orchestrator for Better Call Bot (`v1.10.0`).
+"""Proactive role-driven concurrent multi-bot wave orchestrator for Better Call Bot (`v1.11.0`).
 
 Turns a single plain-English goal into:
 1. Phase-coherent Smart Routing + Project Memory + strict skill-gap assessment (`>= 0.75`).
@@ -29,11 +29,15 @@ from better_call_bot import actions, intelligence, skills, sprint
 from better_call_bot.action_gate import evaluate_action_verdict
 from better_call_bot.adapters.base import derive_repo_slug
 from better_call_bot.gates import oracle, stop_policy
-from better_call_bot.linter import redact_secrets
+from better_call_bot.linter import SECRET_PATTERNS as _LINTER_SECRET_PATTERNS, redact_secrets
 from better_call_bot.spec import (
     BOT_NAME_RE,
     BotSpecError,
+    DEFAULT_HYDROGEN_MODEL,
+    DEFAULT_NEON_MODEL,
+    MODEL_EFFORT_SUPPORT,
     RepoConfig,
+    THINKING_EFFORT_LEVELS,
     VALID_DEPARTMENTS,
     VALID_DEPARTMENT_SET,
     detect_default_test_command,
@@ -174,6 +178,107 @@ def map_model_to_antigravity(base_model: str | None, effective_effort: str) -> d
     return {
         "workflow_model": workflow_model,
         "subagent_model": subagent_model,
+    }
+
+
+def compute_rescue_escalation(
+    *,
+    failing_bot: str,
+    base_model: str | None,
+    effective_effort: str,
+    available_bots: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically compute 1-Shot Auto-Rescue escalation target across the 3-step ladder.
+
+    Step 1: Bump thinking effort 1 tier within model ceiling (`off/low/mid -> high`, `high -> xhigh`, `xhigh -> max`).
+    Step 2: Escalate ceiling `hydrogen`/`argon`/`carbon` to `gemini-4-neon` (`high` or `xhigh`).
+    Step 3: Delegate to a distinct enabled non-STUCK `bug_hunter` if available, else fresh diagnostic retry.
+    """
+    clean_bot = str(failing_bot or "").strip()
+    bm = str(base_model or "").strip().lower()
+    eff = str(effective_effort or "mid").strip().lower()
+    if eff not in THINKING_EFFORT_LEVELS:
+        eff = "mid"
+
+    if not bm:
+        bm = DEFAULT_HYDROGEN_MODEL
+
+    # Step 1: Effort bump within known model ceiling
+    supported = MODEL_EFFORT_SUPPORT.get(bm)
+    if supported:
+        next_eff: str | None = None
+        if eff in ("off", "low", "mid") and "high" in supported:
+            next_eff = "high"
+        elif eff == "high" and "xhigh" in supported:
+            next_eff = "xhigh"
+        elif eff == "xhigh" and "max" in supported:
+            next_eff = "max"
+        if next_eff is not None:
+            agy = map_model_to_antigravity(bm, next_eff)
+            return {
+                "rescue_bot": clean_bot,
+                "base_model": bm,
+                "effective_effort": next_eff,
+                "workflow_model": agy["workflow_model"],
+                "subagent_model": agy["subagent_model"],
+                "strategy": "effort_bump",
+            }
+
+    # Step 2: Ceiling on hydrogen/argon/carbon -> escalate to gemini-4-neon
+    if any(tok in bm for tok in ("hydrogen", "argon", "carbon")):
+        next_model = DEFAULT_NEON_MODEL
+        next_eff_s2 = "xhigh" if eff in ("xhigh", "max") else "high"
+        agy = map_model_to_antigravity(next_model, next_eff_s2)
+        return {
+            "rescue_bot": clean_bot,
+            "base_model": next_model,
+            "effective_effort": next_eff_s2,
+            "workflow_model": agy["workflow_model"],
+            "subagent_model": agy["subagent_model"],
+            "strategy": "model_escalation",
+        }
+
+    # Step 3: Already at gemini-4-neon (xhigh) or custom model -> bug_hunter handoff if available
+    for cand in available_bots or ():
+        if not isinstance(cand, Mapping):
+            continue
+        c_name = str(cand.get("name") or cand.get("bot") or "").strip()
+        if not c_name or c_name == clean_bot:
+            continue
+        c_role = str(cand.get("role") or "").strip().lower()
+        if c_role != "bug_hunter":
+            continue
+        if cand.get("enabled") is False:
+            continue
+        c_status = str(cand.get("status") or "").strip().upper()
+        c_stage = str(cand.get("stage") or "").strip().lower()
+        if c_status in ("STUCK", "ERROR") or c_stage == "stuck":
+            continue
+        target_model = DEFAULT_NEON_MODEL if "neon" in bm else (str(cand.get("model_name") or DEFAULT_NEON_MODEL).strip() or DEFAULT_NEON_MODEL)
+        target_eff = "xhigh" if target_model == DEFAULT_NEON_MODEL else str(
+            cand.get("effective_effort") or cand.get("thinking_effort") or "high"
+        ).strip().lower()
+        if target_eff not in THINKING_EFFORT_LEVELS:
+            target_eff = "high"
+        agy = map_model_to_antigravity(target_model, target_eff)
+        return {
+            "rescue_bot": c_name,
+            "base_model": target_model,
+            "effective_effort": target_eff,
+            "workflow_model": agy["workflow_model"],
+            "subagent_model": agy["subagent_model"],
+            "strategy": "bug_hunter_handoff",
+        }
+
+    # Fallback Step 3b: fresh-context diagnostic retry on same bot/model
+    agy = map_model_to_antigravity(bm, eff)
+    return {
+        "rescue_bot": clean_bot,
+        "base_model": bm,
+        "effective_effort": eff,
+        "workflow_model": agy["workflow_model"],
+        "subagent_model": agy["subagent_model"],
+        "strategy": "diagnostic_retry",
     }
 
 
@@ -629,6 +734,7 @@ def _load_enabled_bots(repo: Path, repo_cfg: RepoConfig) -> list[dict[str, Any]]
                 "ephemeral": bs.ephemeral,
                 "model_name": eff_cfg.get("model_name"),
                 "thinking_effort": eff_cfg.get("thinking_effort"),
+                "effective_effort": eff_cfg.get("effective_effort"),
                 "thinking_budget_tokens": eff_cfg.get("thinking_budget_tokens"),
                 "model_source": eff_cfg.get("model_source"),
                 "effort_source": eff_cfg.get("effort_source"),
@@ -669,15 +775,14 @@ def _build_worker_prompt(
     bcb_prefix = _format_bcb_shell_prefix(bcb_cli_argv)
     test_cmd_shell = shlex.join(list(test_command) or ["pytest", "-q"])
 
-    env_hint_line = ""
+    env_exports_list: list[str] = ["PYTHONDONTWRITEBYTECODE=1"]
     if worktree_cache_env:
-        safe_exports = [
-            f"{k}={shlex.quote(v)}"
-            for k, v in sorted(worktree_cache_env.items())
-            if k in ("PYTEST_CACHE_DIR", "TMPDIR", "RUFF_CACHE_DIR") and isinstance(v, str)
-        ]
-        if safe_exports:
-            env_hint_line = f"Isolated Test Env Prefix: `{' '.join(safe_exports)}`\n"
+        for k, v in sorted(worktree_cache_env.items()):
+            if k in ("PYTEST_CACHE_DIR", "TMPDIR", "RUFF_CACHE_DIR") and isinstance(v, str):
+                env_exports_list.append(f"{k}={shlex.quote(v)}")
+    env_prefix_str = " ".join(env_exports_list)
+    env_hint_line = f"Isolated Test Env Prefix: `{env_prefix_str}`\n" if env_exports_list else ""
+    audit_test_cmd = f"{env_prefix_str} {test_cmd_shell}" if env_prefix_str else test_cmd_shell
 
     skill_lines = (
         "\n".join(f"  - {s['name']} ({s.get('path', 'declared')}): {s.get('description', '')}" for s in matched_skills)
@@ -738,7 +843,7 @@ def _build_worker_prompt(
             f"1. Update live Workshop stage:\n"
             f"   `{bcb_prefix} stage {q_bot} scoring --repo {q_repo} --task-id {q_sid} --note {q_audit_note} --json`\n"
             f"2. Inspect `git --no-optional-locks -C {q_target} status --short` and `git --no-optional-locks -C {q_target} diff` plus any new untracked files inside `{target_dir}`.\n"
-            f"   DO NOT modify any repository files. Run `{test_cmd_shell}` inside `{target_dir}` if your lens includes tests/QA.\n"
+            f"   DO NOT modify any repository files. Run `{audit_test_cmd}` inside `{target_dir}` if your lens includes tests/QA.\n"
             f"3. Report concrete evidence-backed findings (`severity`: critical|high|medium|low, `file`: repo-relative path, `detail`, `fix_hint`). Set `verdict: 'CLEAN'` if 0 critical/high/medium findings remain, else `'ISSUES'`.\n"
             f"4. Check in when done:\n"
             f"   `{bcb_prefix} sprint checkin {q_sid} --repo {q_repo} --bot {q_bot} --note '<VERDICT + 1-line summary>' --auto-stage --json`\n"
@@ -843,6 +948,7 @@ def plan_orchestration(
     max_audit_loops: int = sprint.DEFAULT_MAX_AUDIT_LOOPS,
     explicit_bot_owns: Mapping[str, Sequence[str]] | None = None,
     contract_freeze: bool = True,
+    auto_rescue: bool | None = None,
     worktree_path: str | None = None,
     branch_name: str | None = None,
     task_id: str | None = None,
@@ -961,7 +1067,7 @@ def plan_orchestration(
         lenses: Sequence[str] = (),
     ) -> dict[str, Any]:
         b_skills = _skills_for_bot(b)
-        return {
+        worker_dict: dict[str, Any] = {
             "bot": b["name"],
             "department": dept,
             "role": b["role"],
@@ -996,6 +1102,14 @@ def plan_orchestration(
                 worktree_cache_env=worktree_cache_env,
             ),
         }
+        if phase == "BUILD":
+            worker_dict["rescue_plan"] = compute_rescue_escalation(
+                failing_bot=b["name"],
+                base_model=b.get("model_name"),
+                effective_effort=str(b.get("effective_effort") or b.get("thinking_effort") or "mid"),
+                available_bots=enabled_bots,
+            )
+        return worker_dict
 
     all_bot_names = {b["name"] for b in enabled_bots}
     recommended_ephemeral = (
@@ -1160,6 +1274,11 @@ def plan_orchestration(
         for w in wave1["workers"]
     ]
 
+    effective_auto_rescue = (
+        bool(repo_cfg.watchdog.auto_rescue_enabled)
+        if auto_rescue is None
+        else bool(auto_rescue)
+    )
     return {
         "ok": True,
         "schema_version": 1,
@@ -1178,6 +1297,15 @@ def plan_orchestration(
         "task_id": task_id,
         "activated": False,
         "contract_freeze_enabled": bool(contract_freeze and wave1["phase"] == "BUILD" and len(wave1["workers"]) >= 2),
+        "auto_rescue_enabled": effective_auto_rescue,
+        "max_auto_rescues_per_bot": 1,
+        "watchdog_config": {
+            "stage_stall_seconds": repo_cfg.watchdog.stage_stall_seconds,
+            "max_changed_files_per_submit": repo_cfg.watchdog.max_changed_files_per_submit,
+            "max_diff_loc_per_submit": repo_cfg.watchdog.max_diff_loc_per_submit,
+            "alignment_min_confidence": repo_cfg.watchdog.alignment_min_confidence,
+            "auto_rescue_enabled": effective_auto_rescue,
+        },
         "waves": waves,
         "parallel_subagent_calls": parallel_subagent_calls,
         "recommended_ephemeral_bots": recommended_ephemeral,
@@ -1281,6 +1409,7 @@ def activate_orchestration(
     max_audit_loops: int = sprint.DEFAULT_MAX_AUDIT_LOOPS,
     explicit_bot_owns: Mapping[str, Sequence[str]] | None = None,
     contract_freeze: bool = True,
+    auto_rescue: bool | None = None,
     spawn_ephemeral: bool = False,
     auto_stage: bool = True,
     force_abort_existing: bool = False,
@@ -1297,6 +1426,7 @@ def activate_orchestration(
         max_audit_loops=max_audit_loops,
         explicit_bot_owns=explicit_bot_owns,
         contract_freeze=contract_freeze,
+        auto_rescue=auto_rescue,
         now=now,
     )
     sid = plan["sprint_id"]
@@ -1384,6 +1514,7 @@ def activate_orchestration(
                     max_audit_loops=max_audit_loops,
                     explicit_bot_owns=explicit_bot_owns,
                     contract_freeze=contract_freeze,
+                    auto_rescue=auto_rescue,
                     now=now,
                 )
 
@@ -1455,7 +1586,7 @@ def activate_orchestration(
             phase=wave1["phase"],
             department=wave1["department"],
             bots=w1_bots,
-            bot_owns=w1_owns if wave1["phase"] == "BUILD" and len(w1_bots) > 1 else None,
+            bot_owns=w1_owns if wave1["phase"] == "BUILD" and w1_owns else None,
             note=f"Proactive Wave 1 ({len(w1_bots)}): {', '.join(w1_bots)}",
             now=now,
             prev_bots_out=prev_fan_box,
@@ -1599,19 +1730,25 @@ def render_antigravity_workflow_script(
     redacted_plan = _redact_recursive(dict(plan))
     sanitized_json = json.dumps(redacted_plan, sort_keys=True, allow_nan=False)
     plan_literal = repr(sanitized_json)
+    secret_specs_literal = repr(
+        [(pat.pattern, int(pat.flags)) for _, pat in _LINTER_SECRET_PATTERNS]
+    )
 
-    script = f'''"""Auto-generated Better Call Bot v1.10.0 Antigravity Concurrent Wave Workflow.
+    script = f'''"""Auto-generated Better Call Bot v1.11.0 Antigravity Concurrent Wave Workflow.
 
 Run via Antigravity `run_workflow(ScriptPath=..., Cwd=PLAN["repo_path"], Description=...)`.
 All bots within each wave execute concurrently via `parallel(items, fn)`.
+Includes 2-Layer Watchdog + strictly bounded 1-Shot Auto-Rescue (`max_auto_rescues_per_bot = 1`).
 """
 
 import fnmatch
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
+import tempfile
 import time
 
 PLAN = json.loads({plan_literal})
@@ -1621,6 +1758,10 @@ WORKTREE = PLAN.get("worktree_path") or REPO
 BCB_CMD = list(PLAN.get("bcb_cli_argv") or ["bcb"])
 WAVES = list(PLAN.get("waves") or [])
 MAX_AUDIT_LOOPS = int(PLAN.get("max_audit_loops") or 3)
+AUTO_RESCUE_ENABLED = bool(PLAN.get("auto_rescue_enabled", True))
+MAX_AUTO_RESCUES_PER_BOT = 1
+
+_SECRET_PATTERNS = tuple(re.compile(pat, flags) for pat, flags in {secret_specs_literal})
 
 BUILD_RESULT_SCHEMA = {{
     "type": "object",
@@ -1681,6 +1822,13 @@ CONTRACT_FREEZE_SCHEMA = {{
 }}
 
 
+def _redact_text(text):
+    out = str(text or "")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
 def _strip_rel(raw):
     s = str(raw or "").replace("\\\\", "/")
     while s.startswith("./"):
@@ -1689,21 +1837,39 @@ def _strip_rel(raw):
 
 
 def _run_bcb(sub_args, timeout_s=180):
-    proc = subprocess.run(
-        BCB_CMD + list(sub_args),
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        timeout=timeout_s,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            BCB_CMD + list(sub_args),
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        err_msg = _redact_text(str(exc))[:240]
+        return 124, {{"ok": False, "error": "bcb_timeout_or_os_error", "detail": err_msg}}, err_msg
     parsed = None
-    if proc.stdout.strip():
+    raw_out = proc.stdout.strip() or proc.stderr.strip()
+    if raw_out:
         try:
-            parsed = json.loads(proc.stdout)
+            parsed = json.loads(raw_out)
         except json.JSONDecodeError:
-            parsed = {{"raw": proc.stdout.strip()[:1000]}}
+            parsed = {{"raw": raw_out[:1000]}}
     return proc.returncode, parsed, proc.stderr.strip()[:1000]
+
+
+def _has_traversal_segment(raw):
+    s = str(raw or "").strip().replace("\\\\", "/")
+    if not s:
+        return False
+    if any(seg == ".." for seg in s.split("/")):
+        return True
+    stripped = s.lstrip("/")
+    if not stripped:
+        return False
+    norm = posixpath.normpath(stripped)
+    return norm == ".." or norm.startswith("../")
 
 
 def _normalize_finding_path(raw_path):
@@ -1714,87 +1880,190 @@ def _normalize_finding_path(raw_path):
         if s.startswith(prefix):
             s = s[len(prefix):]
             break
-    return _strip_rel(s).lower()
+    s = _strip_rel(s).lstrip("/")
+    if not s:
+        return ""
+    if any(seg == ".." for seg in s.split("/")):
+        return s.lower()
+    norm = posixpath.normpath(s)
+    if norm in ("", "."):
+        return ""
+    return norm.lower()
+
+
+def _match_segments(path_segs, pat_segs):
+    np_len, nq_len = len(path_segs), len(pat_segs)
+    dp = [[False] * (nq_len + 1) for _ in range(np_len + 1)]
+    dp[np_len][nq_len] = True
+    for j in range(nq_len - 1, -1, -1):
+        if pat_segs[j] == "**":
+            dp[np_len][j] = dp[np_len][j + 1]
+    for i in range(np_len - 1, -1, -1):
+        for j in range(nq_len - 1, -1, -1):
+            if pat_segs[j] == "**":
+                dp[i][j] = dp[i][j + 1] or dp[i + 1][j]
+            elif fnmatch.fnmatchcase(path_segs[i], pat_segs[j]):
+                dp[i][j] = dp[i + 1][j + 1]
+    return dp[0][0]
 
 
 def _matches_any(rel_path, patterns):
-    norm = _normalize_finding_path(rel_path)
-    if not norm:
+    if _has_traversal_segment(rel_path):
         return False
+    norm = _normalize_finding_path(rel_path)
+    if not norm or _has_traversal_segment(norm):
+        return False
+    path_segs = tuple(norm.split("/"))
     for pat in patterns or []:
-        p = _strip_rel(pat).lower()
-        if p == norm or fnmatch.fnmatchcase(norm, p):
+        raw_p = str(pat or "").strip().replace("\\\\", "/")
+        if not raw_p or _has_traversal_segment(raw_p):
+            continue
+        had_slash = raw_p.endswith("/")
+        p = _normalize_finding_path(raw_p)
+        if not p or _has_traversal_segment(p):
+            continue
+        if had_slash:
+            p = f"{{p}}/**"
+        pat_segs = tuple(p.split("/"))
+        if _match_segments(path_segs, pat_segs):
             return True
-        if p.endswith("/**") and norm.startswith(p[:-2]):
+        if not any(ch in "*?[" for ch in p) and _match_segments(path_segs, (*pat_segs, "**")):
             return True
     return False
+
+
+_NAMED_TEST_EXTS = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs")
+_TEST_CONFIG_NAMES = {{"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "vitest.config.ts", "vitest.config.js", "jest.config.js", "jest.config.ts"}}
 
 
 def _is_named_test_file(rel_path):
-    name = Path(rel_path).name.lower()
+    if _has_traversal_segment(rel_path):
+        return False
+    norm = _normalize_finding_path(rel_path)
+    if not norm or _has_traversal_segment(norm):
+        return False
+    p = Path(norm)
+    name = p.name.lower()
+    if name in _TEST_CONFIG_NAMES:
+        return False
+    if p.suffix.lower() not in _NAMED_TEST_EXTS:
+        return False
     if ".test." in name or ".spec." in name:
         return True
-    if name.startswith("test_") and name.endswith((".py", ".js", ".mjs", ".cjs", ".ts")):
-        return True
-    if name.endswith(("_test.py", "_test.go", "_test.rs")):
+    if name.startswith("test_") or name.endswith(("_test.py", "_test.go", "_test.rs", "_test.js", "_test.ts", "_test.mjs", "_test.cjs")):
         return True
     return False
 
 
+def _snapshot_worktree_hash(wt_path):
+    rc, data, err = _run_bcb([
+        "watchdog", "check",
+        "--repo", REPO,
+        "--worktree", wt_path,
+        "--snapshot-only",
+        "--json",
+    ])
+    if rc != 0 or not isinstance(data, dict) or not data.get("snapshot_hash"):
+        raise RuntimeError(f"Failed to compute worktree snapshot hash (rc={{rc}}): {{err or data}}")
+    return str(data["snapshot_hash"])
+
+
 def _discover_new_tests(wt_path):
-    tests = []
-    p1 = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "--no-optional-locks",
-            "-C",
-            wt_path,
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-        ],
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=30,
-        check=False,
-    )
-    if p1.returncode != 0 or not p1.stdout:
-        return []
-    tokens = p1.stdout.decode("utf-8", errors="ignore").split("\\x00")
-    i = 0
+    git_base = [
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+    ]
+    def _safe_git(cmd, timeout_s=30):
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+
+    base_sha = "HEAD"
+    p_head = _safe_git([*git_base, "-C", REPO, "rev-parse", "HEAD"], 15)
+    if p_head is not None and p_head.returncode == 0 and p_head.stdout.strip():
+        main_head = p_head.stdout.decode("utf-8", errors="ignore").strip()
+        p_mb = _safe_git([*git_base, "-C", wt_path, "merge-base", main_head, "HEAD"], 15)
+        base_sha = (
+            p_mb.stdout.decode("utf-8", errors="ignore").strip()
+            if p_mb is not None and p_mb.returncode == 0 and p_mb.stdout.strip()
+            else main_head
+        )
+
+    candidates = []
+    p1 = _safe_git([*git_base, "-C", wt_path, "status", "--porcelain=v1", "-z", "--untracked-files=all"], 30)
+    if p1 is not None and p1.returncode == 0 and p1.stdout:
+        tokens = p1.stdout.decode("utf-8", errors="ignore").split("\\x00")
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            code = entry[:2]
+            path = _strip_rel(entry[3:])
+            if code[0] in ("R", "C") or code[1] in ("R", "C"):
+                i += 1  # Skip secondary NUL path for rename/copy
+            if code in ("??", "A ", "AM") and path:
+                candidates.append(path)
+
+    p2 = _safe_git([*git_base, "-C", wt_path, "diff", "--name-status", "-z", "--no-renames", "--diff-filter=A", base_sha], 30)
+    if p2 is not None and p2.returncode == 0 and p2.stdout:
+        d_tokens = p2.stdout.decode("utf-8", errors="ignore").split("\\x00")
+        j = 0
+        while j + 1 < len(d_tokens):
+            st = d_tokens[j]
+            rel = _strip_rel(d_tokens[j + 1])
+            j += 2
+            if st.startswith("A") and rel:
+                candidates.append(rel)
+
     wt_root = Path(wt_path)
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
-        if len(entry) < 4:
-            continue
-        code = entry[:2]
-        path = _strip_rel(entry[3:])
-        if code[0] in ("R", "C") or code[1] in ("R", "C"):
-            i += 1  # Skip secondary NUL path for rename/copy
-        if code not in ("??", "A ", "AM"):
-            continue
+    wt_real = os.path.realpath(wt_root)
+    pre_filtered = []
+    for path in dict.fromkeys(candidates):
         if (
             not path
             or path.startswith(("-", "/"))
             or ".." in path.split("/")
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            or not _is_named_test_file(path)
         ):
             continue
         full = wt_root / path
         if full.is_symlink() or not full.is_file():
             continue
-        if _is_named_test_file(path):
-            tests.append(path)
-    return sorted(dict.fromkeys(tests))
+        try:
+            Path(os.path.realpath(full)).relative_to(wt_real)
+        except ValueError:
+            continue
+        pre_filtered.append(path)
+
+    if not pre_filtered:
+        return []
+
+    p_ls = _safe_git([*git_base, "-C", wt_path, "ls-tree", "-r", "--name-only", "-z", base_sha, "--", *pre_filtered], 30)
+    if p_ls is None or p_ls.returncode != 0:
+        return []
+    base_paths = {{
+        _strip_rel(p)
+        for p in p_ls.stdout.decode("utf-8", errors="ignore").split("\\x00")
+        if _strip_rel(p)
+    }}
+    return sorted(p for p in pre_filtered if p not in base_paths)
 
 
-async def _run_worker(worker, schema, extra_prompt=""):
+async def _run_worker(worker, schema, extra_prompt="", model_override=None, role_override=None):
     started_at = time.time()
     prompt = worker["worker_prompt"]
     if extra_prompt:
@@ -1802,10 +2071,10 @@ async def _run_worker(worker, schema, extra_prompt=""):
     res = await agent(
         prompt=prompt,
         schema=schema,
-        role=f"{{worker['bot']}} ({{worker['department']}})",
+        role=role_override or f"{{worker['bot']}} ({{worker['department']}})",
         type_name="self",
         workspace="inherit",
-        model=worker.get("antigravity_workflow_model") or "inherit",
+        model=model_override or worker.get("antigravity_workflow_model") or "inherit",
     )
     ended_at = time.time()
     return {{
@@ -1816,14 +2085,44 @@ async def _run_worker(worker, schema, extra_prompt=""):
     }}
 
 
+def _single_line_redacted(text, max_len):
+    cleaned = str(text or "").replace("\\x00", "").replace("\\u2028", " ").replace("\\u2029", " ")
+    collapsed = " ".join(cleaned.splitlines()).strip()
+    return _redact_text(collapsed)[:max_len]
+
+
+def _mark_bot_stuck(bot_name, reason, *, rescue_attempted=False, failure_sig="auto_rescue_exhausted"):
+    safe_note = _single_line_redacted(reason, 140) or "Worker marked STUCK"
+    safe_sig = _single_line_redacted(failure_sig, 80) or "auto_rescue_exhausted"
+    cmd = [
+        "stage", bot_name, "stuck",
+        "--repo", REPO,
+        "--task-id", SPRINT_ID,
+        "--note", safe_note,
+        "--failure-sig", safe_sig,
+        "--json",
+    ]
+    if rescue_attempted:
+        cmd.append("--rescue-attempted")
+    rc, _, err = _run_bcb(cmd)
+    if rc != 0:
+        report.setdefault("stuck_mark_errors", []).append({{"bot": bot_name, "rc": rc, "stderr": _redact_text(err)[:240]}})
+
+
 def _abort_sprint(reason):
-    _run_bcb([
+    safe_note = _single_line_redacted(reason, 120) or "Sprint aborted"
+    rc, _, err = _run_bcb([
         "sprint", "abort", SPRINT_ID,
         "--repo", REPO,
-        "--note", str(reason)[:120],
+        "--note", safe_note,
         "--auto-stage", "--json",
     ])
+    report["abort_rc"] = rc
+    if rc != 0:
+        report["abort_stderr"] = _redact_text(err)[:240]
 
+
+rescue_counts = {{}}
 
 report = {{
     "ok": True,
@@ -1831,6 +2130,7 @@ report = {{
     "repo_path": REPO,
     "worktree_path": WORKTREE,
     "waves_executed": [],
+    "auto_rescues": [],
     "proposal_id": None,
     "q_score": None,
 }}
@@ -1879,8 +2179,103 @@ if wave1["phase"] == "BUILD" and PLAN.get("contract_freeze_enabled") and len(wav
     if isinstance(cf_res, dict):
         contract_block = (
             "LOCKED WAVE 0.5 INTERFACE CONTRACT (FOLLOW STRICTLY — ZERO DUPLICATE OR SPLIT-BRAIN IMPLEMENTATIONS):\\n"
-            + json.dumps(cf_res, indent=2)[:2500]
+            + _redact_text(json.dumps(cf_res, indent=2))[:2500]
         )
+
+
+async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_context=""):
+    bot_name = worker["bot"]
+    if not AUTO_RESCUE_ENABLED or rescue_counts.get(bot_name, 0) >= MAX_AUTO_RESCUES_PER_BOT:
+        return None
+    rescue_counts[bot_name] = rescue_counts.get(bot_name, 0) + 1
+    rp = worker.get("rescue_plan") or {{}}
+    rescue_bot = str(rp.get("rescue_bot") or bot_name)
+    wf_model = str(rp.get("workflow_model") or "pro")
+    strategy = str(rp.get("strategy") or "effort_bump")
+    safe_reason = _redact_text(trigger_reason)[:240]
+    safe_diag = _redact_text(diagnostics)[:3000]
+    handoff_note = ""
+    if rescue_bot != bot_name:
+        handoff_note = (
+            f"\\nIDENTITY OVERRIDE (bug_hunter_handoff): Act as `{{rescue_bot}}` (taking over `{{bot_name}}`'s owned files). "
+            f"Use `--bot {{rescue_bot}}` for `bcb sprint checkin` and `bcb stage {{rescue_bot}} ...`, NOT `{{bot_name}}`.\\n"
+        )
+    rescue_prompt = (
+        (contract_block + "\\n\\n" if contract_block else "")
+        + f"AUTO-RESCUE PASS (1 OF 1 — STRICTLY BOUNDED | strategy={{strategy}} | rescue_bot={{rescue_bot}}):\\n"
+        + f"Previous attempt for `{{bot_name}}` failed: {{safe_reason}}\\n"
+        + f"Exact failure diagnostics (redacted):\\n{{safe_diag}}\\n"
+        + handoff_note
+        + (("\\n" + _redact_text(extra_context)[:1500]) if extra_context else "")
+        + "\\nFix the root cause strictly inside your owned files, verify tests pass, and call `finish`."
+    )
+    phase(f"Auto-Rescue (1/1): {{bot_name}} -> {{rescue_bot}} [{{strategy}}]")
+    log(f"Running bounded 1-shot auto-rescue for {{bot_name}} via {{rescue_bot}} (model={{wf_model}}, strategy={{strategy}})")
+    rescue_fan_args = [
+        "sprint", "fanout", SPRINT_ID, "--repo", REPO,
+        "--phase", "BUILD", "--department", "build",
+        "--note", _single_line_redacted(f"Auto-rescue (1/1) for {{bot_name}} via {{rescue_bot}}", 120),
+        "--auto-stage", "--json",
+    ]
+    rescue_owns = [str(p) for p in (worker.get("owns") or []) if str(p).strip()]
+    if rescue_owns:
+        for own_pat in rescue_owns:
+            rescue_fan_args.extend(["--bot-owns", f"{{rescue_bot}}={{own_pat}}"])
+    else:
+        rescue_fan_args.extend(["--bots", rescue_bot])
+    rc_rfan, _, rfan_err = _run_bcb(rescue_fan_args)
+    if rc_rfan != 0:
+        report["auto_rescues"].append({{
+            "failing_bot": bot_name,
+            "rescue_bot": rescue_bot,
+            "strategy": strategy,
+            "workflow_model": wf_model,
+            "reason": safe_reason,
+            "ok": False,
+            "fanout_error": _redact_text(rfan_err)[:240],
+        }})
+        return None
+    eff_worker = worker
+    if rescue_bot != bot_name:
+        eff_worker = dict(worker)
+        eff_worker["bot"] = rescue_bot
+        eff_worker["worker_prompt"] = (
+            str(worker.get("worker_prompt") or "")
+            .replace(f"specialist `{{bot_name}}`", f"rescue specialist `{{rescue_bot}}` (for `{{bot_name}}`)")
+            .replace(f"stage {{bot_name}} ", f"stage {{rescue_bot}} ")
+            .replace(f"--bot {{bot_name}}", f"--bot {{rescue_bot}}")
+        )
+    rescue_run = await _run_worker(
+        eff_worker,
+        BUILD_RESULT_SCHEMA,
+        extra_prompt=rescue_prompt,
+        model_override=wf_model,
+        role_override=f"{{rescue_bot}} (auto-rescue for {{bot_name}})",
+    )
+    rescue_run["owner_bot"] = bot_name
+    rescue_run["executed_by"] = rescue_bot
+    rescue_ok = isinstance(rescue_run.get("result"), dict) and rescue_run["result"].get("status") == "ok"
+    report["auto_rescues"].append({{
+        "failing_bot": bot_name,
+        "rescue_bot": rescue_bot,
+        "strategy": strategy,
+        "workflow_model": wf_model,
+        "reason": safe_reason,
+        "ok": rescue_ok,
+    }})
+    return rescue_run
+
+
+def _check_build_watchdog():
+    return _run_bcb([
+        "watchdog", "check",
+        "--sprint", SPRINT_ID,
+        "--repo", REPO,
+        "--worktree", WORKTREE,
+        "--department", "build",
+        "--json",
+    ])
+
 
 phase(f"Wave 1: {{wave1['name']}}")
 log(f"Launching {{len(wave1['workers'])}} concurrent bot(s): {{[w['bot'] for w in wave1['workers']]}}")
@@ -1891,6 +2286,20 @@ elif wave1["phase"] in ("AUDIT", "TEST", "VALIDATE"):
 else:
     w1_schema = READONLY_RESULT_SCHEMA
 
+w1_ro_snap_before = None
+w1_ro_snap_error = None
+if wave1["phase"] != "BUILD" and (Path(WORKTREE) / ".git").exists():
+    try:
+        w1_ro_snap_before = _snapshot_worktree_hash(WORKTREE)
+    except Exception as exc:
+        w1_ro_snap_error = _redact_text(str(exc))[:240]
+if w1_ro_snap_error is not None:
+    report["ok"] = False
+    report["error"] = "readonly_snapshot_failed"
+    report["watchdog_stderr"] = w1_ro_snap_error
+    _abort_sprint("Pre-Wave-1 read-only snapshot failed")
+    print(json.dumps(report, indent=2))
+    raise SystemExit(0)
 w1_runs = await parallel(wave1["workers"], lambda w: _run_worker(w, w1_schema, extra_prompt=contract_block))
 report["waves_executed"].append({{"wave": 1, "phase": wave1["phase"], "runs": w1_runs}})
 
@@ -1902,185 +2311,489 @@ else:
     report["wave1_overlapped_concurrently"] = False
 
 if wave1["phase"] == "BUILD":
-    blocked_w1 = [
-        r["bot"]
-        for r in w1_runs
-        if not isinstance(r.get("result"), dict) or r["result"].get("status") != "ok"
-    ]
-    if blocked_w1:
+    workers_by_bot = {{w["bot"]: w for w in wave1["workers"]}}
+    lead_worker = workers_by_bot.get(PLAN["lead_bot"]) or wave1["workers"][0]
+    w1_failed = []
+    for idx, run in enumerate(w1_runs):
+        res = run.get("result")
+        if isinstance(res, dict) and res.get("status") == "ok":
+            continue
+        b_name = run["bot"]
+        diag = json.dumps(res, indent=2) if isinstance(res, dict) else str(res)
+        rescue_run = await _attempt_auto_rescue(
+            workers_by_bot[b_name],
+            "Wave 1 builder returned blocked or invalid result",
+            diag,
+        )
+        if rescue_run is not None and isinstance(rescue_run.get("result"), dict) and rescue_run["result"].get("status") == "ok":
+            w1_runs[idx] = rescue_run
+        else:
+            w1_failed.append(b_name)
+            _mark_bot_stuck(
+                b_name,
+                f"Wave 1 build failed (rescue_attempted={{rescue_counts.get(b_name, 0) > 0}})",
+                rescue_attempted=rescue_counts.get(b_name, 0) > 0,
+                failure_sig="auto_rescue_exhausted" if rescue_counts.get(b_name, 0) > 0 else "wave1_builder_blocked",
+            )
+
+    def _find_per_builder_scope_violations(runs):
+        new_test_set = {{_normalize_finding_path(t) for t in _discover_new_tests(WORKTREE)}}
+        violations = []
+        for idx, run in enumerate(runs):
+            owner_key = run.get("owner_bot") or run["bot"]
+            w = workers_by_bot.get(owner_key)
+            if not w or not (w.get("owns") or []):
+                continue
+            owns_pats = w.get("owns") or []
+            bad = []
+            for raw_f in (run.get("result") or {{}}).get("files_modified") or []:
+                nf = _normalize_finding_path(raw_f)
+                if not nf:
+                    continue
+                if not _has_traversal_segment(raw_f) and nf in new_test_set:
+                    continue
+                if not _matches_any(raw_f, owns_pats):
+                    bad.append(str(raw_f))
+            if bad:
+                violations.append((idx, w, bad))
+        return violations
+
+    async def _enforce_build_watchdog(runs, phase_label):
+        per_builder_violations = _find_per_builder_scope_violations(runs)
+        for v_idx, v_worker, bad_paths in per_builder_violations:
+            v_payload = {{
+                "ok": False,
+                "gate": "watchdog_scope",
+                "error": "scope_fence_violation",
+                "bot": v_worker["bot"],
+                "offending_paths": bad_paths,
+                "allowed_patterns": list(v_worker.get("owns") or []),
+            }}
+            rescue_pb = await _attempt_auto_rescue(
+                v_worker,
+                f"Layer 1 Watchdog per-builder scope_fence_violation after {{phase_label}}",
+                json.dumps(v_payload, indent=2),
+                extra_context=f"Revert or remove edits to files outside your strict ownership: {{bad_paths}} and keep all edits inside {{v_worker.get('owns') or []}}.",
+            )
+            re_bad = bad_paths
+            if rescue_pb is not None and isinstance(rescue_pb.get("result"), dict) and rescue_pb["result"].get("status") == "ok":
+                runs[v_idx] = rescue_pb
+                re_violations = _find_per_builder_scope_violations([rescue_pb])
+                re_bad = re_violations[0][2] if re_violations else []
+            if re_bad:
+                _mark_bot_stuck(
+                    v_worker["bot"],
+                    f"Watchdog scope_fence_violation: {{', '.join(re_bad)[:80]}}",
+                    rescue_attempted=rescue_counts.get(v_worker["bot"], 0) > 0,
+                    failure_sig="watchdog_scope_fence_violation",
+                )
+                return False, {{**v_payload, "offending_paths": re_bad}}, ""
+
+        rc_wd, wd_data, wd_err = _check_build_watchdog()
+        if rc_wd != 0 and isinstance(wd_data, dict) and wd_data.get("error") in ("scope_fence_violation", "diff_churn_exceeded"):
+            err_kind = str(wd_data.get("error"))
+            offending = list(wd_data.get("offending_paths") or [])
+            culprit_w = workers_by_bot.get(runs[0].get("owner_bot") or runs[0]["bot"]) if len(runs) == 1 else lead_worker
+            if culprit_w is None:
+                culprit_w = lead_worker
+            if offending:
+                offending_norm = {{_normalize_finding_path(o) for o in offending}}
+                for run in runs:
+                    r_files = (run.get("result") or {{}}).get("files_modified") or []
+                    if any(_normalize_finding_path(f) in offending_norm for f in r_files):
+                        culprit_w = workers_by_bot.get(run.get("owner_bot") or run["bot"]) or culprit_w
+                        break
+            extra_ctx = (
+                f"Revert or remove out-of-scope files: {{offending}} and keep all edits inside {{culprit_w.get('owns') or []}}."
+                if err_kind == "scope_fence_violation"
+                else "Trim the diff to stay within the configured file-count and LOC churn caps."
+            )
+            rescue_wd = await _attempt_auto_rescue(
+                culprit_w,
+                f"Layer 1 Watchdog {{err_kind}} after {{phase_label}}",
+                json.dumps(wd_data, indent=2),
+                extra_context=extra_ctx,
+            )
+            if rescue_wd is not None and isinstance(rescue_wd.get("result"), dict) and rescue_wd["result"].get("status") == "ok":
+                post_pb = _find_per_builder_scope_violations([rescue_wd])
+                if post_pb:
+                    bad_after = post_pb[0][2]
+                    _mark_bot_stuck(
+                        culprit_w["bot"],
+                        f"Watchdog scope_fence_violation: {{', '.join(bad_after)[:80]}}",
+                        rescue_attempted=rescue_counts.get(culprit_w["bot"], 0) > 0,
+                        failure_sig="watchdog_scope_fence_violation",
+                    )
+                    return False, {{
+                        "ok": False,
+                        "gate": "watchdog_scope",
+                        "error": "scope_fence_violation",
+                        "bot": culprit_w["bot"],
+                        "offending_paths": bad_after,
+                        "allowed_patterns": list(culprit_w.get("owns") or []),
+                    }}, ""
+                rc_wd, wd_data, wd_err = _check_build_watchdog()
+            if rc_wd != 0:
+                post_err_kind = str((wd_data or {{}}).get("error") or err_kind)
+                post_offending = list((wd_data or {{}}).get("offending_paths") or [])
+                detail_snip = ", ".join(post_offending)[:80] if post_offending else post_err_kind
+                _mark_bot_stuck(
+                    culprit_w["bot"],
+                    f"Watchdog {{post_err_kind}}: {{detail_snip}}",
+                    rescue_attempted=rescue_counts.get(culprit_w["bot"], 0) > 0,
+                    failure_sig=f"watchdog_{{post_err_kind}}",
+                )
+        return rc_wd == 0, wd_data, wd_err
+
+    if w1_failed:
         report["ok"] = False
-        report["error"] = "wave1_builder_blocked"
-        report["blocked_bots"] = blocked_w1
-        _abort_sprint(f"Wave 1 blocked: {{','.join(blocked_w1)}}")
+        report["error"] = "auto_rescue_exhausted" if any(rescue_counts.get(b, 0) > 0 for b in w1_failed) else "wave1_builder_blocked"
+        report["blocked_bots"] = w1_failed
+        _abort_sprint(f"Wave 1 blocked: {{','.join(w1_failed)}}")
     else:
-        wave2 = WAVES[1] if len(WAVES) > 1 else None
-        audit_clean = wave2 is None
-        if wave2 is not None:
-            for round_idx in range(1, MAX_AUDIT_LOOPS + 1):
-                audit_bots = [w["bot"] for w in wave2["workers"]]
-                rc_fan, _, fan_err = _run_bcb([
-                    "sprint", "fanout", SPRINT_ID, "--repo", REPO,
-                    "--phase", "AUDIT", "--department", "audit",
-                    "--bots", ",".join(audit_bots),
-                    "--note", f"Wave 2 concurrent audit round {{round_idx}}",
-                    "--auto-stage", "--json",
-                ])
-                if rc_fan != 0:
-                    report["ok"] = False
-                    report["error"] = "audit_fanout_failed"
-                    report["fanout_stderr"] = fan_err
-                    _abort_sprint("Wave 2 audit fanout failed")
-                    break
+        # Layer 1 Watchdog check after Wave 1 (per-builder owns cross-check + worktree union/churn)
+        wd1_ok, wd1_data, wd1_err = await _enforce_build_watchdog(w1_runs, "Wave 1")
+        if not wd1_ok:
+            report["ok"] = False
+            report["error"] = (wd1_data or {{}}).get("error") or "watchdog_check_failed"
+            report["watchdog_result"] = wd1_data
+            report["watchdog_stderr"] = wd1_err
+            _abort_sprint("Post-Wave-1 Watchdog check failed")
+        else:
+            wave2 = WAVES[1] if len(WAVES) > 1 else None
+            audit_clean = wave2 is None
+            if wave2 is not None:
+                for round_idx in range(1, MAX_AUDIT_LOOPS + 1):
+                    audit_bots = [w["bot"] for w in wave2["workers"]]
+                    rc_fan, _, fan_err = _run_bcb([
+                        "sprint", "fanout", SPRINT_ID, "--repo", REPO,
+                        "--phase", "AUDIT", "--department", "audit",
+                        "--bots", ",".join(audit_bots),
+                        "--note", f"Wave 2 concurrent audit round {{round_idx}}",
+                        "--auto-stage", "--json",
+                    ])
+                    if rc_fan != 0:
+                        report["ok"] = False
+                        report["error"] = "audit_fanout_failed"
+                        report["fanout_stderr"] = fan_err
+                        _abort_sprint("Wave 2 audit fanout failed")
+                        break
 
-                phase(f"Wave 2: Concurrent Audit (Round {{round_idx}})")
-                log(f"Launching {{len(audit_bots)}} concurrent auditor(s): {{audit_bots}}")
-                w2_runs = await parallel(
-                    wave2["workers"],
-                    lambda w: _run_worker(w, AUDIT_RESULT_SCHEMA, extra_prompt=contract_block),
-                )
-                report["waves_executed"].append({{"wave": 2, "round": round_idx, "phase": "AUDIT", "runs": w2_runs}})
+                    try:
+                        pre_audit_snap = _snapshot_worktree_hash(WORKTREE)
+                    except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+                        report["ok"] = False
+                        report["error"] = "watchdog_snapshot_failed"
+                        report["detail"] = _redact_text(str(exc))[:400]
+                        _abort_sprint("Pre-audit worktree snapshot failed")
+                        break
+                    phase(f"Wave 2: Concurrent Audit (Round {{round_idx}})")
+                    log(f"Launching {{len(audit_bots)}} concurrent auditor(s): {{audit_bots}}")
+                    w2_runs = await parallel(
+                        wave2["workers"],
+                        lambda w: _run_worker(w, AUDIT_RESULT_SCHEMA, extra_prompt=contract_block),
+                    )
+                    report["waves_executed"].append({{"wave": 2, "round": round_idx, "phase": "AUDIT", "runs": w2_runs}})
 
-                blocking = []
-                unclean_auditors = []
-                for run in w2_runs:
-                    res = run.get("result")
-                    if not isinstance(res, dict):
-                        unclean_auditors.append(run["bot"])
-                        blocking.append({{"severity": "high", "file": "", "detail": f"Auditor {{run['bot']}} returned non-dict result."}})
-                        continue
-                    verdict = str(res.get("verdict") or "").upper()
-                    bot_findings = [
-                        f for f in (res.get("findings") or [])
-                        if isinstance(f, dict) and str(f.get("severity", "")).lower() in ("critical", "high", "medium")
+                    rc_ro, ro_data, ro_err = _run_bcb([
+                        "watchdog", "check",
+                        "--repo", REPO,
+                        "--worktree", WORKTREE,
+                        "--department", "audit",
+                        "--since-snapshot", pre_audit_snap,
+                        "--json",
+                    ])
+                    if rc_ro != 0:
+                        report["ok"] = False
+                        report["error"] = (ro_data or {{}}).get("error") or "readonly_violation"
+                        report["detail"] = f"Audit round {{round_idx}} mutated the shared worktree."
+                        report["watchdog_result"] = ro_data
+                        report["watchdog_stderr"] = ro_err
+                        _abort_sprint("Audit wave violated read-only guard")
+                        break
+
+                    blocking = []
+                    unclean_auditors = []
+                    for run in w2_runs:
+                        res = run.get("result")
+                        if not isinstance(res, dict):
+                            unclean_auditors.append(run["bot"])
+                            blocking.append({{"severity": "high", "file": "", "detail": f"Auditor {{run['bot']}} returned non-dict result."}})
+                            continue
+                        verdict = str(res.get("verdict") or "").upper()
+                        bot_findings = [
+                            f for f in (res.get("findings") or [])
+                            if isinstance(f, dict) and str(f.get("severity", "")).lower() in ("critical", "high", "medium")
+                        ]
+                        blocking.extend(bot_findings)
+                        if verdict != "CLEAN" and not bot_findings:
+                            unclean_auditors.append(run["bot"])
+                            blocking.append({{
+                                "severity": "medium",
+                                "file": "",
+                                "detail": f"Auditor {{run['bot']}} reported verdict '{{verdict}}': {{str(res.get('summary') or '')[:240]}}",
+                            }})
+
+                    if not blocking and not unclean_auditors:
+                        audit_clean = True
+                        log(f"Audit Round {{round_idx}}: VERDICT CLEAN (0 critical/high/medium).")
+                        break
+
+                    log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); routing to owning builder(s).")
+                    if round_idx >= MAX_AUDIT_LOOPS:
+                        report["ok"] = False
+                        report["error"] = "max_audit_loops_exceeded"
+                        report["remaining_findings"] = blocking[:25]
+                        _abort_sprint("Exceeded max_audit_loops during Wave 2 audit")
+                        break
+
+                    builder_fixes = {{}}
+                    for finding in blocking[:25]:
+                        fpath = finding.get("file", "")
+                        matched_w = None
+                        for w in wave1["workers"]:
+                            if _matches_any(fpath, w.get("owns") or []):
+                                matched_w = w
+                                break
+                        owner_w = matched_w or lead_worker
+                        builder_fixes.setdefault(owner_w["bot"], (owner_w, []))[1].append(finding)
+
+                    fix_items = list(builder_fixes.values())
+                    fan_args = [
+                        "sprint", "fanout", SPRINT_ID, "--repo", REPO,
+                        "--phase", "BUILD", "--department", "build",
+                        "--note", f"Audit round {{round_idx}} concurrent fixes",
+                        "--auto-stage", "--json",
                     ]
-                    blocking.extend(bot_findings)
-                    if verdict != "CLEAN" and not bot_findings:
-                        unclean_auditors.append(run["bot"])
-                        blocking.append({{
-                            "severity": "medium",
-                            "file": "",
-                            "detail": f"Auditor {{run['bot']}} reported verdict '{{verdict}}': {{str(res.get('summary') or '')[:240]}}",
-                        }})
+                    if len(fix_items) > 1:
+                        for w, _ in fix_items:
+                            for own_pat in w["owns"]:
+                                fan_args.extend(["--bot-owns", f"{{w['bot']}}={{own_pat}}"])
+                    else:
+                        fan_args.extend(["--bots", fix_items[0][0]["bot"]])
+                    rc_fix_fan, _, fix_fan_err = _run_bcb(fan_args)
+                    if rc_fix_fan != 0:
+                        report["ok"] = False
+                        report["error"] = "fix_fanout_failed"
+                        report["fanout_stderr"] = fix_fan_err
+                        _abort_sprint("Fix-loop fanout failed")
+                        break
 
-                if not blocking and not unclean_auditors:
-                    audit_clean = True
-                    log(f"Audit Round {{round_idx}}: VERDICT CLEAN (0 critical/high/medium).")
-                    break
-
-                log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); routing to owning builder(s).")
-                if round_idx >= MAX_AUDIT_LOOPS:
-                    report["ok"] = False
-                    report["error"] = "max_audit_loops_exceeded"
-                    report["remaining_findings"] = blocking[:25]
-                    _abort_sprint("Exceeded max_audit_loops during Wave 2 audit")
-                    break
-
-                builder_fixes = {{}}
-                lead_worker = next((w for w in wave1["workers"] if w["bot"] == PLAN["lead_bot"]), wave1["workers"][0])
-                for finding in blocking[:25]:
-                    fpath = finding.get("file", "")
-                    matched_w = None
-                    for w in wave1["workers"]:
-                        if _matches_any(fpath, w.get("owns") or []):
-                            matched_w = w
-                            break
-                    owner_w = matched_w or lead_worker
-                    builder_fixes.setdefault(owner_w["bot"], (owner_w, []))[1].append(finding)
-
-                fix_items = list(builder_fixes.values())
-                fan_args = [
-                    "sprint", "fanout", SPRINT_ID, "--repo", REPO,
-                    "--phase", "BUILD", "--department", "build",
-                    "--note", f"Audit round {{round_idx}} concurrent fixes",
-                    "--auto-stage", "--json",
-                ]
-                if len(fix_items) > 1:
-                    for w, _ in fix_items:
-                        for own_pat in w["owns"]:
-                            fan_args.extend(["--bot-owns", f"{{w['bot']}}={{own_pat}}"])
-                else:
-                    fan_args.extend(["--bots", fix_items[0][0]["bot"]])
-                rc_fix_fan, _, fix_fan_err = _run_bcb(fan_args)
-                if rc_fix_fan != 0:
-                    report["ok"] = False
-                    report["error"] = "fix_fanout_failed"
-                    report["fanout_stderr"] = fix_fan_err
-                    _abort_sprint("Fix-loop fanout failed")
-                    break
-
-                phase(f"Fix Loop (Round {{round_idx}})")
-                fix_runs = await parallel(
-                    fix_items,
-                    lambda pair: _run_worker(
-                        pair[0],
-                        BUILD_RESULT_SCHEMA,
-                        extra_prompt=(
-                            (contract_block + "\\n\\n" if contract_block else "")
-                            + "AUDIT FINDINGS TO FIX IN YOUR OWNED FILES:\\n"
-                            + json.dumps(pair[1], indent=2)[:4000]
+                    phase(f"Fix Loop (Round {{round_idx}})")
+                    fix_runs = await parallel(
+                        fix_items,
+                        lambda pair: _run_worker(
+                            pair[0],
+                            BUILD_RESULT_SCHEMA,
+                            extra_prompt=(
+                                (contract_block + "\\n\\n" if contract_block else "")
+                                + "AUDIT FINDINGS TO FIX IN YOUR OWNED FILES:\\n"
+                                + json.dumps(pair[1], indent=2)[:4000]
+                            ),
                         ),
-                    ),
-                )
-                report["waves_executed"].append({{"wave": "fix", "round": round_idx, "phase": "BUILD", "runs": fix_runs}})
-                blocked_fix = [
-                    r["bot"]
-                    for r in fix_runs
-                    if not isinstance(r.get("result"), dict) or r["result"].get("status") != "ok"
-                ]
-                if blocked_fix:
-                    report["ok"] = False
-                    report["error"] = "fix_builder_blocked"
-                    report["blocked_bots"] = blocked_fix
-                    _abort_sprint(f"Fix loop blocked: {{','.join(blocked_fix)}}")
-                    break
+                    )
+                    report["waves_executed"].append({{"wave": "fix", "round": round_idx, "phase": "BUILD", "runs": fix_runs}})
+                    blocked_fix = []
+                    for f_idx, f_run in enumerate(fix_runs):
+                        f_res = f_run.get("result")
+                        if isinstance(f_res, dict) and f_res.get("status") == "ok":
+                            continue
+                        fb_name = f_run["bot"]
+                        f_diag = json.dumps(f_res, indent=2) if isinstance(f_res, dict) else str(f_res)
+                        f_rescue = await _attempt_auto_rescue(
+                            workers_by_bot[fb_name],
+                            f"Fix Loop round {{round_idx}} builder failed",
+                            f_diag,
+                            extra_context="AUDIT FINDINGS:\\n" + json.dumps(builder_fixes[fb_name][1], indent=2)[:2000],
+                        )
+                        if f_rescue is not None and isinstance(f_rescue.get("result"), dict) and f_rescue["result"].get("status") == "ok":
+                            fix_runs[f_idx] = f_rescue
+                        else:
+                            blocked_fix.append(fb_name)
+                            _mark_bot_stuck(
+                                fb_name,
+                                f"Fix Loop round {{round_idx}} failed (rescue_attempted={{rescue_counts.get(fb_name, 0) > 0}})",
+                                rescue_attempted=rescue_counts.get(fb_name, 0) > 0,
+                                failure_sig="auto_rescue_exhausted" if rescue_counts.get(fb_name, 0) > 0 else "fix_builder_blocked",
+                            )
+                    if blocked_fix:
+                        report["ok"] = False
+                        report["error"] = "auto_rescue_exhausted" if any(rescue_counts.get(b, 0) > 0 for b in blocked_fix) else "fix_builder_blocked"
+                        report["blocked_bots"] = blocked_fix
+                        _abort_sprint(f"Fix loop blocked: {{','.join(blocked_fix)}}")
+                        break
 
-        if audit_clean:
-            phase("Submit & Complete")
-            new_tests = _discover_new_tests(WORKTREE)
-            sub_args = [
-                "submit", PLAN["lead_bot"],
-                "--repo", REPO,
-                "--worktree", WORKTREE,
-                "--keep-worktree-on-quarantine",
-                "--summary", f"Concurrent sprint {{SPRINT_ID}}: {{PLAN['goal']}}",
-                "--json",
-            ]
-            for nt in new_tests:
-                sub_args.extend(["--regression-test", nt])
-            rc_sub, sub_data, sub_err = _run_bcb(sub_args)
-            report["submit_rc"] = rc_sub
-            report["submit_result"] = sub_data
-            if rc_sub == 0 and isinstance(sub_data, dict) and sub_data.get("proposal_id"):
-                pid = sub_data["proposal_id"]
-                report["proposal_id"] = pid
-                report["q_score"] = sub_data.get("q_score")
-                rc_comp, comp_data, comp_err = _run_bcb([
-                    "sprint", "complete", SPRINT_ID,
-                    "--repo", REPO,
-                    "--proposal-id", pid,
-                    "--auto-stage", "--json",
-                ])
-                report["complete_rc"] = rc_comp
-                report["complete_result"] = comp_data
-                if rc_comp != 0:
+                    wdf_ok, wdf_data, wdf_err = await _enforce_build_watchdog(fix_runs, f"Fix round {{round_idx}}")
+                    if not wdf_ok:
+                        report["ok"] = False
+                        report["error"] = (wdf_data or {{}}).get("error") or "watchdog_check_failed"
+                        report["watchdog_result"] = wdf_data
+                        report["watchdog_stderr"] = wdf_err
+                        _abort_sprint(f"Post-Fix round {{round_idx}} Watchdog check failed")
+                        break
+
+            if audit_clean:
+                phase("Submit & Complete")
+                contract_file_path = None
+                if contract_block:
+                    bcb_root = Path(REPO) / ".bcb"
+                    contract_dir = bcb_root / "caches"
+                    if not bcb_root.is_symlink() and not contract_dir.is_symlink():
+                        try:
+                            contract_dir.mkdir(parents=True, exist_ok=True)
+                            if not contract_dir.is_symlink():
+                                c_fd, c_tmp = tempfile.mkstemp(
+                                    prefix=".bcb-contract-",
+                                    suffix=".txt",
+                                    dir=str(contract_dir),
+                                )
+                                try:
+                                    with os.fdopen(c_fd, "w", encoding="utf-8") as cfh:
+                                        cfh.write(contract_block)
+                                    os.chmod(c_tmp, 0o600)
+                                    contract_file_path = c_tmp
+                                except Exception:
+                                    try:
+                                        os.unlink(c_tmp)
+                                    except OSError:
+                                        pass
+                                    raise
+                        except OSError:
+                            contract_file_path = None
+
+                def _build_submit_args():
+                    new_tests = _discover_new_tests(WORKTREE)
+                    args_list = [
+                        "submit", PLAN["lead_bot"],
+                        "--repo", REPO,
+                        "--worktree", WORKTREE,
+                        "--keep-worktree-on-quarantine",
+                        "--summary", f"Concurrent sprint {{SPRINT_ID}}: {{PLAN['goal']}}",
+                        "--json",
+                    ]
+                    if contract_file_path:
+                        args_list.extend(["--contract-file", contract_file_path])
+                    for nt in new_tests:
+                        args_list.extend(["--regression-test", nt])
+                    return args_list
+
+                try:
+                    rc_sub, sub_data, sub_err = _run_bcb(_build_submit_args())
+                    if rc_sub == 3 and isinstance(sub_data, dict) and sub_data.get("gate") == "alignment":
+                        align_rescue = await _attempt_auto_rescue(
+                            lead_worker,
+                            f"Layer 2 Alignment Gate rejected submit ({{sub_data.get('verdict')}})",
+                            json.dumps(sub_data, indent=2),
+                        )
+                        if align_rescue is not None and isinstance(align_rescue.get("result"), dict) and align_rescue["result"].get("status") == "ok":
+                            post_align_pb = _find_per_builder_scope_violations([align_rescue])
+                            if post_align_pb:
+                                bad_after = post_align_pb[0][2]
+                                rc_sub = 2
+                                sub_data = {{
+                                    "ok": False,
+                                    "gate": "watchdog_scope",
+                                    "error": "scope_fence_violation",
+                                    "bot": lead_worker["bot"],
+                                    "offending_paths": bad_after,
+                                    "allowed_patterns": list(lead_worker.get("owns") or []),
+                                }}
+                                sub_err = f"Watchdog per-builder scope_fence_violation after alignment rescue: {{', '.join(bad_after)}}"
+                            else:
+                                rc_sub, sub_data, sub_err = _run_bcb(_build_submit_args())
+                        if rc_sub != 0:
+                            if isinstance(sub_data, dict):
+                                sub_gate = str(sub_data.get("gate") or "").strip()
+                                sub_err_code = str(sub_data.get("error") or "").strip()
+                                if sub_gate == "alignment" or sub_err_code == "task_alignment_rejected":
+                                    fail_sig = "task_alignment_rejected"
+                                    stuck_note = f"Alignment Gate rejected submit ({{sub_data.get('verdict') or 'rejected'}})"
+                                elif sub_err_code in ("scope_fence_violation", "diff_churn_exceeded") or sub_gate in ("watchdog_scope", "watchdog_churn"):
+                                    kind_code = sub_err_code or sub_gate
+                                    fail_sig = kind_code if kind_code.startswith("watchdog_") else f"watchdog_{{kind_code}}"
+                                    off_paths = sub_data.get("offending_paths") or []
+                                    detail_snip = ", ".join(str(p) for p in off_paths)[:80] if off_paths else kind_code
+                                    stuck_note = f"Watchdog {{kind_code}} after alignment rescue: {{detail_snip}}"
+                                elif sub_err_code:
+                                    fail_sig = sub_err_code
+                                    stuck_note = f"Submit failed after alignment rescue (gate={{sub_gate or 'unknown'}}, error={{sub_err_code}})"
+                                elif sub_gate:
+                                    fail_sig = f"submit_gate_{{sub_gate.lower()}}_failed"
+                                    stuck_note = f"Gate {{sub_gate}} rejected submit after alignment rescue"
+                                else:
+                                    fail_sig = f"submit_failed_rc_{{rc_sub}}"
+                                    stuck_note = f"Submit failed after alignment rescue (rc={{rc_sub}})"
+                            else:
+                                fail_sig = f"submit_failed_rc_{{rc_sub}}"
+                                stuck_note = f"Submit failed after alignment rescue (rc={{rc_sub}})"
+                            _mark_bot_stuck(
+                                lead_worker["bot"],
+                                stuck_note,
+                                rescue_attempted=rescue_counts.get(lead_worker["bot"], 0) > 0,
+                                failure_sig=fail_sig,
+                            )
+                finally:
+                    if contract_file_path:
+                        try:
+                            os.unlink(contract_file_path)
+                        except OSError:
+                            pass
+
+                report["submit_rc"] = rc_sub
+                report["submit_result"] = sub_data
+                if rc_sub == 0 and isinstance(sub_data, dict) and sub_data.get("proposal_id"):
+                    pid = sub_data["proposal_id"]
+                    report["proposal_id"] = pid
+                    report["q_score"] = sub_data.get("q_score")
+                    rc_comp, comp_data, comp_err = _run_bcb([
+                        "sprint", "complete", SPRINT_ID,
+                        "--repo", REPO,
+                        "--proposal-id", pid,
+                        "--auto-stage", "--json",
+                    ])
+                    report["complete_rc"] = rc_comp
+                    report["complete_result"] = comp_data
+                    if rc_comp != 0:
+                        report["ok"] = False
+                        report["complete_stderr"] = comp_err
+                else:
                     report["ok"] = False
-                    report["complete_stderr"] = comp_err
-            else:
-                report["ok"] = False
-                report["submit_stderr"] = sub_err
-                _abort_sprint("Gate 2A/2B submit failed")
+                    report["submit_stderr"] = sub_err
+                    if isinstance(sub_data, dict) and sub_data.get("error"):
+                        report["error"] = sub_data["error"]
+                    _abort_sprint("Gate 2A/2B/Alignment submit failed")
 else:
-    phase("Complete Read-Only Sprint")
-    rc_comp, comp_data, comp_err = _run_bcb([
-        "sprint", "complete", SPRINT_ID,
+    ro_dept = str(wave1.get("department") or "audit").strip().lower()
+    if ro_dept not in ("audit", "research", "command"):
+        ro_dept = "audit"
+    ro_wd_args = [
+        "watchdog", "check",
         "--repo", REPO,
-        "--auto-stage", "--json",
-    ])
-    report["complete_rc"] = rc_comp
-    report["complete_result"] = comp_data
-    if rc_comp != 0:
+        "--worktree", WORKTREE,
+        "--department", ro_dept,
+        "--json",
+    ]
+    if w1_ro_snap_before:
+        ro_wd_args.extend(["--since-snapshot", w1_ro_snap_before])
+    rc_w1_ro, w1_ro_data, w1_ro_err = _run_bcb(ro_wd_args)
+    if rc_w1_ro != 0:
         report["ok"] = False
-        report["complete_stderr"] = comp_err
+        report["error"] = (w1_ro_data or {{}}).get("error") or "readonly_violation"
+        report["watchdog_result"] = w1_ro_data
+        report["watchdog_stderr"] = w1_ro_err
+        _abort_sprint(f"Wave 1 read-only watchdog violation ({{ro_dept}})")
+    else:
+        phase("Complete Read-Only Sprint")
+        rc_comp, comp_data, comp_err = _run_bcb([
+            "sprint", "complete", SPRINT_ID,
+            "--repo", REPO,
+            "--auto-stage", "--json",
+        ])
+        report["complete_rc"] = rc_comp
+        report["complete_result"] = comp_data
+        if rc_comp != 0:
+            report["ok"] = False
+            report["complete_stderr"] = comp_err
 
 print(json.dumps(report, indent=2))
 '''

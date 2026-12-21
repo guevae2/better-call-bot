@@ -29,7 +29,7 @@ from better_call_bot.action_gate import (
 )
 from better_call_bot.adapters import GoogleEcosystemAdapter, WorkspaceTarget, resolve_adapter, resolve_inbox_dir
 from better_call_bot.adapters.base import _resolve_safe_dir_path, derive_repo_slug
-from better_call_bot.gates import dispatch, github_trigger, judge, oracle, stop_policy
+from better_call_bot.gates import dispatch, github_trigger, judge, oracle, stop_policy, watchdog
 from better_call_bot.linter import MAX_NOTE_BYTES, LintError, redact_secrets, validate_artifact
 from better_call_bot.scheduler import (
     _assert_no_symlinks,
@@ -241,6 +241,8 @@ def _cmd_stage(args: argparse.Namespace) -> int:
         active_task_id=args.task_id,
         stage_note=args.note,
         preserve_task_id=(args.task_id is None),
+        rescue_attempted=True if getattr(args, "rescue_attempted", False) else None,
+        failure_sig=getattr(args, "failure_sig", None),
     )
     entry = updated.get("bots", {}).get(bot_key, {})
     out = {
@@ -646,26 +648,17 @@ def _cmd_submit_locked(
     if not actions._is_git_repo(repo) or not actions._has_git_head(repo):
         raise ValueError(f"Repository '{repo}' must be a git repo with an existing commit.")
 
-    raw_wt = Path(args.worktree)
-    if raw_wt.is_symlink() or not raw_wt.is_dir():
-        raise ValueError(f"Invalid --worktree '{args.worktree}': directory missing or symlink.")
+    wt_real = _resolve_safe_worktree_dir(str(args.worktree), repo, label="--worktree")
     wt_root = Path(os.path.realpath(wt_root_dir))
-    wt_real = Path(os.path.realpath(raw_wt))
     try:
         rel_wt = wt_real.relative_to(wt_root)
     except ValueError as exc:
-        raise ValueError(f"Worktree '{raw_wt}' must live strictly inside '{wt_root}'.") from exc
+        raise ValueError(f"Worktree '{args.worktree}' must live strictly inside '{wt_root}'.") from exc
     if wt_real == wt_root or len(rel_wt.parts) != 1:
-        raise ValueError(f"Worktree '{raw_wt}' must be an immediate directory inside '{wt_root}'.")
+        raise ValueError(f"Worktree '{args.worktree}' must be an immediate directory inside '{wt_root}'.")
     git_ptr = wt_real / ".git"
     if git_ptr.is_symlink() or not git_ptr.is_file():
-        raise ValueError(f"Worktree '{raw_wt}' is not a valid git worktree (missing non-symlink .git file).")
-    common_real = worktree.resolve_git_common_dir(wt_real)
-    repo_common_real = worktree.resolve_git_common_dir(repo)
-    if common_real is None or repo_common_real is None:
-        raise ValueError(f"Worktree '{raw_wt}' failed git ownership check.")
-    if common_real != repo_common_real:
-        raise ValueError(f"Worktree '{raw_wt}' does not belong to repository '{repo}'.")
+        raise ValueError(f"Worktree '{args.worktree}' is not a valid git worktree (missing non-symlink .git file).")
     task_id = args.task_id or wt_real.name
 
     raw_dirty_lines = git_status_porcelain(repo, ignore_bcb_dirs=True).splitlines()
@@ -778,6 +771,125 @@ def _cmd_submit_locked(
             },
         )
 
+    # Layer 1 Watchdog: File-Scope Fence (sprint_owned_globs) + Diff Churn Cap
+    sp_wt_real: Path | None = None
+    if active_sp is not None and active_sp.get("shared_worktree"):
+        try:
+            sp_wt_real = Path(os.path.realpath(repo / str(active_sp["shared_worktree"])))
+        except OSError:
+            sp_wt_real = None
+    is_sprint_worktree = sp_wt_real is not None and sp_wt_real == wt_real
+
+    scope_allowed_patterns: list[str] = []
+    if is_sprint_worktree and active_sp is not None:
+        raw_owned = active_sp.get("sprint_owned_globs")
+        if isinstance(raw_owned, Mapping):
+            for pats in raw_owned.values():
+                if isinstance(pats, (list, tuple)):
+                    for pat in pats:
+                        if isinstance(pat, str) and pat.strip() and pat not in scope_allowed_patterns:
+                            scope_allowed_patterns.append(pat)
+        for slot in active_sp.get("active_bots") or ():
+            if isinstance(slot, Mapping) and isinstance(slot.get("owns"), (list, tuple)):
+                for pat in slot["owns"]:
+                    if isinstance(pat, str) and pat.strip() and pat not in scope_allowed_patterns:
+                        scope_allowed_patterns.append(pat)
+
+    if scope_allowed_patterns:
+        exempt_test_files = list(watchdog.discover_net_new_test_files(wt_real, base_sha, all_worktree_changed))
+        if allow_test_edit:
+            for rel_changed in all_worktree_changed:
+                if watchdog.is_test_file_path(rel_changed) and rel_changed not in exempt_test_files:
+                    exempt_test_files.append(rel_changed)
+        scope_res = watchdog.check_scope_fence(
+            all_worktree_changed,
+            scope_allowed_patterns,
+            department="build",
+            allow_new_test_files=True,
+            new_test_files=exempt_test_files,
+        )
+        if not scope_res["ok"]:
+            offending = list(scope_res["offending_paths"])
+            stop_policy.record_bot_stage(
+                ledger_path,
+                bot_key,
+                stage="idle",
+                active_task_id=None,
+                stage_note=f"Watchdog scope violation: {', '.join(offending)[:80]}",
+            )
+            if getattr(args, "cleanup_on_fail", False):
+                worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
+            err_scope = {
+                "ok": False,
+                "gate": "watchdog_scope",
+                "error": "scope_fence_violation",
+                "offending_paths": offending,
+                "allowed_patterns": list(scope_res["allowed_patterns"]),
+            }
+            print(
+                json.dumps(err_scope, indent=2)
+                if args.json
+                else f"Error: Watchdog scope_fence_violation: {', '.join(offending)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    worktree_diff_loc = watchdog.compute_worktree_diff_loc(wt_real, base_sha)
+    churn_res = watchdog.check_diff_churn(
+        all_worktree_changed,
+        worktree_diff_loc,
+        max_files=repo_cfg.watchdog.max_changed_files_per_submit,
+        max_loc=repo_cfg.watchdog.max_diff_loc_per_submit,
+    )
+    allow_large_diff = bool(getattr(args, "allow_large_diff", False))
+    if not churn_res["ok"] and not allow_large_diff:
+        churn_hint = (
+            f"Diff exceeds Layer 1 churn cap ({churn_res['files_count']}/{churn_res['max_files']} files, "
+            f"{churn_res['diff_loc']}/{churn_res['max_loc']} LOC). Trim scope or re-run with --allow-large-diff (audited)."
+        )
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="idle",
+            active_task_id=None,
+            stage_note=f"Watchdog churn cap exceeded ({churn_res['files_count']} files, {churn_res['diff_loc']} LOC)",
+        )
+        if getattr(args, "cleanup_on_fail", False):
+            worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
+        err_churn = {
+            "ok": False,
+            "gate": "watchdog_churn",
+            "error": "diff_churn_exceeded",
+            "files_count": churn_res["files_count"],
+            "diff_loc": churn_res["diff_loc"],
+            "max_files": churn_res["max_files"],
+            "max_loc": churn_res["max_loc"],
+            "recovery_hint": churn_hint,
+        }
+        print(
+            json.dumps(err_churn, indent=2) if args.json else f"Error: {churn_hint}",
+            file=sys.stderr,
+        )
+        return 2
+
+    def _audit_allow_large_diff(outcome: str, *, proposal_id: str | None = None) -> None:
+        if not allow_large_diff:
+            return
+        actions._append_audit_event(
+            repo,
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "action": "submit_allow_large_diff",
+                "outcome": outcome,
+                "bot_name": bot_spec.name,
+                "task_id": task_id,
+                "proposal_id": proposal_id,
+                "files_count": churn_res["files_count"],
+                "diff_loc": churn_res["diff_loc"],
+                "detail": "Operator-approved --allow-large-diff override used during bcb submit.",
+            },
+        )
+
     if uncommitted_paths:
         add_proc = locking.run_noninteractive_subprocess(
             ["git", "-c", "core.hooksPath=/dev/null", "add", "-A"],
@@ -847,6 +959,100 @@ def _cmd_submit_locked(
         )
         return 2
 
+    # Layer 2 Task Alignment Gate (`decide_action(kind="align")`, fail-open offline)
+    skip_alignment = bool(getattr(args, "skip_alignment", False))
+    explicit_check_alignment = bool(getattr(args, "check_alignment", False))
+    should_check_alignment = (not skip_alignment) and (
+        explicit_check_alignment
+        or (is_sprint_worktree and repo_cfg.intelligence.decision.enabled)
+    )
+    alignment_check_record: dict[str, Any] | None = None
+    if skip_alignment:
+        alignment_check_record = {
+            "claim_boundary": "local_fallback",
+            "verdict": "ON_TRACK",
+            "confidence": 0.0,
+            "matches_goal_prob": 1.0,
+            "skipped_reason": "skip_alignment_flag",
+        }
+        actions._append_audit_event(
+            repo,
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "action": "submit_skip_alignment",
+                "outcome": "bypassed",
+                "bot_name": bot_spec.name,
+                "task_id": task_id,
+                "detail": "Operator-approved --skip-alignment override used during bcb submit.",
+            },
+        )
+    elif should_check_alignment:
+        contract_text = ""
+        raw_contract_file = getattr(args, "contract_file", None)
+        if raw_contract_file:
+            contract_text = _read_redacted_contract_file(str(raw_contract_file))
+        align_goal = str(
+            (active_sp.get("goal") if is_sprint_worktree and active_sp is not None else None)
+            or bot_spec.goal
+            or ""
+        )
+        align_diff_stat = watchdog.compute_worktree_diff_stat(wt_real, base_sha, max_bytes=4096)
+        align_res = intelligence.decide_action(
+            kind="align",
+            config=repo_cfg.intelligence.decision,
+            prompt=align_goal,
+            summary=summary_md,
+            files_touched=files_touched,
+            diff_stat=align_diff_stat,
+            contract=contract_text,
+        )
+        cb = str(align_res.get("claim_boundary") or "local_fallback")
+        dec = dict(align_res.get("decision") or {})
+        verdict_str = str(dec.get("verdict") or "ON_TRACK").strip().upper()
+        conf_val = float(dec.get("confidence") or 0.0)
+        matches_prob = float(dec.get("matches_goal_prob") if dec.get("matches_goal_prob") is not None else 1.0)
+        min_conf = float(repo_cfg.watchdog.alignment_min_confidence)
+        if cb != "local_fallback" and verdict_str in ("SCOPE_DRIFT", "INCOMPLETE") and conf_val >= min_conf:
+            align_hint = (
+                f"Layer 2 Alignment Gate flagged '{verdict_str}' (confidence={conf_val:.2f} >= {min_conf:.2f}). "
+                "Align changes with the sprint/task goal or re-run with --skip-alignment if intentional (audited)."
+            )
+            stop_policy.record_bot_stage(
+                ledger_path,
+                bot_key,
+                stage="idle",
+                active_task_id=None,
+                stage_note=f"Alignment rejected ({verdict_str}, conf={conf_val:.2f})",
+            )
+            err_align = {
+                "ok": False,
+                "gate": "alignment",
+                "error": "task_alignment_rejected",
+                "verdict": verdict_str,
+                "confidence": conf_val,
+                "matches_goal_prob": matches_prob,
+                "claim_boundary": cb,
+                "preserved_worktree": True,
+                "worktree_path": str(wt_real),
+                "branch_name": wt_branch,
+                "recovery_hint": align_hint,
+            }
+            print(
+                json.dumps(err_align, indent=2) if args.json else f"Error: {align_hint}",
+                file=sys.stderr,
+            )
+            return 3
+        advisory_downgraded = cb != "local_fallback" and verdict_str in ("SCOPE_DRIFT", "INCOMPLETE") and conf_val < min_conf
+        alignment_check_record = {
+            "claim_boundary": cb,
+            "verdict": "ON_TRACK" if advisory_downgraded else verdict_str,
+            "confidence": conf_val,
+            "matches_goal_prob": matches_prob,
+            "skipped_reason": align_res.get("fallback_reason") if cb == "local_fallback" else None,
+        }
+        if advisory_downgraded:
+            alignment_check_record["advisory_verdict"] = verdict_str
+
     stop_policy.record_bot_stage(
         ledger_path,
         bot_key,
@@ -891,6 +1097,7 @@ def _cmd_submit_locked(
         if getattr(args, "cleanup_on_fail", False):
             worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
         _audit_allow_test_edit("oracle_failed")
+        _audit_allow_large_diff("oracle_failed")
         err_payload = {"ok": False, "gate": "2A", "oracle": oracle_res.to_dict()}
         print(json.dumps(err_payload, indent=2) if args.json else f"Gate 2A failed: {', '.join(oracle_res.failure_reasons)}", file=sys.stderr)
         return 2
@@ -940,6 +1147,7 @@ def _cmd_submit_locked(
         if not keep_on_q:
             worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=False)
         _audit_allow_test_edit("quarantined")
+        _audit_allow_large_diff("quarantined")
         err_payload: dict[str, Any] = {
             "ok": False,
             "gate": "2B",
@@ -975,6 +1183,7 @@ def _cmd_submit_locked(
         summary_md=summary_md,
         bot_execution_id=exec_id,
         rebase_status="UNKNOWN",
+        alignment_check=alignment_check_record,
     )
     conflict_map = worktree.tag_proposal_conflicts(repo, p_dir)
     rebase_status = conflict_map.get(proposal_id, "UNKNOWN")
@@ -997,8 +1206,9 @@ def _cmd_submit_locked(
     )
     worktree.teardown_worktree(repo, wt_real, state_dir=bcb_dir, branch_name=wt_branch, keep_branch=True)
     _audit_allow_test_edit("bundled", proposal_id=proposal_id)
+    _audit_allow_large_diff("bundled", proposal_id=proposal_id)
 
-    result = {
+    result: dict[str, Any] = {
         "ok": True,
         "proposal_id": proposal_id,
         "bot_key": bot_key,
@@ -1009,6 +1219,8 @@ def _cmd_submit_locked(
         "rebase_status": rebase_status,
         "bundle_path": str(bundle_dir),
     }
+    if alignment_check_record is not None:
+        result["alignment_check"] = alignment_check_record
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -3499,6 +3711,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--repo", default=".", help="Target repository path.")
     p_stage.add_argument("--task-id", default=None, help="Optional task identifier.")
     p_stage.add_argument("--note", default=None, help="Single-line activity note (<=140 chars).")
+    p_stage.add_argument("--rescue-attempted", action="store_true", help="Mark rescue_attempted=true on this bot ledger entry.")
+    p_stage.add_argument("--failure-sig", default=None, help="Optional failure signature when setting stage to stuck.")
     p_stage.add_argument("--json", action="store_true")
 
     p_wt = sub.add_parser("worktree", help="Enforce ActionVerdict and provision an isolated .bcb/worktrees sandbox.")
@@ -3533,6 +3747,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-test-edit",
         action="store_true",
         help="Explicit owner-approved override permitting edits to existing tests (audited in .bcb/audit.jsonl).",
+    )
+    p_sub.add_argument(
+        "--check-alignment",
+        action="store_true",
+        help="Enforce Layer 2 semantic goal-vs-diff alignment check via gemini-decision-1 (fail-open offline).",
+    )
+    p_sub.add_argument(
+        "--skip-alignment",
+        action="store_true",
+        help="Bypass Layer 2 semantic alignment check (audited in .bcb/audit.jsonl).",
+    )
+    p_sub.add_argument(
+        "--allow-large-diff",
+        action="store_true",
+        help="Bypass Layer 1 diff churn file/LOC caps (audited in .bcb/audit.jsonl).",
+    )
+    p_sub.add_argument(
+        "--contract-file",
+        default=None,
+        help="Optional non-symlink locked interface contract file for Layer 2 alignment verification.",
     )
     p_sub.add_argument("--json", action="store_true")
 
@@ -3651,11 +3885,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_list.add_argument("--json", action="store_true")
 
-    # Opt-in Decision Router / Ranker / Visual QA (`bcb decide`)
-    p_dec = sub.add_parser("decide", help="Run opt-in gemini-decision-1 routing, proposal ranking, or visual QA (fail-open local fallback).")
+    # Opt-in Decision Router / Ranker / Visual QA / Task Alignment (`bcb decide`)
+    p_dec = sub.add_parser("decide", help="Run opt-in gemini-decision-1 routing, proposal ranking, visual QA, or goal alignment (fail-open local fallback).")
+    p_dec.add_argument("decide_kind", nargs="?", choices=["route", "rank", "visual", "align"], default=None, help="Optional positional decision kind (e.g. 'align').")
     p_dec.add_argument("--repo", default=".", help="Target repository path.")
-    p_dec.add_argument("--kind", required=True, choices=["route", "rank", "visual"], help="Decision type.")
+    p_dec.add_argument("--kind", default=None, choices=["route", "rank", "visual", "align"], help="Decision type.")
     p_dec.add_argument("--prompt", default="", help="Task prompt or visual QA context.")
+    p_dec.add_argument("--goal", default="", help="Task/sprint goal text for alignment check (alias for --prompt).")
+    p_dec.add_argument("--summary", default="", help="Completed change summary for alignment check.")
+    p_dec.add_argument("--worktree", default=None, help="Optional worktree path for alignment diff-stat inspection.")
+    p_dec.add_argument("--contract-file", default=None, help="Optional non-symlink locked contract file for alignment check.")
     p_dec.add_argument("--screenshot", default=None, help="Path to non-symlink PNG/JPG screenshot for visual QA.")
     p_dec.add_argument("--phase", default=None, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Optional active sprint phase for phase-coherent routing.")
     p_dec.add_argument("--department", default=None, type=lambda s: s.strip().lower(), choices=list(sprint.VALID_DEPARTMENTS), help="Optional target department for phase-coherent routing.")
@@ -3717,6 +3956,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable the fast Wave 0.5 Interface Contract Freeze before multi-builder Wave 1.",
     )
     p_orch.add_argument(
+        "--no-auto-rescue",
+        action="store_true",
+        help="Disable bounded 1-Shot Auto-Rescue escalation on builder or alignment failure.",
+    )
+    p_orch.add_argument(
         "--activate",
         action="store_true",
         help="Bootstrap sprint, worktree (for BUILD), and Wave 1 fanout immediately.",
@@ -3744,6 +3988,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional .py output path for an Antigravity run_workflow concurrent wave script.",
     )
     p_orch.add_argument("--json", action="store_true")
+
+    # Deterministic Layer 1 Watchdog (`bcb watchdog check | sweep`)
+    p_wd = sub.add_parser("watchdog", help="Run deterministic Layer 1 Watchdog scope, read-only, churn, and stall checks.")
+    wd_sub = p_wd.add_subparsers(dest="watchdog_action", required=True)
+
+    wd_chk = wd_sub.add_parser("check", help="Validate worktree file-scope fence, read-only guard, and diff churn caps.")
+    wd_chk.add_argument("bot", nargs="?", default=None, help="Optional single bot name to scope-check against its sprint owns.")
+    wd_chk.add_argument("--repo", default=".", help="Target repository path.")
+    wd_chk.add_argument("--worktree", required=True, help="Target isolated git worktree path.")
+    wd_chk.add_argument("--sprint", default=None, help="Optional sprint ID whose sprint_owned_globs to enforce.")
+    wd_chk.add_argument(
+        "--department",
+        default="build",
+        type=lambda s: s.strip().lower(),
+        choices=list(sprint.VALID_DEPARTMENTS),
+        help="Department guard mode ('build' enforces owns+churn; 'audit'|'research'|'command' enforce 0 writes).",
+    )
+    wd_chk.add_argument("--since-sha", default=None, help="Optional base git SHA to diff against.")
+    wd_chk.add_argument("--since-snapshot", default=None, help="Optional pre-wave worktree snapshot SHA-256 for read-only verification.")
+    wd_chk.add_argument("--snapshot-only", action="store_true", help="Compute and output the worktree snapshot SHA-256 without enforcing scope/churn.")
+    wd_chk.add_argument("--owns", action="append", default=[], help="Optional explicit allowed glob pattern (repeatable).")
+    wd_chk.add_argument("--json", action="store_true")
+
+    wd_swp = wd_sub.add_parser("sweep", help="Detect stalled active bots in .bcb/bot-ledger.json and optionally trip STUCK.")
+    wd_swp.add_argument("--repo", default=".", help="Target repository path.")
+    wd_swp.add_argument("--stall-seconds", type=int, default=None, help="Override stall threshold in seconds (defaults to config.watchdog.stage_stall_seconds).")
+    wd_swp.add_argument("--auto-trip-stuck", action="store_true", help="Atomically mark stalled active bots STUCK with last_failure_sig=watchdog_stall_timeout.")
+    wd_swp.add_argument("--json", action="store_true")
 
     return parser
 
@@ -4253,8 +4525,73 @@ def _cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_redacted_contract_file(raw_path: str, *, max_bytes: int = 4096) -> str:
+    """Safely read `--contract-file` with `O_NOFOLLOW`, redact secrets BEFORE truncating to `max_bytes` UTF-8."""
+    cf_path = _assert_no_symlink_file_path(raw_path, "--contract-file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(cf_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Invalid --contract-file '{raw_path}': must be a regular file.")
+        if st.st_size > MAX_NOTE_BYTES:
+            raise ValueError(f"Invalid --contract-file '{raw_path}': exceeds {MAX_NOTE_BYTES} byte limit.")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(MAX_NOTE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw_bytes.decode("utf-8")
+    redacted = redact_secrets(text)
+    return watchdog._truncate_utf8_bytes(redacted, max_bytes)
+
+
+def _resolve_safe_worktree_dir(raw: str, repo: Path, *, label: str = "--worktree") -> Path:
+    """Validate a `--worktree` directory path: reject null bytes, `..`, any symlink ancestor, BCB_ALLOWED_ROOT escapes, and verify git repo ownership."""
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"Invalid {label}: path must be non-empty and free of null bytes.")
+    if ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Invalid {label} '{raw}': '..' traversal is forbidden.")
+    p_abs = Path(os.path.abspath(Path(raw)))
+    cur = p_abs
+    while True:
+        is_os_root_link = (
+            (sys.platform == "darwin" and str(cur) in {"/tmp", "/var", "/etc"})
+            or str(cur) == "/home"
+        )
+        if cur.is_symlink() and not is_os_root_link:
+            raise ValueError(f"Invalid {label} '{raw}': symlink component '{cur}' is forbidden.")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    try:
+        st = os.lstat(p_abs)
+    except OSError as exc:
+        raise ValueError(f"Invalid {label} '{raw}': directory missing or inaccessible.") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Invalid {label} '{raw}': must be an existing directory (not symlink/file).")
+    wt_real = Path(os.path.realpath(p_abs))
+    allowed_root = os.environ.get("BCB_ALLOWED_ROOT", "").strip()
+    if allowed_root:
+        allowed_real = Path(os.path.realpath(Path(allowed_root).expanduser()))
+        try:
+            wt_real.relative_to(allowed_real)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {label} '{raw}': escapes BCB_ALLOWED_ROOT.") from exc
+    common_real = worktree.resolve_git_common_dir(wt_real)
+    repo_common_real = worktree.resolve_git_common_dir(repo)
+    if common_real is None or repo_common_real is None or common_real != repo_common_real:
+        raise ValueError(f"Worktree '{raw}' does not belong to repository '{repo}'.")
+    return wt_real
+
+
 def _cmd_decide(args: argparse.Namespace) -> int:
     try:
+        kind = getattr(args, "kind", None) or getattr(args, "decide_kind", None)
+        if not kind:
+            raise ValueError("Specify decision kind via positional 'align|route|rank|visual' or --kind.")
         repo = actions.resolve_safe_repo_path(args.repo)
         cfg = load_repo_config(repo / ".bcb" / "config.yaml", repo_root=repo)
         available_bots: list[str] = []
@@ -4270,20 +4607,61 @@ def _cmd_decide(args: argparse.Namespace) -> int:
                 if loaded_spec.enabled:
                     available_bots.append(loaded_spec.name)
         proposals: list[dict[str, Any]] = []
-        if args.kind == "rank":
+        if kind == "rank":
             state = actions.get_dashboard_state(repo_path=repo, run_conflict_tagger=False)
             proposals = list(state.get("proposals") or [])
+        prompt_text = str(getattr(args, "goal", "") or getattr(args, "prompt", "") or "")
+        summary_text = str(getattr(args, "summary", "") or "")
+        files_touched: list[str] | None = None
+        diff_stat = ""
+        contract_text = ""
+        if kind == "align":
+            raw_cf = getattr(args, "contract_file", None)
+            if raw_cf:
+                contract_text = _read_redacted_contract_file(str(raw_cf))
+            raw_wt_arg = getattr(args, "worktree", None)
+            if raw_wt_arg:
+                wt_real = _resolve_safe_worktree_dir(str(raw_wt_arg), repo, label="--worktree")
+                main_head, _ = _read_git_head_and_branch(repo)
+                mb_proc = locking.run_noninteractive_subprocess(
+                    ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "--no-optional-locks", "merge-base", main_head, "HEAD"],
+                    cwd=wt_real,
+                    timeout=15.0,
+                )
+                base_sha = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else main_head
+                files_touched = list(extract_worktree_changed_files(wt_real, base_sha))
+                untracked_align = watchdog._list_untracked_files(wt_real)
+                diff_stat = watchdog.compute_worktree_diff_stat(
+                    wt_real,
+                    base_sha,
+                    max_bytes=4096,
+                    untracked_files=untracked_align,
+                )
         res = intelligence.decide_action(
-            kind=args.kind,
+            kind=kind,
             config=cfg.intelligence.decision,
-            prompt=args.prompt,
+            prompt=prompt_text,
             available_bots=available_bots,
             proposals=proposals,
             screenshot_path=args.screenshot,
             current_phase=getattr(args, "phase", None),
             target_department=getattr(args, "department", None),
+            summary=summary_text,
+            files_touched=files_touched,
+            diff_stat=diff_stat,
+            contract=contract_text,
         )
-    except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
+    except (
+        actions.ActionError,
+        BotSpecError,
+        worktree.WorktreeError,
+        locking.LockError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        OSError,
+        intelligence.sqlite3.Error,
+    ) as exc:
         err_detail = redact_secrets(str(exc))
         err = {"ok": False, "error": "decide_error", "detail": err_detail}
         print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
@@ -4293,6 +4671,251 @@ def _cmd_decide(args: argparse.Namespace) -> int:
     else:
         print(f"[{res['claim_boundary']}] {json.dumps(res['decision'])}")
     return 0
+
+
+def _cmd_watchdog(args: argparse.Namespace) -> int:
+    try:
+        repo = actions.resolve_safe_repo_path(args.repo)
+        cfg = load_repo_config(repo / ".bcb" / "config.yaml", repo_root=repo)
+        if args.watchdog_action == "sweep":
+            stall_s = args.stall_seconds if args.stall_seconds is not None else cfg.watchdog.stage_stall_seconds
+            if isinstance(stall_s, bool) or not isinstance(stall_s, int) or stall_s < 1:
+                raise ValueError("--stall-seconds must be a positive integer.")
+            res = watchdog.sweep_stalled_bots(
+                _state_dir(repo) / "bot-ledger.json",
+                stall_seconds=stall_s,
+                auto_trip_stuck=bool(getattr(args, "auto_trip_stuck", False)),
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"Watchdog sweep: {len(res['stalled'])} stalled, "
+                    f"{len(res['tripped_stuck'])} tripped STUCK."
+                )
+            return 0
+
+        if args.watchdog_action != "check":
+            raise ValueError(f"Unsupported watchdog action '{args.watchdog_action}'.")
+
+        wt_real = _resolve_safe_worktree_dir(str(args.worktree), repo, label="--worktree")
+
+        if getattr(args, "snapshot_only", False):
+            snap_hash = watchdog.compute_worktree_snapshot_hash(wt_real)
+            out_snap = {
+                "ok": True,
+                "gate": "watchdog_snapshot",
+                "snapshot_hash": snap_hash,
+            }
+            print(json.dumps(out_snap, indent=2) if args.json else snap_hash)
+            return 0
+
+        dept = str(getattr(args, "department", "build") or "build").strip().lower()
+        since_snap = getattr(args, "since_snapshot", None)
+
+        # Short-circuit read-only snapshot comparison BEFORE running merge-base / diff / extra status subprocesses.
+        if dept in watchdog.READONLY_DEPARTMENTS and since_snap:
+            cur_snap = watchdog.compute_worktree_snapshot_hash(wt_real)
+            if cur_snap == str(since_snap).strip():
+                out_ro = {
+                    "ok": True,
+                    "gate": "watchdog_readonly",
+                    "department": dept,
+                    "checked_files": [],
+                    "files_count": 0,
+                    "diff_loc": 0,
+                }
+                print(json.dumps(out_ro, indent=2) if args.json else f"Watchdog read-only check passed ({dept}).")
+                return 0
+
+        since_sha_raw = getattr(args, "since_sha", None)
+        if since_sha_raw is not None:
+            since_sha = str(since_sha_raw).strip()
+            if not re.match(r"^[0-9a-fA-F]{4,64}$", since_sha):
+                raise ValueError(f"Invalid --since-sha '{since_sha_raw}'.")
+            base_sha = since_sha
+        else:
+            main_head, _ = _read_git_head_and_branch(repo)
+            mb_proc = locking.run_noninteractive_subprocess(
+                ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "--no-optional-locks", "merge-base", main_head, "HEAD"],
+                cwd=wt_real,
+                timeout=15.0,
+            )
+            base_sha = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else main_head
+
+        all_changed = list(extract_worktree_changed_files(wt_real, base_sha))
+
+        if dept in watchdog.READONLY_DEPARTMENTS:
+            ro_filtered = [p for p in all_changed if not watchdog._is_snapshot_ignored_path(p)]
+            ro_changed = (ro_filtered or ["<worktree_mutated>"]) if since_snap else ro_filtered
+            ro_res = watchdog.check_scope_fence(ro_changed, (), department=dept)
+            if not ro_res["ok"]:
+                print(
+                    json.dumps(ro_res, indent=2)
+                    if args.json
+                    else f"Error: Watchdog readonly_violation: {', '.join(ro_res['offending_paths'])}",
+                    file=sys.stderr,
+                )
+                return 2
+            out_ro = {
+                "ok": True,
+                "gate": "watchdog_readonly",
+                "department": dept,
+                "checked_files": [],
+                "files_count": 0,
+                "diff_loc": 0,
+            }
+            print(json.dumps(out_ro, indent=2) if args.json else f"Watchdog read-only check passed ({dept}).")
+            return 0
+
+        raw_owns = getattr(args, "owns", None) or []
+        req_sid_raw = getattr(args, "sprint", None)
+        req_sid = str(req_sid_raw).strip() if req_sid_raw is not None else ""
+        target_bot_raw = getattr(args, "bot", None)
+        target_bot = str(target_bot_raw).strip() if target_bot_raw is not None else ""
+        scope_requested = bool(raw_owns) or (req_sid_raw is not None) or (target_bot_raw is not None)
+
+        allowed_patterns: list[str] = []
+        for pat in raw_owns:
+            if isinstance(pat, str) and pat.strip():
+                allowed_patterns.append(pat.strip())
+        if raw_owns and not allowed_patterns:
+            raise ValueError("Explicit --owns contained no valid non-empty glob patterns.")
+
+        if not allowed_patterns:
+            sp_state = sprint.load_sprint_state(repo)
+            if req_sid_raw is not None:
+                if not req_sid:
+                    raise ValueError("Explicit --sprint must be a non-empty sprint ID.")
+                if not isinstance(sp_state, Mapping) or sp_state.get("sprint_id") != req_sid:
+                    raise ValueError(
+                        f"Sprint '{req_sid}' does not match active sprint state (fail-closed scope fence)."
+                    )
+            if target_bot_raw is not None and not target_bot:
+                raise ValueError("Positional bot argument must be non-empty.")
+
+            if isinstance(sp_state, Mapping) and (not req_sid or sp_state.get("sprint_id") == req_sid):
+                owned_map = sp_state.get("sprint_owned_globs")
+                if target_bot:
+                    if isinstance(owned_map, Mapping) and isinstance(owned_map.get(target_bot), (list, tuple)):
+                        for p in owned_map[target_bot]:
+                            if isinstance(p, str) and p.strip() and p.strip() not in allowed_patterns:
+                                allowed_patterns.append(p.strip())
+                    for slot in sp_state.get("active_bots") or ():
+                        if isinstance(slot, Mapping) and slot.get("bot") == target_bot:
+                            for p in slot.get("owns") or ():
+                                if isinstance(p, str) and p.strip() and p.strip() not in allowed_patterns:
+                                    allowed_patterns.append(p.strip())
+                else:
+                    if isinstance(owned_map, Mapping):
+                        for pats in owned_map.values():
+                            if isinstance(pats, (list, tuple)):
+                                for p in pats:
+                                    if isinstance(p, str) and p.strip() and p.strip() not in allowed_patterns:
+                                        allowed_patterns.append(p.strip())
+                    for slot in sp_state.get("active_bots") or ():
+                        if isinstance(slot, Mapping):
+                            for p in slot.get("owns") or ():
+                                if isinstance(p, str) and p.strip() and p.strip() not in allowed_patterns:
+                                    allowed_patterns.append(p.strip())
+
+        untracked_wd = watchdog._list_untracked_files(wt_real)
+        valid_allowed_patterns = [p for p in allowed_patterns if watchdog._normalize_pattern(p)]
+        if scope_requested and not valid_allowed_patterns:
+            new_tests = watchdog.discover_net_new_test_files(
+                wt_real,
+                base_sha,
+                all_changed,
+                untracked_files=untracked_wd,
+            )
+            scope_res = watchdog.check_scope_fence(
+                all_changed,
+                [],
+                department="build",
+                allow_new_test_files=True,
+                new_test_files=new_tests,
+            )
+            if not scope_res["ok"]:
+                print(
+                    json.dumps(scope_res, indent=2)
+                    if args.json
+                    else f"Error: Watchdog scope_fence_violation: {', '.join(scope_res['offending_paths'])}",
+                    file=sys.stderr,
+                )
+                return 2
+            raise ValueError(
+                "No valid sprint_owned_globs found for requested scope check "
+                f"(sprint={req_sid or '<active>'}, bot={target_bot or '<any>'})."
+            )
+
+        if valid_allowed_patterns:
+            new_tests = watchdog.discover_net_new_test_files(
+                wt_real,
+                base_sha,
+                all_changed,
+                untracked_files=untracked_wd,
+            )
+            scope_res = watchdog.check_scope_fence(
+                all_changed,
+                valid_allowed_patterns,
+                department="build",
+                allow_new_test_files=True,
+                new_test_files=new_tests,
+            )
+            if not scope_res["ok"]:
+                print(
+                    json.dumps(scope_res, indent=2)
+                    if args.json
+                    else f"Error: Watchdog scope_fence_violation: {', '.join(scope_res['offending_paths'])}",
+                    file=sys.stderr,
+                )
+                return 2
+
+        diff_loc = watchdog.compute_worktree_diff_loc(wt_real, base_sha, untracked_files=untracked_wd)
+        churn_res = watchdog.check_diff_churn(
+            all_changed,
+            diff_loc,
+            max_files=cfg.watchdog.max_changed_files_per_submit,
+            max_loc=cfg.watchdog.max_diff_loc_per_submit,
+        )
+        if not churn_res["ok"]:
+            print(
+                json.dumps(churn_res, indent=2)
+                if args.json
+                else f"Error: Watchdog diff_churn_exceeded ({churn_res['files_count']} files, {churn_res['diff_loc']} LOC)",
+                file=sys.stderr,
+            )
+            return 2
+
+        out_ok = {
+            "ok": True,
+            "gate": "watchdog_scope",
+            "checked_files": all_changed,
+            "files_count": len(all_changed),
+            "diff_loc": diff_loc,
+            "allowed_patterns": valid_allowed_patterns,
+        }
+        print(
+            json.dumps(out_ok, indent=2)
+            if args.json
+            else f"Watchdog check passed ({len(all_changed)} files, {diff_loc} LOC)."
+        )
+        return 0
+    except (
+        actions.ActionError,
+        sprint.SprintError,
+        BotSpecError,
+        worktree.WorktreeError,
+        locking.LockError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        OSError,
+    ) as exc:
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": "watchdog_error", "detail": err_detail}
+        print(json.dumps(err, indent=2) if getattr(args, "json", False) else f"Error: {err_detail}", file=sys.stderr)
+        return 2
 
 
 def _cmd_memory(args: argparse.Namespace) -> int:
@@ -4377,6 +5000,7 @@ def _cmd_orchestrate(args: argparse.Namespace) -> int:
             )
 
         contract_freeze = not bool(getattr(args, "no_contract_freeze", False))
+        auto_rescue = False if getattr(args, "no_auto_rescue", False) else None
         if getattr(args, "activate", False):
             plan = orchestrator.activate_orchestration(
                 args.repo,
@@ -4387,6 +5011,7 @@ def _cmd_orchestrate(args: argparse.Namespace) -> int:
                 max_audit_loops=args.max_loops,
                 explicit_bot_owns=explicit_owns or None,
                 contract_freeze=contract_freeze,
+                auto_rescue=auto_rescue,
                 spawn_ephemeral=bool(getattr(args, "spawn_ephemeral", False)),
                 auto_stage=bool(getattr(args, "auto_stage", False)),
                 force_abort_existing=bool(getattr(args, "force_abort_existing", False)),
@@ -4401,6 +5026,7 @@ def _cmd_orchestrate(args: argparse.Namespace) -> int:
                 max_audit_loops=args.max_loops,
                 explicit_bot_owns=explicit_owns or None,
                 contract_freeze=contract_freeze,
+                auto_rescue=auto_rescue,
             )
 
         if validated_wf_path is not None:
@@ -4475,6 +5101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_memory(args)
         if args.command == "orchestrate":
             return _cmd_orchestrate(args)
+        if args.command == "watchdog":
+            return _cmd_watchdog(args)
         parser.print_help()
         return 0
     except (
@@ -4486,6 +5114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         worktree.WorktreeError,
         locking.LockError,
         ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
         FileNotFoundError,
         OSError,
     ) as exc:

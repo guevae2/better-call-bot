@@ -388,6 +388,34 @@ def _sanitize_active_bots(raw: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _sanitize_sprint_owned_globs(raw: Any) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, list[str]] = {}
+    for raw_bot, raw_pats in raw.items():
+        if len(cleaned) >= 32:
+            break
+        if not isinstance(raw_bot, str) or not BOT_NAME_RE.match(raw_bot.strip()):
+            continue
+        bot_name = raw_bot.strip()
+        if not isinstance(raw_pats, (list, tuple)):
+            continue
+        pats: list[str] = []
+        seen: set[str] = set()
+        for pat in raw_pats[:32]:
+            if isinstance(pat, str) and pat.strip():
+                try:
+                    norm = _validate_own_pattern(pat)
+                except SprintError:
+                    continue
+                if norm not in seen:
+                    seen.add(norm)
+                    pats.append(norm)
+        if pats:
+            cleaned[bot_name] = pats
+    return cleaned
+
+
 def _merge_participants(existing: list[str], *more: str | None) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -476,6 +504,15 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
 
     started_at = redact_secrets(" ".join(str(raw.get("started_at") or "").replace("\x00", "").splitlines()).strip())[:40]
     updated_at = redact_secrets(" ".join(str(raw.get("updated_at") or "").replace("\x00", "").splitlines()).strip())[:40]
+    sprint_owned_globs = _sanitize_sprint_owned_globs(raw.get("sprint_owned_globs"))
+    for slot in active_bots:
+        if slot.get("phase") == "BUILD" and slot.get("owns"):
+            bucket = list(sprint_owned_globs.get(slot["bot"], []))
+            for pat in slot["owns"]:
+                if pat not in bucket:
+                    bucket.append(pat)
+            if bucket:
+                sprint_owned_globs[slot["bot"]] = bucket[:32]
     raw_pid = raw.get("proposal_id")
     proposal_id: str | None = None
     if isinstance(raw_pid, str) and raw_pid.strip():
@@ -493,6 +530,7 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
         "active_department": active_dept,
         "max_parallel": max_parallel,
         "active_bots": active_bots,
+        "sprint_owned_globs": sprint_owned_globs,
         "participants": participants,
         "shared_worktree": shared_wt,
         "shared_branch": shared_branch,
@@ -658,6 +696,7 @@ def init_sprint(
                     "started_at": iso_now,
                 }
             ],
+            "sprint_owned_globs": {},
             "participants": [clean_owner],
             "shared_worktree": None,
             "shared_branch": None,
@@ -863,6 +902,11 @@ def fanout_sprint(
     if bot_owns:
         for b_name, pats in bot_owns.items():
             cb = _validate_bot_name(b_name)
+            if cb not in seen_bots:
+                raise SprintError(
+                    f"bot_owns contains bot '{cb}' which is not in the fanout bots list.",
+                    code="invalid_ownership",
+                )
             normalized_owns[cb] = tuple(_validate_own_pattern(p) for p in pats)
 
     # Concurrent BUILD bots MUST own strictly disjoint paths to prevent worktree write races.
@@ -907,6 +951,18 @@ def fanout_sprint(
             }
             for b in clean_bots
         ]
+        owned_globs = _sanitize_sprint_owned_globs(cur.get("sprint_owned_globs"))
+        if clean_phase == "BUILD" and normalized_owns:
+            for b_name in clean_bots:
+                pats = normalized_owns.get(b_name, ())
+                if not pats:
+                    continue
+                bucket = list(owned_globs.get(b_name, []))
+                for pat in pats:
+                    if pat not in bucket:
+                        bucket.append(pat)
+                owned_globs[b_name] = bucket[:32]
+        cur["sprint_owned_globs"] = owned_globs
         cur["participants"] = _merge_participants(cur.get("participants") or [], *clean_bots)
         cur["audit_loop"] = next_loop
         cur["audit_seen_in_cycle"] = audit_seen
