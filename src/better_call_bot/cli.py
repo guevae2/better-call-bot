@@ -18,7 +18,7 @@ import time
 from typing import Any, Literal
 import uuid
 
-from better_call_bot import __version__, actions, action_gate, dispatcher, intelligence, skills, sprint, watcher
+from better_call_bot import __version__, actions, action_gate, dispatcher, intelligence, orchestrator, skills, sprint, watcher
 from better_call_bot.action_gate import (
     ActionVerdict,
     ActionVerdictError,
@@ -240,6 +240,7 @@ def _cmd_stage(args: argparse.Namespace) -> int:
         stage=args.stage,
         active_task_id=args.task_id,
         stage_note=args.note,
+        preserve_task_id=(args.task_id is None),
     )
     entry = updated.get("bots", {}).get(bot_key, {})
     out = {
@@ -2905,9 +2906,21 @@ def _validate_draft_pr_branch(branch: str) -> str:
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
-    if not any((args.list, args.show, args.apply, args.dismiss, args.revise, args.draft_pr)):
-        print("Specify one of --list, --show, --apply, --draft-pr, --revise, or --dismiss.", file=sys.stderr)
+    as_json = bool(getattr(args, "json", False))
+
+    def _review_err(code: str, detail: str) -> int:
+        clean = redact_secrets(detail)
+        if as_json:
+            print(json.dumps({"ok": False, "error": code, "detail": clean}, indent=2), file=sys.stderr)
+        else:
+            print(clean, file=sys.stderr)
         return 1
+
+    if not any((args.list, args.show, args.apply, args.dismiss, args.revise, args.draft_pr)):
+        return _review_err(
+            "missing_action",
+            "Specify one of --list, --show, --apply, --draft-pr, --revise, or --dismiss.",
+        )
     repo = actions.resolve_safe_repo_path(args.repo)
     adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     bcb_dir = _state_dir(repo)
@@ -2924,7 +2937,20 @@ def _cmd_review(args: argparse.Namespace) -> int:
             items = adapter.aggregate_state(run_conflict_tagger=False)["proposals"]  # type: ignore[attr-defined]
         else:
             items = bundler.list_proposals(p_dir)
-        print(json.dumps(items, indent=2))
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "repo_path": str(repo),
+                        "count": len(items),
+                        "proposals": items,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps(items, indent=2))
         return 0
 
     if args.show:
@@ -2933,17 +2959,23 @@ def _cmd_review(args: argparse.Namespace) -> int:
         )
         packet_raw = bundler._read_contained_bundle_text(bundle_dir, "state-packet.v1.json")
         if packet_raw is None:
-            print(f"Error: proposal '{args.show}' is missing state-packet.v1.json.", file=sys.stderr)
-            return 1
+            return _review_err(
+                "missing_state_packet",
+                f"proposal '{args.show}' is missing state-packet.v1.json."
+                if as_json
+                else f"Error: proposal '{args.show}' is missing state-packet.v1.json.",
+            )
         judge_raw = bundler._read_contained_bundle_text(bundle_dir, "judge.json")
         oracle_raw = bundler._read_contained_bundle_text(bundle_dir, "oracle.json")
         summary_raw = bundler._read_contained_bundle_text(bundle_dir, "summary.md")
-        data = {
+        data: dict[str, Any] = {
             "state_packet": json.loads(packet_raw),
             "judge": json.loads(judge_raw) if judge_raw is not None else None,
             "oracle": json.loads(oracle_raw) if oracle_raw is not None else None,
             "summary": summary_raw if summary_raw is not None else "",
         }
+        if as_json:
+            data = {"ok": True, "repo_path": str(repo), "proposal_id": args.show, **data}
         print(json.dumps(data, indent=2))
         return 0
 
@@ -2975,7 +3007,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             detail=f"[cli] Applied '{args.apply}' and archived to {dest}.",
             note=args.reason or "",
         )
-        print(json.dumps({"applied": args.apply, "archived_to": str(dest)}, indent=2))
+        out_apply: dict[str, Any] = {"applied": args.apply, "archived_to": str(dest)}
+        if as_json:
+            out_apply = {"ok": True, "repo_path": str(repo), "proposal_id": args.apply, **out_apply}
+        print(json.dumps(out_apply, indent=2))
         return 0
 
     if args.dismiss:
@@ -2992,7 +3027,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             detail=f"[cli] Dismissed '{args.dismiss}'; archived to {dest}.",
             note=safe_dismiss_reason,
         )
-        print(json.dumps({"dismissed": args.dismiss, "archived_to": str(dest)}, indent=2))
+        out_dis: dict[str, Any] = {"dismissed": args.dismiss, "archived_to": str(dest)}
+        if as_json:
+            out_dis = {"ok": True, "repo_path": str(repo), "proposal_id": args.dismiss, **out_dis}
+        print(json.dumps(out_dis, indent=2))
         return 0
 
     if args.revise:
@@ -3014,7 +3052,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             detail=f"[cli] Requested revision for '{args.revise}'; archived to {dest}.",
             note=rev_note,
         )
-        print(json.dumps({"revise": args.revise, "archived_to": str(dest)}, indent=2))
+        out_rev: dict[str, Any] = {"revise": args.revise, "archived_to": str(dest)}
+        if as_json:
+            out_rev = {"ok": True, "repo_path": str(repo), "proposal_id": args.revise, **out_rev}
+        print(json.dumps(out_rev, indent=2))
         return 0
 
     if args.draft_pr:
@@ -3027,7 +3068,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 args.draft_pr,
                 note=draft_note,
             )
-        except (bundler.BundleError, actions.ActionError, LintError, ValueError, OSError) as exc:
+        except (bundler.BundleError, actions.ActionError, worktree.WorktreeError, LintError, ValueError, OSError) as exc:
             actions.record_cli_review_resolution(
                 repo,
                 p_dir,
@@ -3038,8 +3079,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 detail=f"[cli] {redact_secrets(str(exc))}",
                 note=draft_note,
             )
-            print(f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
-            return 1
+            msg = redact_secrets(str(exc))
+            return _review_err("draft_pr_error", msg if as_json else f"Error: {msg}")
         actions.record_cli_review_resolution(
             repo,
             p_dir,
@@ -3051,11 +3092,29 @@ def _cmd_review(args: argparse.Namespace) -> int:
             detail=f"[cli] {detail}",
             note=draft_note,
         )
-        print(target_ref)
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "repo_path": str(repo),
+                        "proposal_id": args.draft_pr,
+                        "draft_pr": args.draft_pr,
+                        "outcome": outcome,
+                        "target_ref": target_ref,
+                        "detail": detail,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(target_ref)
         return 0
 
-    print("Specify one of --list, --show, --apply, --draft-pr, --revise, or --dismiss.", file=sys.stderr)
-    return 1
+    return _review_err(
+        "missing_action",
+        "Specify one of --list, --show, --apply, --draft-pr, --revise, or --dismiss.",
+    )
 
 
 def _resolve_schedule_cron(explicit_cron: str | None, repo_path: Path, bot_name: str) -> str:
@@ -3372,7 +3431,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--all-repos", action="store_true")
     p_status.add_argument("--json", action="store_true")
 
-    p_rev = sub.add_parser("review", help="Inspect, apply, draft-PR, revise, or dismiss Morning Review bundles.")
+    p_rev = sub.add_parser("review", help="Inspect, apply, draft-PR, revise, or dismiss For Review bundles.")
     p_rev.add_argument("--repo", default=".")
     p_rev.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_rev.add_argument("--all-repos", action="store_true")
@@ -3385,6 +3444,7 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--dismiss", metavar="ID")
     p_rev.add_argument("--reason", default="")
     p_rev.add_argument("--note", default="")
+    p_rev.add_argument("--json", action="store_true", help="Emit consistent structured JSON envelope.")
 
     p_sched = sub.add_parser("schedule", help="Render non-destructive $0 timer or CI templates.")
     p_sched.add_argument(
@@ -3448,7 +3508,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument("--base-ref", default="HEAD", help="Git ref to branch from.")
     p_wt.add_argument("--json", action="store_true")
 
-    p_sub = sub.add_parser("submit", help="Run Gate 2A Oracle + Gate 2B Judge and publish a Morning Review bundle.")
+    p_sub = sub.add_parser("submit", help="Run Gate 2A Oracle + Gate 2B Judge and publish a For Review bundle.")
     p_sub.add_argument("bot", help="Bot name (stem of .bots/<name>.md).")
     p_sub.add_argument("--repo", default=".", help="Target repository path.")
     p_sub.add_argument("--worktree", default=None, help="Path to isolated worktree under .bcb/worktrees/.")
@@ -3534,7 +3594,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_comp = sp_sub.add_parser("complete", help="Mark the active sprint completed.")
     sp_comp.add_argument("sprint_id", help="Active sprint identifier.")
     sp_comp.add_argument("--repo", default=".", help="Target repository path.")
-    sp_comp.add_argument("--proposal-id", default=None, help="Verified Morning Review proposal ID produced by this sprint.")
+    sp_comp.add_argument("--proposal-id", default=None, help="Verified For Review proposal ID produced by this sprint.")
     sp_comp.add_argument("--note", default=None, help="Optional completion note.")
     sp_comp.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to ready.")
     sp_comp.add_argument("--json", action="store_true")
@@ -3583,6 +3643,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_list.add_argument("--repo", default=".", help="Target repository path.")
     s_list.add_argument("--match", default="", help="Optional task goal/query to rank relevant skills.")
     s_list.add_argument("--top-k", type=int, default=20, help="Maximum skills to return when matching (1..50).")
+    s_list.add_argument(
+        "--min-score",
+        type=float,
+        default=skills.DEFAULT_MIN_SKILL_SCORE,
+        help="Minimum relevance score when --match is given (default: 0.75).",
+    )
     s_list.add_argument("--json", action="store_true")
 
     # Opt-in Decision Router / Ranker / Visual QA (`bcb decide`)
@@ -3591,6 +3657,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--kind", required=True, choices=["route", "rank", "visual"], help="Decision type.")
     p_dec.add_argument("--prompt", default="", help="Task prompt or visual QA context.")
     p_dec.add_argument("--screenshot", default=None, help="Path to non-symlink PNG/JPG screenshot for visual QA.")
+    p_dec.add_argument("--phase", default=None, type=lambda s: s.strip().upper(), choices=list(sprint.VALID_SPRINT_PHASES), help="Optional active sprint phase for phase-coherent routing.")
+    p_dec.add_argument("--department", default=None, type=lambda s: s.strip().lower(), choices=list(sprint.VALID_DEPARTMENTS), help="Optional target department for phase-coherent routing.")
     p_dec.add_argument("--json", action="store_true")
 
     # Opt-in Cross-Project Memory (`bcb memory index | query`)
@@ -3609,6 +3677,73 @@ def build_parser() -> argparse.ArgumentParser:
     m_qry.add_argument("--top-k", type=int, default=5, help="Max results to return (1..20).")
     m_qry.add_argument("--repo-filter", default=None, help="Restrict search to a single repo slug.")
     m_qry.add_argument("--json", action="store_true")
+
+    # Proactive Concurrent Wave Orchestrator (`bcb orchestrate`)
+    p_orch = sub.add_parser(
+        "orchestrate",
+        help="Proactively plan, activate, and render concurrent multi-bot wave sprints.",
+    )
+    p_orch.add_argument("goal", help="Plain-English goal for the multi-bot sprint.")
+    p_orch.add_argument("--repo", default=".", help="Target repository path.")
+    p_orch.add_argument("--sprint-id", default=None, help="Optional sprint identifier (auto-generated if omitted).")
+    p_orch.add_argument(
+        "--department",
+        default=None,
+        type=lambda s: s.strip().lower(),
+        choices=list(sprint.VALID_DEPARTMENTS),
+        help="Optional primary department override (command|research|build|audit).",
+    )
+    p_orch.add_argument(
+        "--max-parallel",
+        type=int,
+        default=sprint.DEFAULT_MAX_PARALLEL,
+        help="Max concurrent bots per wave (1..6).",
+    )
+    p_orch.add_argument(
+        "--max-loops",
+        type=int,
+        default=sprint.DEFAULT_MAX_AUDIT_LOOPS,
+        help="Max audit-fix loops (1..5).",
+    )
+    p_orch.add_argument(
+        "--bot-owns",
+        action="append",
+        default=[],
+        help="Optional explicit BUILD ownership mapping '<bot>=<glob1>,<glob2>' (repeatable; scopes Wave 1 strictly to named bots).",
+    )
+    p_orch.add_argument(
+        "--no-contract-freeze",
+        action="store_true",
+        help="Disable the fast Wave 0.5 Interface Contract Freeze before multi-builder Wave 1.",
+    )
+    p_orch.add_argument(
+        "--activate",
+        action="store_true",
+        help="Bootstrap sprint, worktree (for BUILD), and Wave 1 fanout immediately.",
+    )
+    p_orch.add_argument(
+        "--spawn-ephemeral",
+        action="store_true",
+        help="When --activate is set, auto-create recommended ephemeral specialist bot(s).",
+    )
+    p_orch.add_argument(
+        "--auto-stage",
+        action="store_true",
+        help="Update live Workshop .bcb/bot-ledger.json stages during --activate.",
+    )
+    p_orch.add_argument(
+        "--force-abort",
+        "--force-abort-existing",
+        dest="force_abort_existing",
+        action="store_true",
+        help="Replace an existing active sprint when --activate is set.",
+    )
+    p_orch.add_argument(
+        "--render-workflow",
+        default=None,
+        help="Optional .py output path for an Antigravity run_workflow concurrent wave script.",
+    )
+    p_orch.add_argument("--json", action="store_true")
 
     return parser
 
@@ -3793,10 +3928,30 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 note=args.note,
                 prev_bots_out=prev_bot_box,
             )
+            # Stage immediately after sprint.json commit BEFORE slow skill/memory/decision I/O
+            if getattr(args, "auto_stage", False):
+                prev_dept = str(prev_bot_box.get("prev_department") or "")
+                out_stage = "idle" if prev_dept in ("command", "research", "audit") else "ready"
+                staged = sprint.auto_stage_sprint_transition(
+                    repo,
+                    sprint_id=state["sprint_id"],
+                    phase=state["phase"],
+                    outgoing_bots=prev_bot_box.get("prev_bots"),
+                    incoming_bots=[s["bot"] for s in (state.get("active_bots") or [])],
+                    outgoing_stage=out_stage,
+                    note=args.note or f"Fanout {state.get('active_department')} ({state['phase']})",
+                )
             matched_skills_by_bot: dict[str, list[dict[str, Any]]] = {}
+            skill_coverage: dict[str, Any] = {
+                "min_score": skills.DEFAULT_MIN_SKILL_SCORE,
+                "filtered_low_confidence": 0,
+                "skill_gap": False,
+                "skill_gap_reason": None,
+            }
             try:
                 all_skill_metas = {s.name: s for s in skills.discover_skills(repo)}
-                goal_matches = skills.match_skills(repo, str(state.get("goal") or ""), top_k=5)
+                skill_coverage = skills.assess_skill_coverage(repo, str(state.get("goal") or ""), top_k=5)
+                goal_matches = list(skill_coverage.get("matched_skills") or [])
                 bots_dir_sp = repo / ".bots"
                 for fb in [s["bot"] for s in (state.get("active_bots") or [])]:
                     bot_skill_items: list[dict[str, Any]] = []
@@ -3815,9 +3970,10 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                         except (BotSpecError, OSError):
                             pass
                     for gm in goal_matches:
-                        if gm.name not in seen_sk:
-                            seen_sk.add(gm.name)
-                            bot_skill_items.append(gm.to_dict())
+                        gname = str(gm.get("name") or "")
+                        if gname and gname not in seen_sk:
+                            seen_sk.add(gname)
+                            bot_skill_items.append(gm)
                     if bot_skill_items:
                         matched_skills_by_bot[fb] = bot_skill_items
             except (skills.SkillError, OSError, ValueError):
@@ -3841,22 +3997,11 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                         config=sp_repo_cfg.intelligence.decision,
                         prompt=str(state.get("goal") or ""),
                         available_bots=[s["bot"] for s in (state.get("active_bots") or [])],
+                        current_phase=str(state.get("phase") or ""),
+                        target_department=str(state.get("active_department") or ""),
                     )
             except Exception:
                 pass
-
-            if getattr(args, "auto_stage", False):
-                prev_dept = str(prev_bot_box.get("prev_department") or "")
-                out_stage = "idle" if prev_dept in ("command", "research", "audit") else "ready"
-                staged = sprint.auto_stage_sprint_transition(
-                    repo,
-                    sprint_id=state["sprint_id"],
-                    phase=state["phase"],
-                    outgoing_bots=prev_bot_box.get("prev_bots"),
-                    incoming_bots=[s["bot"] for s in (state.get("active_bots") or [])],
-                    outgoing_stage=out_stage,
-                    note=args.note or f"Fanout {state.get('active_department')} ({state['phase']})",
-                )
         elif action == "checkin":
             chk_box: dict[str, Any] = {}
             clean_chk_bot = str(args.bot or "").strip()
@@ -3978,6 +4123,10 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
     if action == "fanout":
         out["fanned_out"] = [s["bot"] for s in (state.get("active_bots") or [])]
         out["matched_skills"] = matched_skills_by_bot
+        out["skill_gap"] = bool(skill_coverage.get("skill_gap", False))
+        out["filtered_low_confidence"] = int(skill_coverage.get("filtered_low_confidence", 0))
+        if skill_coverage.get("skill_gap_reason"):
+            out["skill_gap_reason"] = skill_coverage["skill_gap_reason"]
         if memory_hints:
             out["memory_hints"] = memory_hints
         if decision_advice is not None:
@@ -4059,22 +4208,45 @@ def _cmd_bot(args: argparse.Namespace) -> int:
 
 def _cmd_skills(args: argparse.Namespace) -> int:
     if args.skills_action != "list":
-        print(f"Error: unsupported skills action '{args.skills_action}'.", file=sys.stderr)
+        err_msg = f"unsupported skills action '{args.skills_action}'."
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": "invalid_action", "detail": err_msg}, indent=2), file=sys.stderr)
+        else:
+            print(f"Error: {err_msg}", file=sys.stderr)
         return 1
     try:
         repo = actions.resolve_safe_repo_path(args.repo)
         query = str(getattr(args, "match", "") or "").strip()
+        min_score = float(getattr(args, "min_score", skills.DEFAULT_MIN_SKILL_SCORE))
+        coverage: dict[str, Any] | None = None
         if query:
-            found = skills.match_skills(repo, query, top_k=int(getattr(args, "top_k", 20)))
+            coverage = skills.assess_skill_coverage(
+                repo,
+                query,
+                top_k=int(getattr(args, "top_k", 20)),
+                min_score=min_score,
+            )
+            items = list(coverage["matched_skills"])
         else:
             found = skills.discover_skills(repo)
+            items = [s.to_dict() for s in found]
     except (actions.ActionError, skills.SkillError, ValueError, OSError) as exc:
         err = {"ok": False, "error": "skills_list_error", "detail": redact_secrets(str(exc))}
-        print(json.dumps(err, indent=2) if args.json else f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
+        print(json.dumps(err, indent=2, allow_nan=False) if args.json else f"Error: {redact_secrets(str(exc))}", file=sys.stderr)
         return 2
-    items = [s.to_dict() for s in found]
     if args.json:
-        print(json.dumps({"ok": True, "repo_path": str(repo), "count": len(items), "skills": items}, indent=2))
+        payload: dict[str, Any] = {
+            "ok": True,
+            "repo_path": str(repo),
+            "count": len(items),
+            "skills": items,
+        }
+        if coverage is not None:
+            payload["min_score"] = coverage["min_score"]
+            payload["skill_gap"] = coverage["skill_gap"]
+            payload["skill_gap_reason"] = coverage["skill_gap_reason"]
+            payload["filtered_low_confidence"] = coverage["filtered_low_confidence"]
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         for item in items:
             print(f"{item['name']} ({item['scope']}): {item['description']}")
@@ -4108,6 +4280,8 @@ def _cmd_decide(args: argparse.Namespace) -> int:
             available_bots=available_bots,
             proposals=proposals,
             screenshot_path=args.screenshot,
+            current_phase=getattr(args, "phase", None),
+            target_department=getattr(args, "department", None),
         )
     except (actions.ActionError, BotSpecError, ValueError, OSError, intelligence.sqlite3.Error) as exc:
         err_detail = redact_secrets(str(exc))
@@ -4155,6 +4329,115 @@ def _cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_orchestrate(args: argparse.Namespace) -> int:
+    try:
+        wf_path = getattr(args, "render_workflow", None)
+        validated_wf_path = (
+            orchestrator._assert_safe_workflow_output_path(wf_path)
+            if wf_path is not None
+            else None
+        )
+        raw_bot_owns = getattr(args, "bot_owns", None) or []
+        if len(raw_bot_owns) > sprint.MAX_PARALLEL_LIMIT * orchestrator.MAX_OWN_PATTERNS_PER_BOT:
+            raise orchestrator.OrchestratorError(
+                "Too many --bot-owns entries supplied.",
+                code="invalid_ownership",
+            )
+        explicit_owns: dict[str, list[str]] = {}
+        for raw_map in raw_bot_owns:
+            if not isinstance(raw_map, str) or "=" not in raw_map:
+                raise orchestrator.OrchestratorError(
+                    f"Invalid --bot-owns '{raw_map}'; expected '<bot>=<glob1>,<glob2>'.",
+                    code="invalid_ownership",
+                )
+            b_part, pats_part = raw_map.split("=", 1)
+            b_name = b_part.strip()
+            if not BOT_NAME_RE.match(b_name):
+                raise orchestrator.OrchestratorError(
+                    f"Invalid bot name '{b_name}' in --bot-owns.",
+                    code="invalid_ownership",
+                )
+            pats = [p.strip() for p in pats_part.split(",") if p.strip()]
+            if not pats:
+                raise orchestrator.OrchestratorError(
+                    f"Invalid --bot-owns '{raw_map}'; bot name and at least one path/glob are required.",
+                    code="invalid_ownership",
+                )
+            bucket = explicit_owns.setdefault(b_name, [])
+            bucket.extend(pats)
+            if len(bucket) > orchestrator.MAX_OWN_PATTERNS_PER_BOT:
+                raise orchestrator.OrchestratorError(
+                    f"Too many ownership patterns for '{b_name}' (max {orchestrator.MAX_OWN_PATTERNS_PER_BOT}).",
+                    code="invalid_ownership",
+                )
+        if len(explicit_owns) > sprint.MAX_PARALLEL_LIMIT:
+            raise orchestrator.OrchestratorError(
+                f"Too many distinct bots in --bot-owns (max {sprint.MAX_PARALLEL_LIMIT}).",
+                code="invalid_ownership",
+            )
+
+        contract_freeze = not bool(getattr(args, "no_contract_freeze", False))
+        if getattr(args, "activate", False):
+            plan = orchestrator.activate_orchestration(
+                args.repo,
+                args.goal,
+                sprint_id=args.sprint_id,
+                department=args.department,
+                max_parallel=args.max_parallel,
+                max_audit_loops=args.max_loops,
+                explicit_bot_owns=explicit_owns or None,
+                contract_freeze=contract_freeze,
+                spawn_ephemeral=bool(getattr(args, "spawn_ephemeral", False)),
+                auto_stage=bool(getattr(args, "auto_stage", False)),
+                force_abort_existing=bool(getattr(args, "force_abort_existing", False)),
+            )
+        else:
+            plan = orchestrator.plan_orchestration(
+                args.repo,
+                args.goal,
+                sprint_id=args.sprint_id,
+                department=args.department,
+                max_parallel=args.max_parallel,
+                max_audit_loops=args.max_loops,
+                explicit_bot_owns=explicit_owns or None,
+                contract_freeze=contract_freeze,
+            )
+
+        if validated_wf_path is not None:
+            orchestrator.render_antigravity_workflow_script(plan, output_path=validated_wf_path)
+            plan["workflow_script_path"] = str(validated_wf_path)
+    except (
+        orchestrator.OrchestratorError,
+        sprint.SprintError,
+        actions.ActionError,
+        BotSpecError,
+        worktree.WorktreeError,
+        ValueError,
+        OSError,
+    ) as exc:
+        err_code = getattr(exc, "code", "orchestrate_error")
+        err_detail = redact_secrets(str(exc))
+        err = {"ok": False, "error": err_code, "detail": err_detail}
+        print(json.dumps(err, indent=2) if args.json else f"Error: {err_detail}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        w1 = plan["waves"][0] if plan.get("waves") else {}
+        bots_s = ", ".join(w["bot"] for w in (w1.get("workers") or []))
+        status_s = "ACTIVATED" if plan.get("activated") else "PLANNED"
+        print(
+            f"[{status_s}] Sprint {plan['sprint_id']} ({plan['primary_department']}) "
+            f"Wave 1 ({w1.get('phase')}): {bots_s}"
+        )
+        if plan.get("worktree_path"):
+            print(f"Worktree: {plan['worktree_path']}")
+        if plan.get("workflow_script_path"):
+            print(f"Workflow: {plan['workflow_script_path']}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the `bcb` CLI."""
     parser = build_parser()
@@ -4190,6 +4473,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_decide(args)
         if args.command == "memory":
             return _cmd_memory(args)
+        if args.command == "orchestrate":
+            return _cmd_orchestrate(args)
         parser.print_help()
         return 0
     except (

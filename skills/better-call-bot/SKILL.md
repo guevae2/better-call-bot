@@ -250,3 +250,14 @@ proposal without mutating the primary branch.
   - Pass `--thinking-effort`, `--ephemeral --sprint-id <id>`, and `--skill <name>` to `bcb bot create` (refuses overwriting permanent bots with `--ephemeral`).
   - Archive finished specialists safely to `.bots/retired/` via `bcb bot retire <name> --repo .` (and automatically on `bcb sprint complete|abort --auto-stage`).
 - **Live Cloud Intelligence (`$0.00/mo` offline baseline):** Resolves `BCB_GEMINI_API_KEY` with fallback to `GEMINI_API_KEY`, uses `POST /v1beta/decisions` (`0` output tokens) + 768-dim vector memory with SQLite `?mode=ro` reads, out-of-lock embedding computation, 3-error circuit breaker, and **⚙ Settings → 3. Smart Features → Test Connection** / **Index Memory**.
+
+## Proactive Concurrent Antigravity-Native Squads (`v1.10.0`)
+
+- **1-Command Proactive Wave Orchestrator (`bcb orchestrate`):**
+  - Run `bcb orchestrate "<goal>" --repo . --activate --auto-stage [--spawn-ephemeral] [--bot-owns "<bot>=<glob>"] [--no-contract-freeze] --render-workflow <path.py> --json` to run Smart Routing, Project Memory, strict skill-gap assessment (`min_score=0.75`), automatic disjoint file-ownership partitioning (protecting pre-existing tests per G4; explicit `--bot-owns` scopes Wave 1 strictly to the named bots), sprint + worktree provisioning, and immediate concurrent Wave 1 fanout in a single command. Multi-builder workflows automatically prepend a fast read-only **Wave 0.5 Interface Contract Freeze** so parallel builders share locked signatures and single-source-of-truth rules (`--no-contract-freeze` to opt out).
+- **Anti-Linear Concurrent Dispatch Rule:**
+  - When Wave 1 (`BUILD`, `AUDIT`, or `RESEARCH`) or Wave 2 (`AUDIT`) contains `2+` bots, **NEVER** execute them serially in one chat turn. Launch the rendered workflow via Antigravity `run_workflow(ScriptPath=...)` (`parallel(items, fn)` across all bots in the wave) OR dispatch every `parallel_subagent_calls[]` entry simultaneously in one turn via `invoke_subagent` (pinned to each bot's resolved 3-tier model).
+- **Hardened Machine Contracts:**
+  - `bcb review --list|--show|--apply|--draft-pr|--revise|--dismiss --json` emits uniform `{"ok": true|false, ...}` envelopes while keeping legacy non-`--json` output backward-compatible.
+  - `bcb skills list --match` and `bcb sprint fanout` strip stop words, enforce `min_score >= 0.75`, and surface explicit `skill_gap` / `filtered_low_confidence` signals instead of injecting noisy weak skills.
+  - `bcb decide --kind route --phase <PHASE> --department <DEPT>` and `bcb sprint fanout` keep `decision_advice` strictly phase-coherent (`phase_coherent: true`), and mid-sprint `bcb stage` preserves `active_task_id` when `--task-id` is omitted.

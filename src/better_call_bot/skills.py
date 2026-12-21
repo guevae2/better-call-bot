@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,61 @@ from better_call_bot.linter import normalize_line_breaks, redact_secrets
 
 SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+DEFAULT_MIN_SKILL_SCORE: float = 0.75
+_SKILL_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "your",
+        "have",
+        "will",
+        "are",
+        "was",
+        "use",
+        "using",
+        "run",
+        "make",
+        "can",
+        "not",
+        "all",
+        "any",
+        "one",
+        "two",
+        "our",
+        "its",
+        "how",
+        "what",
+        "when",
+        "where",
+        "why",
+        "who",
+        "via",
+        "per",
+        "new",
+        "add",
+        "update",
+        "change",
+        "file",
+        "files",
+        "code",
+        "app",
+        "user",
+        "help",
+        "should",
+        "work",
+        "task",
+        "repo",
+        "project",
+    }
+)
 MAX_SKILL_SCAN_COUNT = 200
+MAX_SKILL_QUERY_CHARS = 1024
 MAX_SKILL_FRONTMATTER_BYTES = 4096
 MAX_SKILL_BODY_BYTES = 32768
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -212,21 +267,29 @@ def _tokenize_text(text: str) -> set[str]:
     return set(_QUERY_TOKEN_RE.findall(str(text or "").lower()))
 
 
-def match_skills(
-    repo_root: str | Path,
-    query: str,
-    *,
-    top_k: int = 5,
-    user_skill_roots: Sequence[str | Path] | None = None,
-) -> list[SkillMetadata]:
-    """Rank discovered skills against `query` using name + description tokens without loading bodies."""
-    k = max(1, min(50, int(top_k)))
-    all_skills = discover_skills(repo_root, user_skill_roots=user_skill_roots)
-    q_clean = str(query or "").strip().lower()
-    if not q_clean:
-        return all_skills[:k]
+def _validate_min_score(min_score: object) -> float:
+    if isinstance(min_score, bool):
+        raise SkillError("min_score must be a finite non-negative number.")
+    try:
+        val = float(min_score)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise SkillError("min_score must be a finite non-negative number.") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise SkillError(f"min_score must be a finite non-negative number, got '{min_score}'.")
+    return val
 
-    q_tokens = _tokenize_text(q_clean)
+
+def _meaningful_query_tokens(query: str) -> set[str]:
+    raw_tokens = _tokenize_text(query)
+    return raw_tokens - _SKILL_STOP_WORDS
+
+
+def _score_skills_against_query(
+    all_skills: Sequence[SkillMetadata],
+    query: str,
+) -> list[SkillMetadata]:
+    q_clean = str(query or "")[:MAX_SKILL_QUERY_CHARS].strip().lower()
+    q_tokens = _meaningful_query_tokens(q_clean)
     scored: list[SkillMetadata] = []
     for meta in all_skills:
         score = 0.0
@@ -234,9 +297,9 @@ def match_skills(
         lower_desc = meta.description.lower()
         if lower_name == q_clean:
             score += 10.0
-        elif q_clean in lower_name:
+        elif q_tokens and q_clean in lower_name:
             score += 5.0
-        elif q_clean in lower_desc:
+        elif q_tokens and q_clean in lower_desc:
             score += 2.5
 
         if q_tokens:
@@ -261,7 +324,82 @@ def match_skills(
                 )
             )
     scored.sort(key=lambda s: (-s.matched_score, 0 if s.scope == "repo" else 1, s.name))
-    return scored[:k]
+    return scored
+
+
+def match_skills(
+    repo_root: str | Path,
+    query: str,
+    *,
+    top_k: int = 5,
+    min_score: float = DEFAULT_MIN_SKILL_SCORE,
+    user_skill_roots: Sequence[str | Path] | None = None,
+) -> list[SkillMetadata]:
+    """Rank discovered skills against `query` using meaningful tokens and a strict `min_score` relevance floor."""
+    k = max(1, min(50, int(top_k)))
+    threshold = _validate_min_score(min_score)
+    all_skills = discover_skills(repo_root, user_skill_roots=user_skill_roots)
+    q_clean = str(query or "")[:MAX_SKILL_QUERY_CHARS].strip().lower()
+    if not q_clean:
+        return all_skills[:k]
+
+    scored = _score_skills_against_query(all_skills, q_clean)
+    accepted = [s for s in scored if s.matched_score >= threshold]
+    return accepted[:k]
+
+
+def assess_skill_coverage(
+    repo_root: str | Path,
+    query: str,
+    *,
+    top_k: int = 5,
+    min_score: float = DEFAULT_MIN_SKILL_SCORE,
+    user_skill_roots: Sequence[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Match skills strictly above `min_score` and surface an explicit `skill_gap` signal when none qualify."""
+    k = max(1, min(50, int(top_k)))
+    threshold = _validate_min_score(min_score)
+    q_bounded = str(query or "")[:MAX_SKILL_QUERY_CHARS]
+    q_clean = q_bounded.strip()
+    all_skills = discover_skills(repo_root, user_skill_roots=user_skill_roots)
+    if not q_clean:
+        items = [s.to_dict() for s in all_skills[:k]]
+        return {
+            "query": "",
+            "min_score": round(threshold, 4),
+            "matched_skills": items,
+            "matched_count": len(items),
+            "filtered_low_confidence": 0,
+            "skill_gap": False,
+            "skill_gap_reason": None,
+        }
+
+    scored = _score_skills_against_query(all_skills, q_clean)
+    accepted = [s for s in scored if s.matched_score >= threshold]
+    dropped = len(scored) - len(accepted)
+    top_items = [s.to_dict() for s in accepted[:k]]
+    has_gap = len(top_items) == 0
+    gap_reason = None
+    if has_gap:
+        if threshold == 0.0:
+            gap_reason = (
+                "No installed skill matched any meaningful token (> 0.00) for this goal; "
+                "consider spawning an ephemeral domain specialist or adding a repo skill."
+            )
+        else:
+            gap_reason = (
+                f"No installed skill cleared relevance threshold (>= {threshold:.2f}) for this goal; "
+                "consider spawning an ephemeral domain specialist or adding a repo skill."
+            )
+    return {
+        "query": redact_secrets(q_clean)[:240],
+        "min_score": round(threshold, 4),
+        "matched_skills": top_items,
+        "matched_count": len(top_items),
+        "filtered_low_confidence": dropped,
+        "skill_gap": has_gap,
+        "skill_gap_reason": gap_reason,
+    }
 
 
 def read_skill_body(

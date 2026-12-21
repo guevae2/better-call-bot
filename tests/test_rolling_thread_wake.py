@@ -1413,24 +1413,24 @@ def test_sidecar_render_and_inspection_thread_mode_validation(
 # --- FR-P6-08: 1.2.0 Release Parity, Bundle Cap, MCP 7-Tool Lock, Docs Lint ---
 
 def test_p6_v1_2_0_release_parity_and_mcp_lock_and_docs(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.9.0"
+    assert __version__ == "1.10.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.9.0"
+    assert pyproject["project"]["version"] == "1.10.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.9.0"
+    assert plugin_json["version"] == "1.10.0"
 
     ui_pkg = json.loads((REPO_ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.9.0"
+    assert ui_pkg["version"] == "1.10.0"
     ui_lock = json.loads((REPO_ROOT / "ui" / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.9.0"
+    assert ui_lock["version"] == "1.10.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.9.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.10.0"
 
     assert STATIC_DASHBOARD.is_file()
     assert len(STATIC_DASHBOARD.read_bytes()) <= 512_000

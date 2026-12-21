@@ -2290,7 +2290,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 export async function startDashboard(root: HTMLElement, testOverrides?: { app?: App }): Promise<void> {
-  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.9.0" }, {}, { autoResize: true });
+  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.10.0" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;

@@ -552,6 +552,7 @@ def record_bot_stage(
     active_task_id: str | None = None,
     active_sprint_id: Any = _UNSET,
     stage_note: str | None = None,
+    preserve_task_id: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically record bot lifecycle `stage`, `stage_updated_at`, `active_task_id`, `stage_note`, and `stage_log`."""
@@ -606,15 +607,37 @@ def record_bot_stage(
         entry.setdefault("status", "idle")
         entry.setdefault("runs_today", 0)
         entry.setdefault("last_run_at", None)
+        prev_stage = str(entry.get("stage") or "").strip().lower()
         entry["stage"] = stage
         if stage == "stuck":
             entry["status"] = "STUCK"
         entry["stage_updated_at"] = iso_now
-        entry["active_task_id"] = clean_task_id if stage != "idle" else None
         if stage == "idle":
+            entry["active_task_id"] = None
             entry["active_sprint_id"] = None
-        elif active_sprint_id is not _UNSET:
-            entry["active_sprint_id"] = active_sprint_id
+        else:
+            if clean_task_id is not None:
+                entry["active_task_id"] = clean_task_id
+                if active_sprint_id is _UNSET and prev_stage not in ACTIVE_BOT_STAGES:
+                    cur_sid = entry.get("active_sprint_id")
+                    if isinstance(cur_sid, str) and cur_sid != clean_task_id:
+                        entry["active_sprint_id"] = None
+            elif preserve_task_id and prev_stage in ACTIVE_BOT_STAGES:
+                raw_prev_tid = entry.get("active_task_id")
+                if isinstance(raw_prev_tid, str) and not any(
+                    ch in raw_prev_tid for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
+                ):
+                    san_tid = redact_secrets(raw_prev_tid.strip())[:128] or None
+                else:
+                    san_tid = None
+                entry["active_task_id"] = san_tid
+            else:
+                entry["active_task_id"] = None
+                if active_sprint_id is _UNSET and prev_stage not in ACTIVE_BOT_STAGES:
+                    entry["active_sprint_id"] = None
+            if active_sprint_id is not _UNSET:
+                entry["active_sprint_id"] = active_sprint_id
+        effective_task_id = entry.get("active_task_id") if isinstance(entry.get("active_task_id"), str) else clean_task_id
         if stage_note is not None:
             entry["stage_note"] = clean_note
         elif stage == "idle":
@@ -624,7 +647,7 @@ def record_bot_stage(
             ts=iso_now,
             stage=stage,
             note=clean_note if stage_note is not None else None,
-            task_id=clean_task_id,
+            task_id=effective_task_id if stage != "idle" else None,
         )
         bots[cleaned_key] = entry
         state["version"] = 1

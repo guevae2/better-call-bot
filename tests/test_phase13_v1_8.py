@@ -505,11 +505,11 @@ def test_p13_cross_project_memory_redaction_vector_and_lexical_fallback(tmp_path
 
 def test_p13_version_parity_bundle_cap_mcp_lock_and_skill_policy(tmp_path: Path) -> None:
     """FR-P13-13: 1.8.1 parity across all manifests, <= 480 KiB bundle, 7 MCP tools, 5 ui_state keys, clean SKILL.md."""
-    assert __version__ == "1.9.0"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.9.0"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.9.0"
+    assert __version__ == "1.10.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.10.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.10.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.10.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.10.0"
 
     assert STATIC_DASHBOARD.is_file()
     assert len(STATIC_DASHBOARD.read_bytes()) <= 491_520

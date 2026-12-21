@@ -70,7 +70,7 @@ def _write_bot_manifest(
         f"department: {department}",
         f"mode: {mode}",
         f"enabled: {'true' if enabled else 'false'}",
-        'version: "1.9.0"',
+        'version: "1.10.0"',
         "model_tier: tier_2_balanced",
     ]
     if model_name is not None:
@@ -121,7 +121,7 @@ def test_p14_ui_labels_office_geometry_and_mcp_invariants(tmp_path: Path) -> Non
     raw_html = STATIC_DASHBOARD.read_bytes()
     assert len(raw_html) <= 491_520
     html_txt = raw_html.decode("utf-8")
-    for marker in ("For Review", "Bots-Profile", "Bot Desks", "Desk 1", "Better Call Bot Guide", "Priority Order:", "1.9.0"):
+    for marker in ("For Review", "Bots-Profile", "Bot Desks", "Desk 1", "Better Call Bot Guide", "Priority Order:", "1.10.0"):
         assert marker in html_txt
     for legacy in ("\"Morning Review\"", "\"Waiting Couch\"", "\"Workspace Settings\"", "\"Open in Fleet\"", "\"Bot Fleet\""):
         assert legacy not in html_txt
@@ -500,9 +500,9 @@ def test_p14_security_linter_stop_policy_sprint_and_docs_compliance(tmp_path: Pa
     assert bash_chk.returncode == 0, bash_chk.stderr
 
     # SKILL.md lint + version 1.9.0 parity
-    assert __version__ == "1.9.0"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.9.0"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.9.0"
+    assert __version__ == "1.10.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.10.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.10.0"
     for sk in (REPO_ROOT / "skills" / "bcb" / "SKILL.md", REPO_ROOT / "skills" / "better-call-bot" / "SKILL.md"):
         txt = sk.read_text(encoding="utf-8")
         validate_markdown_note(txt, check_banned_prose=True, field_name=sk.name)

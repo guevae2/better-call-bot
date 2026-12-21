@@ -450,6 +450,58 @@ def _parse_decisions_answers(
     return {"passed": bool(passed), "visual_issues": issues}
 
 
+_PHASE_TO_DEPARTMENT: dict[str, str] = {
+    "INIT": "command",
+    "PLAN": "command",
+    "RESEARCH": "research",
+    "VALIDATE": "audit",
+    "BUILD": "build",
+    "AUDIT": "audit",
+    "TEST": "audit",
+    "SUBMIT": "build",
+}
+
+
+def _normalize_valid_phase(raw_phase: str | None) -> str | None:
+    if not isinstance(raw_phase, str):
+        return None
+    cand = raw_phase.strip().upper()
+    return cand if cand in _PHASE_TO_DEPARTMENT else None
+
+
+def _apply_phase_coherence(
+    decision: dict[str, Any],
+    *,
+    current_phase: str | None = None,
+    target_department: str | None = None,
+    available_bots: list[str] | None = None,
+) -> dict[str, Any]:
+    """Ensure route advice never contradicts an explicitly active sprint phase or target department."""
+    clean_phase = _normalize_valid_phase(current_phase)
+    clean_target = str(target_department or "").strip().lower() or None
+    if clean_target not in VALID_DEPARTMENT_SET:
+        clean_target = None
+    phase_dept = _PHASE_TO_DEPARTMENT.get(clean_phase or "")
+    scoped_dept = clean_target or phase_dept
+    if not scoped_dept:
+        return decision
+
+    out = dict(decision)
+    raw_dept = str(out.get("department") or "").strip().lower()
+    if raw_dept and raw_dept != scoped_dept:
+        out["goal_department_hint"] = raw_dept
+    out["department"] = scoped_dept
+    out["phase_coherent"] = (phase_dept is None) or (scoped_dept == phase_dept)
+    if clean_phase:
+        out["active_phase"] = clean_phase
+    out["squad"] = _default_squad_for_department(scoped_dept, available_bots)
+    if raw_dept != scoped_dept:
+        out["parallel_recommended"] = bool(scoped_dept in ("research", "audit") or len(out["squad"]) > 1)
+    if scoped_dept != "build":
+        out["suggest_specialist"] = None
+    return out
+
+
 def decide_action(
     *,
     kind: str,
@@ -458,6 +510,8 @@ def decide_action(
     available_bots: list[str] | None = None,
     proposals: list[dict[str, Any]] | None = None,
     screenshot_path: str | Path | None = None,
+    current_phase: str | None = None,
+    target_department: str | None = None,
     http_post_fn: Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run opt-in `gemini-decision-1` (`POST /v1beta/decisions`) with fail-open deterministic fallback."""
@@ -467,7 +521,12 @@ def decide_action(
 
     def _fallback(reason: str) -> dict[str, Any]:
         if clean_kind == "route":
-            dec: Any = _local_route_heuristic(prompt, available_bots)
+            dec: Any = _apply_phase_coherence(
+                _local_route_heuristic(prompt, available_bots),
+                current_phase=current_phase,
+                target_department=target_department,
+                available_bots=available_bots,
+            )
         elif clean_kind == "rank":
             dec = {"ranking": _local_rank_proposals(proposals or [])}
         else:
@@ -506,9 +565,17 @@ def decide_action(
 
     compact_props: list[dict[str, Any]] = []
     if clean_kind == "route":
+        phase_lines: list[str] = []
+        safe_phase = _normalize_valid_phase(current_phase)
+        if safe_phase is not None:
+            phase_lines.append(f"Active sprint phase: {safe_phase}")
+        if target_department and str(target_department).strip().lower() in VALID_DEPARTMENT_SET:
+            phase_lines.append(f"Target department: {str(target_department).strip().lower()}")
+        phase_prefix = ("\n".join(phase_lines) + "\n") if phase_lines else ""
         payload: dict[str, Any] = {
             "model": safe_model,
             "input": (
+                f"{phase_prefix}"
                 f"Available enabled bots: {json.dumps(available_bots or [])}\n"
                 f"Task / Prompt: {safe_prompt}"
             ),
@@ -630,6 +697,13 @@ def decide_action(
         )
         if validated is None:
             return _fallback("invalid_response_schema")
+        if clean_kind == "route":
+            validated = _apply_phase_coherence(
+                validated,
+                current_phase=current_phase,
+                target_department=target_department,
+                available_bots=available_bots,
+            )
         usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
         return {
             "ok": True,
