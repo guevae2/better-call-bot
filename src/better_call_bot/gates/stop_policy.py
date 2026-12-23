@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 
 from better_call_bot.gates.dispatch import is_bot_originated_event
-from better_call_bot.linter import redact_secrets
+from better_call_bot.linter import redact_and_clip, redact_secrets
 from better_call_bot.spec import BotSpec, ResourceLimits
 from better_call_bot.storage.locking import update_json_locked
 
@@ -400,7 +400,7 @@ def record_ledger_run(
             # Never clear STUCK, consume daily run quota, or starve cooldown on a guard skip.
             final_status = "STUCK" if prev_stuck else status
             final_failure_sig = (
-                redact_secrets(" ".join(str(prev_sig).splitlines()).strip())[:128]
+                redact_and_clip(" ".join(str(prev_sig).splitlines()).strip(), 128)
                 if prev_sig is not None and str(prev_sig).strip()
                 else None
             )
@@ -412,7 +412,7 @@ def record_ledger_run(
                 final_status = "STUCK"
             raw_sig_out = failure_sig if failure_sig is not None else prev_sig
             final_failure_sig = (
-                redact_secrets(" ".join(str(raw_sig_out).splitlines()).strip())[:128]
+                redact_and_clip(" ".join(str(raw_sig_out).splitlines()).strip(), 128)
                 if raw_sig_out is not None and str(raw_sig_out).strip()
                 else None
             )
@@ -446,17 +446,16 @@ def record_ledger_run(
             "tokens_window": pruned_window,
         }
         if isinstance(prev.get("blocked_reason"), str) and prev["blocked_reason"].strip() and final_status == "STUCK":
-            next_entry["blocked_reason"] = redact_secrets(" ".join(prev["blocked_reason"].splitlines()).strip())[:140]
+            next_entry["blocked_reason"] = redact_and_clip(" ".join(prev["blocked_reason"].splitlines()).strip(), 140)
         for stage_key in ("stage", "stage_updated_at"):
             if stage_key in prev:
                 next_entry[stage_key] = prev[stage_key]
         if isinstance(prev.get("active_task_id"), str) and prev["active_task_id"].strip():
-            next_entry["active_task_id"] = redact_secrets(" ".join(prev["active_task_id"].splitlines()).strip())[:128]
+            next_entry["active_task_id"] = redact_and_clip(" ".join(prev["active_task_id"].splitlines()).strip(), 128)
         elif "active_task_id" in prev:
             next_entry["active_task_id"] = None
         if isinstance(prev.get("stage_note"), str) and prev["stage_note"].strip():
-            red_sn = redact_secrets(" ".join(prev["stage_note"].splitlines()).strip())
-            next_entry["stage_note"] = (red_sn[:137].rstrip() + "...") if len(red_sn) > 140 else red_sn
+            next_entry["stage_note"] = redact_and_clip(" ".join(prev["stage_note"].splitlines()).strip(), 140, ellipsis="...")
         elif "stage_note" in prev:
             next_entry["stage_note"] = None
         if "stage_log" in prev:
@@ -493,7 +492,7 @@ def sanitize_stage_log(raw_log: Any) -> list[dict[str, Any]]:
         stage_val = item.get("stage")
         if not isinstance(ts_val, str) or not ts_val.strip():
             continue
-        ts_clean = redact_secrets(" ".join(ts_val.replace("\x00", "").splitlines()).strip())[:40]
+        ts_clean = redact_and_clip(" ".join(ts_val.replace("\x00", "").splitlines()).strip(), 40)
         if not ts_clean:
             continue
         if not isinstance(stage_val, str) or stage_val not in VALID_BOT_STAGES:
@@ -502,14 +501,12 @@ def sanitize_stage_log(raw_log: Any) -> list[dict[str, Any]]:
         note_clean: str | None = None
         if isinstance(raw_note, str) and raw_note.strip():
             single = " ".join(raw_note.replace("\x00", "").splitlines()).strip()
-            redacted = redact_secrets(single)
-            note_clean = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else redacted
+            note_clean = redact_and_clip(single, 140, ellipsis="...")
         raw_tid = item.get("task_id")
         tid_clean: str | None = None
         if isinstance(raw_tid, str) and raw_tid.strip():
             single_tid = " ".join(raw_tid.replace("\x00", "").splitlines()).strip()
-            red_tid = redact_secrets(single_tid)
-            tid_clean = red_tid[:128] if red_tid else None
+            tid_clean = redact_and_clip(single_tid, 128) or None
         cleaned.append(
             {
                 "ts": ts_clean,
@@ -533,13 +530,11 @@ def _append_stage_log_entry(
     note_clean: str | None = None
     if isinstance(note, str) and note.strip():
         single = " ".join(note.splitlines()).strip()
-        redacted = redact_secrets(single)
-        note_clean = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else redacted
+        note_clean = redact_and_clip(single, 140, ellipsis="...")
     tid_clean: str | None = None
     if isinstance(task_id, str) and task_id.strip():
         single_tid = " ".join(task_id.splitlines()).strip()
-        red_tid = redact_secrets(single_tid)
-        tid_clean = red_tid[:128] if red_tid else None
+        tid_clean = redact_and_clip(single_tid, 128) or None
     if log_list and log_list[-1].get("stage") == stage and (
         log_list[-1].get("note") == note_clean or stage == "stuck"
     ):
@@ -595,8 +590,7 @@ def record_bot_stage(
             ch in active_task_id for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
         ):
             raise ValueError("active_task_id must be a single-line string or None.")
-        tid_text = redact_secrets(active_task_id.strip())
-        clean_task_id = tid_text[:128] if tid_text else None
+        clean_task_id = redact_and_clip(active_task_id.strip(), 128) or None
 
     clean_note: str | None = None
     if stage_note is not None:
@@ -604,9 +598,7 @@ def record_bot_stage(
             ch in stage_note for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
         ):
             raise ValueError("stage_note must be a single-line string or None.")
-        note_text = redact_secrets(stage_note.strip())
-        if len(note_text) > 140:
-            note_text = note_text[:137].rstrip() + "..."
+        note_text = redact_and_clip(stage_note.strip(), 140, ellipsis="...")
         clean_note = note_text or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -638,11 +630,10 @@ def record_bot_stage(
         if stage == "stuck":
             entry["status"] = "STUCK"
             if failure_sig is not None:
-                clean_sig = redact_secrets(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip())[:128]
+                clean_sig = redact_and_clip(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip(), 128)
                 entry["last_failure_sig"] = clean_sig or None
             if blocked_reason is not None:
-                clean_br = redact_secrets(" ".join(str(blocked_reason).replace("\x00", "").splitlines()).strip())
-                entry["blocked_reason"] = (clean_br[:137].rstrip() + "...") if len(clean_br) > 140 else (clean_br or None)
+                entry["blocked_reason"] = redact_and_clip(" ".join(str(blocked_reason).replace("\x00", "").splitlines()).strip(), 140, ellipsis="...") or None
             elif clean_note is not None:
                 entry["blocked_reason"] = clean_note
         if rescue_attempted is not None:
@@ -665,7 +656,7 @@ def record_bot_stage(
                 if isinstance(raw_prev_tid, str) and not any(
                     ch in raw_prev_tid for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")
                 ):
-                    san_tid = redact_secrets(raw_prev_tid.strip())[:128] or None
+                    san_tid = redact_and_clip(raw_prev_tid.strip(), 128) or None
                 else:
                     san_tid = None
                 entry["active_task_id"] = san_tid
@@ -721,16 +712,14 @@ def transition_bot_stage_if_ready(
         if not isinstance(stage_note, str) or "\x00" in stage_note:
             raise ValueError("stage_note must be a printable string without NUL bytes.")
         single = " ".join(stage_note.splitlines()).strip()
-        redacted = redact_secrets(single)
-        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+        log_note = redact_and_clip(single, 140, ellipsis="...") or None
 
     clean_task_id: str | None = None
     if active_task_id is not None:
         if not isinstance(active_task_id, str) or "\x00" in active_task_id:
             raise ValueError("active_task_id must be a printable string without NUL bytes.")
         single_tid = " ".join(active_task_id.splitlines()).strip()
-        red_tid = redact_secrets(single_tid)
-        clean_task_id = red_tid[:128] if red_tid else None
+        clean_task_id = redact_and_clip(single_tid, 128) or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
     box = {"changed": False}
@@ -791,16 +780,14 @@ def transition_bot_stage_if_active(
         if not isinstance(stage_note, str) or "\x00" in stage_note:
             raise ValueError("stage_note must be a printable string without NUL bytes.")
         single = " ".join(stage_note.splitlines()).strip()
-        redacted = redact_secrets(single)
-        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+        log_note = redact_and_clip(single, 140, ellipsis="...") or None
 
     clean_task_id: str | None = None
     if active_task_id is not None:
         if not isinstance(active_task_id, str) or "\x00" in active_task_id:
             raise ValueError("active_task_id must be a printable string without NUL bytes.")
         single_tid = " ".join(active_task_id.splitlines()).strip()
-        red_tid = redact_secrets(single_tid)
-        clean_task_id = red_tid[:128] if red_tid else None
+        clean_task_id = redact_and_clip(single_tid, 128) or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
     box = {"changed": False}
@@ -866,16 +853,14 @@ def record_bot_stage_if_not_stuck(
         if not isinstance(stage_note, str) or "\x00" in stage_note:
             raise ValueError("stage_note must be a printable string without NUL bytes.")
         single = " ".join(stage_note.splitlines()).strip()
-        redacted = redact_secrets(single)
-        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+        log_note = redact_and_clip(single, 140, ellipsis="...") or None
 
     clean_task_id: str | None = None
     if active_task_id is not None:
         if not isinstance(active_task_id, str) or "\x00" in active_task_id:
             raise ValueError("active_task_id must be a printable string without NUL bytes.")
         single_tid = " ".join(active_task_id.splitlines()).strip()
-        red_tid = redact_secrets(single_tid)
-        clean_task_id = red_tid[:128] if red_tid else None
+        clean_task_id = redact_and_clip(single_tid, 128) or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
     box = {"changed": False}
@@ -947,8 +932,7 @@ def settle_bot_to_idle_if_not_stuck(
         if not isinstance(stage_note, str) or "\x00" in stage_note:
             raise ValueError("stage_note must be a printable string without NUL bytes.")
         single = " ".join(stage_note.splitlines()).strip()
-        redacted = redact_secrets(single)
-        log_note = (redacted[:137].rstrip() + "...") if len(redacted) > 140 else (redacted or None)
+        log_note = redact_and_clip(single, 140, ellipsis="...") or None
 
     iso_now = _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
     box = {"changed": False}
@@ -1064,11 +1048,9 @@ def mark_bot_stuck(
 ) -> dict[str, Any]:
     """Atomically mark a bot `STUCK` with redacted `blocked_reason`, `last_failure_sig`, and `rescue_attempted`."""
     single_reason = " ".join(str(blocked_reason or "Bot marked STUCK").replace("\x00", "").splitlines()).strip()
-    redacted_reason = redact_secrets(single_reason) or "Bot marked STUCK"
-    if len(redacted_reason) > 140:
-        redacted_reason = redacted_reason[:137].rstrip() + "..."
+    redacted_reason = redact_and_clip(single_reason, 140, ellipsis="...") or "Bot marked STUCK"
     clean_sig = (
-        redact_secrets(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip())[:128]
+        redact_and_clip(" ".join(str(failure_sig).replace("\x00", "").splitlines()).strip(), 128)
         if failure_sig is not None
         else None
     )

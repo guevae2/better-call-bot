@@ -141,6 +141,9 @@ def test_p14_intelligence_ui_toggles_env_detection_and_contracts(
         "test_command",
         "lint_command",
         "model_tier_map",
+        "handoff_mode",
+        "max_diff_loc_per_submit",
+        "max_changed_files_per_submit",
     }
     assert state_off["intelligence_config"]["decision_enabled"] is False
     assert state_off["intelligence_config"]["visual_qa_enabled"] is False
@@ -207,16 +210,16 @@ def test_p14_version_1_8_1_parity_bundle_mcp_lock_and_skills(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Exact 1.9.0 parity, <= 480 KiB UI bundle, 7 MCP tools, 5 ui_state keys, and clean SKILL.md prose."""
-    assert __version__ == "1.11.0"
-    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.11.0"
-    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.11.0"
-    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.11.0"
-    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.11.0"
+    assert __version__ == "1.12.0"
+    assert tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"] == "1.12.0"
+    assert json.loads((PLUGIN_DIR / "plugin.json").read_text())["version"] == "1.12.0"
+    assert json.loads((UI_DIR / "package.json").read_text())["version"] == "1.12.0"
+    assert json.loads((UI_DIR / "package-lock.json").read_text())["version"] == "1.12.0"
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.11.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.12.0"
 
     assert STATIC_DASHBOARD.is_file()
     assert len(STATIC_DASHBOARD.read_bytes()) <= 491_520

@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse, urlunparse
 
 from better_call_bot.action_gate import ActionVerdict, verify_verdict_alignment
-from better_call_bot.linter import redact_secrets
+from better_call_bot.linter import redact_and_clip, redact_secrets
 from better_call_bot.spec import (
     BotSpec,
     BotSpecError,
@@ -287,7 +287,7 @@ def _sanitize_redirect_location(location: str | None) -> str:
     cleaned = " ".join(location.splitlines()).strip()
     parsed = urlparse(cleaned)
     safe = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else parsed.path or cleaned
-    return redact_secrets(safe)[:160]
+    return redact_and_clip(safe, 160)
 
 
 def _default_http_post_pinned(

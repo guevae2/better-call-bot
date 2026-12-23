@@ -626,24 +626,24 @@ def test_ui_node_unit_suite_passes() -> None:
 
 
 def test_v1_3_0_cross_file_version_parity(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.11.0"
+    assert __version__ == "1.12.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.11.0"
+    assert pyproject["project"]["version"] == "1.12.0"
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.11.0"
+    assert plugin_json["version"] == "1.12.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.11.0"
+    assert ui_pkg["version"] == "1.12.0"
 
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.11.0"
+    assert ui_lock["version"] == "1.12.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.11.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.12.0"
 
 
 def test_workshop_theme_ui_state_persistence_validation_and_html_markers(

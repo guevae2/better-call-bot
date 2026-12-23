@@ -64,7 +64,7 @@ def _create_bot(repo: Path, name: str, *, department: str, goal: str = "Help rep
 
 
 def test_version_is_1_10_0() -> None:
-    assert __version__ == "1.11.0"
+    assert __version__ == "1.12.0"
 
 
 def test_review_cli_json_envelope_and_backward_compat(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

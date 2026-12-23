@@ -12,7 +12,7 @@ import stat
 from typing import Any
 import yaml
 
-from better_call_bot.linter import normalize_line_breaks, redact_secrets
+from better_call_bot.linter import normalize_line_breaks, redact_and_clip, redact_secrets
 
 SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
@@ -145,10 +145,7 @@ def _read_bounded_no_follow(path: Path, *, max_bytes: int, exact_cap: bool) -> b
 def _clean_single_line(raw: Any, *, max_len: int) -> str:
     text = normalize_line_breaks(str(raw or ""))
     single = " ".join(text.replace("\x00", "").splitlines()).strip()
-    redacted = redact_secrets(single)
-    if len(redacted) > max_len:
-        return redacted[: max_len - 3].rstrip() + "..."
-    return redacted
+    return redact_and_clip(single, max_len, ellipsis="...")
 
 
 def _parse_frontmatter_metadata(raw_head: bytes, skill_dir_name: str, skill_file: Path) -> tuple[str, str] | None:
@@ -359,8 +356,8 @@ def assess_skill_coverage(
     """Match skills strictly above `min_score` and surface an explicit `skill_gap` signal when none qualify."""
     k = max(1, min(50, int(top_k)))
     threshold = _validate_min_score(min_score)
-    q_bounded = str(query or "")[:MAX_SKILL_QUERY_CHARS]
-    q_clean = q_bounded.strip()
+    q_redacted = redact_and_clip(str(query or ""), MAX_SKILL_QUERY_CHARS)
+    q_clean = q_redacted.strip()
     all_skills = discover_skills(repo_root, user_skill_roots=user_skill_roots)
     if not q_clean:
         items = [s.to_dict() for s in all_skills[:k]]
@@ -392,7 +389,7 @@ def assess_skill_coverage(
                 "consider spawning an ephemeral domain specialist or adding a repo skill."
             )
     return {
-        "query": redact_secrets(q_clean)[:240],
+        "query": redact_and_clip(q_clean, 240),
         "min_score": round(threshold, 4),
         "matched_skills": top_items,
         "matched_count": len(top_items),

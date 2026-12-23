@@ -16,7 +16,7 @@ import tempfile
 import time
 import tomllib
 
-from better_call_bot.linter import LintError, redact_secrets, validate_artifact
+from better_call_bot.linter import LintError, redact_and_clip, redact_and_tail_clip, redact_secrets, validate_artifact
 from better_call_bot.storage.locking import noninteractive_env, run_noninteractive_subprocess
 
 _PYTEST_SUMMARY_LINE_RE = re.compile(
@@ -1144,7 +1144,7 @@ def run_oracle(
             failed_step=failed_step or "test_immutability",
             primary_test_id="suite",
             error_class=error_class or "TestImmutabilityViolation",
-            stderr_excerpt=redact_secrets(f"G4 test immutability violation: {', '.join(mutated_tests)}")[:2000],
+            stderr_excerpt=redact_and_clip(f"G4 test immutability violation: {', '.join(mutated_tests)}", 2000),
         )
 
     if lint_command:
@@ -1167,7 +1167,7 @@ def run_oracle(
                 failed_step = failed_step or "lint_command"
                 error_class = error_class or "LintCommandFailed"
                 reasons.append(f"lint_command_exit_{lint_proc.returncode}")
-                stderr_excerpt = redact_secrets((lint_proc.stderr or lint_proc.stdout)[-2000:])
+                stderr_excerpt = redact_and_tail_clip(lint_proc.stderr or lint_proc.stdout, 2000)
         except subprocess.TimeoutExpired:
             lint_clean = False
             failed_step = failed_step or "lint_command"
@@ -1178,7 +1178,7 @@ def run_oracle(
             failed_step = failed_step or "lint_command"
             error_class = error_class or type(exc).__name__
             reasons.append(redact_secrets(f"lint_command_os_error:{exc}"))
-            stderr_excerpt = redact_secrets(str(exc)[-2000:])
+            stderr_excerpt = redact_and_tail_clip(str(exc), 2000)
 
     passed_count = 0
     failed_count = 0
@@ -1213,13 +1213,13 @@ def run_oracle(
                 primary_test_id = parsed_test_id or "suite"
                 error_class = error_class or parsed_err_class or f"ExitCode{exit_code}"
                 reasons.append(f"test_command_exit_{exit_code}")
-                stderr_excerpt = redact_secrets(f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:])
+                stderr_excerpt = redact_and_tail_clip(f"{test_proc.stderr}\n{test_proc.stdout}".strip(), 2000)
             elif passed_count == 0:
                 failed_step = failed_step or "test_command"
                 primary_test_id = "suite"
                 error_class = error_class or "ZeroTestsPassed"
                 reasons.append("zero_tests_passed")
-                stderr_excerpt = redact_secrets(f"{test_proc.stderr}\n{test_proc.stdout}".strip()[-2000:])
+                stderr_excerpt = redact_and_tail_clip(f"{test_proc.stderr}\n{test_proc.stdout}".strip(), 2000)
         except subprocess.TimeoutExpired:
             exit_code = 124
             failed_step = failed_step or "test_command"
@@ -1233,7 +1233,7 @@ def run_oracle(
             primary_test_id = "suite"
             error_class = error_class or type(exc).__name__
             reasons.append(redact_secrets(f"test_command_os_error:{exc}"))
-            stderr_excerpt = redact_secrets(str(exc)[-2000:])
+            stderr_excerpt = redact_and_tail_clip(str(exc), 2000)
 
     red_to_green_verified = False
     if base_worktree_for_r2g is not None and regression_tests:

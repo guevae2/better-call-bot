@@ -90,6 +90,7 @@ import type {
   HostCapabilityFlags,
   IntelligenceConfigSummary,
   LlmBackend,
+  OrphanSummary,
   PendingConfirmation,
   PreviewActionResponse,
   PreviewActionType,
@@ -126,6 +127,7 @@ interface AppStore {
   intelligenceConfig: IntelligenceConfigSummary | null;
   scheduleStatus: ScheduleStatusSummary | null;
   sprintState: SprintStateSummary | null;
+  orphanSummary: OrphanSummary | null;
   workspaces: WorkspaceEntry[];
   auditEntries: AuditLogEntry[];
   auditLoading: boolean;
@@ -140,7 +142,9 @@ interface AppStore {
   togglingBots: Set<string>;
   noteDrafts: Map<string, string>;
   fullDiffIds: Set<string>;
+  selectedProposalId: string | null;
   fleetDeptFilter: "all" | BotDepartment;
+  collapsedPods: Set<BotDepartment>;
   summonedThreads: Record<string, { conversationId: string; startedAtMs: number }>;
   optimisticBooting: Record<string, OptimisticBootEntry>;
   metricsCollapsed: boolean;
@@ -302,6 +306,8 @@ function formatActionLabel(action: string): string {
       return "Test Connection";
     case "index_memory":
       return "Index Memory";
+    case "clean_orphans":
+      return "Clean Abandoned Sandboxes";
     default:
       return action;
   }
@@ -1601,6 +1607,29 @@ function renderDrawerView(
                   d.default_thinking_effort = nextEff;
                 },
               ),
+              (() => {
+                const handoffSel = sel(
+                  d.handoff_mode,
+                  [
+                    ["full_file", "Full File (Default \u2014 uncut .bcb/runs/)"],
+                    ["balanced", "Balanced (standard inline caps)"],
+                    ["compact", "Compact (tightest inline caps)"],
+                  ],
+                  busy,
+                  (v) => {
+                    d.handoff_mode = (v === "compact" || v === "balanced" ? v : "full_file");
+                    onDraftEdit();
+                  },
+                );
+                handoffSel.dataset.focusKey = "drawer:handoff_mode";
+                handoffSel.setAttribute("aria-label", "Handoff Context Mode");
+                return el(
+                  "div",
+                  { className: "bcb-f bcb-ff" },
+                  el("div", { className: "bcb-fl-row" }, el("span", { className: "bcb-fl" }, "Handoff Context Mode"), ...renderHelpTip("handoff_mode", "Handoff Context Mode", helpCtx)),
+                  handoffSel,
+                );
+              })(),
               el(
                 "button",
                 {
@@ -1677,6 +1706,24 @@ function renderDrawerView(
               ),
               fld("Test Command", inp(d.test_command, busy, (v) => { d.test_command = v; onDraftEdit(); }, "text", mono, "pytest -q"), true, undefined, "test_command", "drawer:Test Command", helpCtx),
               fld("Lint Command", inp(d.lint_command, busy, (v) => { d.lint_command = v; onDraftEdit(); }, "text", mono, "ruff check ."), true, undefined, "lint_command", "drawer:Lint Command", helpCtx),
+              fld(
+                "Max Diff Size per Submit (lines)",
+                inp(d.max_diff_loc_per_submit, busy, (v) => { d.max_diff_loc_per_submit = v; onDraftEdit(); }, "number", "bcb-input", "3000", { min: "50", max: "50000", step: "50" }),
+                false,
+                undefined,
+                "max_diff_loc_per_submit",
+                "drawer:max_diff_loc",
+                helpCtx,
+              ),
+              fld(
+                "Max Changed Files per Submit",
+                inp(d.max_changed_files_per_submit, busy, (v) => { d.max_changed_files_per_submit = v; onDraftEdit(); }, "number", "bcb-input", "50", { min: "1", max: "500", step: "1" }),
+                false,
+                undefined,
+                "max_changed_files_per_submit",
+                "drawer:max_changed_files",
+                helpCtx,
+              ),
             ),
           )
         : null,
@@ -1936,6 +1983,20 @@ function buildDrawerPayload(
       errorDetail: testCommand.length ? "min_oracle_score must be in [0.50, 1.00]." : "Provide at least one token.",
     };
   }
+  const maxLoc = Number(d.max_diff_loc_per_submit.trim());
+  if (!Number.isInteger(maxLoc) || maxLoc < 50 || maxLoc > 50000) {
+    return {
+      errorTitle: "Invalid Max Diff Size",
+      errorDetail: "Max Diff Size per Submit must be an integer between 50 and 50000.",
+    };
+  }
+  const maxFiles = Number(d.max_changed_files_per_submit.trim());
+  if (!Number.isInteger(maxFiles) || maxFiles < 1 || maxFiles > 500) {
+    return {
+      errorTitle: "Invalid Max Changed Files",
+      errorDetail: "Max Changed Files per Submit must be an integer between 1 and 500.",
+    };
+  }
   const modelTierMap: Record<string, string> = {};
   if (d.tier_1_local.trim()) modelTierMap.tier_1_local = d.tier_1_local.trim();
   if (d.tier_2_balanced.trim()) modelTierMap.tier_2_balanced = d.tier_2_balanced.trim();
@@ -1950,6 +2011,13 @@ function buildDrawerPayload(
       test_command: testCommand,
       lint_command: parseCmd(d.lint_command),
       model_tier_map: modelTierMap,
+      handoff: {
+        mode: d.handoff_mode,
+      },
+      watchdog: {
+        max_diff_loc_per_submit: maxLoc,
+        max_changed_files_per_submit: maxFiles,
+      },
       intelligence: {
         decision_enabled: Boolean(d.decision_enabled),
         visual_qa_enabled: Boolean(d.visual_qa_enabled),
@@ -1976,6 +2044,8 @@ function renderFleetGridView(
   repoConfig?: RepoConfigSummary | null,
   expandedBotKeys?: ReadonlySet<string>,
   onToggleDetails?: (botKey: string) => void,
+  collapsedPods?: ReadonlySet<BotDepartment>,
+  onTogglePod?: (dept: BotDepartment) => void,
 ): HTMLElement {
   if (bots.length === 0) {
     const hasConfiguredBots = typeof totalBotCount === "number" && totalBotCount > 0;
@@ -2016,19 +2086,15 @@ function renderFleetGridView(
         : null,
     );
   }
-  return el(
-    "div",
-    { id: "bcb-fleet-grid-wrap", className: "bcb-fleet-grid" },
-    ...bots.map((bot) => {
+  const renderBotCard = (bot: BotFleetItem): HTMLElement => {
       const statusUpper = (bot.status || "idle").toUpperCase();
       const stage = normalizeStage(bot.stage, bot.status);
       const canClearStuck = statusUpper === "STUCK" || stage === "stuck";
       const isStuck = canClearStuck || statusUpper === "ERROR";
       const statusCls = isStuck ? "bcb-badge-danger" : bot.enabled ? "bcb-badge-success" : "bcb-badge-neutral";
+      const dotCls = isStuck ? "bcb-dot-err" : ACTIVE_STAGES.has(stage) ? "bcb-dot-act" : bot.enabled ? "bcb-dot-ok" : "bcb-dot-idle";
       const cardMod = isStuck ? " bcb-fleet-card-stuck" : bot.enabled ? " bcb-fleet-card-active" : "";
       const displayName = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
-      const deptKey = resolveBotDepartment(bot);
-      const deptLabel = DEPARTMENT_LABELS[deptKey] ?? deptKey;
       const modeLabel = formatPlainMode(bot.mode);
       const resolvedCfg = resolveEffectiveBotConfigUi(bot, repoConfig);
       const modelChip = formatModelShortLabel(resolvedCfg.baseModel);
@@ -2051,17 +2117,17 @@ function renderFleetGridView(
           { className: "bcb-fleet-top" },
           el(
             "div",
-            { className: "bcb-f bcb-fleet-id" },
+            { className: "bcb-card-title-row" },
+            el("span", { className: `bcb-dot ${dotCls}`, attrs: { "aria-hidden": "true" } }),
             el("span", { className: "bcb-bot-name bcb-mono", title: bot.bot_key }, displayName),
-            el(
-              "div",
-              { className: "bcb-card-title-row" },
-              el("span", { className: "bcb-badge bcb-badge-info" }, deptLabel),
-              bot.ephemeral ? el("span", { className: "bcb-badge bcb-badge-warning" }, "Temporary") : null,
-            ),
+            bot.ephemeral ? el("span", { className: "bcb-badge bcb-badge-warning" }, "Temporary") : null,
           ),
-          el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, dataset: { focusKey: `toggle:${bot.bot_key}` }, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "Enabled" : "Paused"),
+          el("label", { className: "bcb-switch" }, el("input", { type: "checkbox", checked: bot.enabled, disabled: togglingBots.has(bot.bot_key), ariaLabel: `Enable ${bot.bot_key}`, dataset: { focusKey: `toggle:${bot.bot_key}` }, onChange: (e) => onToggle(bot, (e.target as HTMLInputElement).checked) }), bot.enabled ? "On" : "Off"),
         ),
+        bot.goal
+          ? el("p", { className: "bcb-bot-goal", title: bot.goal }, bot.goal)
+          : el("p", { className: "bcb-bot-goal" }, isStuck ? "Needs attention" : bot.enabled ? "Ready for tasks" : "Paused"),
+        bot.blocked_reason ? el("span", { className: "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge" }, bot.blocked_reason) : null,
         el(
           "div",
           { className: "bcb-card-metrics" },
@@ -2076,8 +2142,6 @@ function renderFleetGridView(
             resolvedCfg.clamped ? `${effortChip} (Auto-routed)` : effortChip,
           ),
         ),
-        bot.goal ? el("p", { className: "bcb-bot-goal", title: bot.goal }, bot.goal) : null,
-        bot.blocked_reason ? el("span", { className: "bcb-badge bcb-badge-danger bcb-workshop-blocked-badge" }, bot.blocked_reason) : null,
         el(
           "button",
           {
@@ -2087,7 +2151,7 @@ function renderFleetGridView(
             dataset: { focusKey: `bot:details:${bot.bot_key}` },
             onClick: () => onToggleDetails?.(bot.bot_key),
           },
-          detailsOpen ? "\u25be Hide Details" : "\u25b8 Details (Trigger, Skills, Stage)",
+          detailsOpen ? "\u25be Hide Details" : "\u25b8 Details",
         ),
         detailsOpen
           ? el(
@@ -2112,7 +2176,7 @@ function renderFleetGridView(
         el(
           "div",
           { className: "bcb-actions-row" },
-          el("span", { className: "bcb-confirm-detail", title: formatShortTime(bot.last_run_at) }, `Last run: ${formatRelativeTime(bot.last_run_at)}`),
+          el("span", { className: "bcb-confirm-detail", title: formatShortTime(bot.last_run_at) }, formatRelativeTime(bot.last_run_at)),
           el(
             "div",
             { className: "bcb-actions-group" },
@@ -2147,6 +2211,51 @@ function renderFleetGridView(
             el("button", { type: "button", className: "bcb-btn bcb-btn-sm", dataset: { focusKey: `bot:config:${bot.bot_key}` }, onClick: () => onConfigure(bot) }, "Configure"),
           ),
         ),
+      );
+  };
+
+  if (activeDeptFilter && activeDeptFilter !== "all") {
+    return el("div", { id: "bcb-fleet-grid-wrap", className: "bcb-fleet-grid" }, ...bots.map(renderBotCard));
+  }
+
+  const podOrder: readonly BotDepartment[] = ["command", "build", "audit", "research"];
+  const grouped = new Map<BotDepartment, BotFleetItem[]>();
+  for (const dept of podOrder) grouped.set(dept, []);
+  for (const bot of bots) {
+    const dept = resolveBotDepartment(bot);
+    grouped.get(dept)?.push(bot);
+  }
+  return el(
+    "div",
+    { id: "bcb-fleet-grid-wrap", className: "bcb-pod-list" },
+    ...podOrder.map((dept) => {
+      const members = grouped.get(dept) ?? [];
+      const isCollapsed = Boolean(collapsedPods?.has(dept)) || members.length === 0;
+      const enabledCount = members.filter((b) => b.enabled).length;
+      return el(
+        "section",
+        { className: "bcb-accordion bcb-pod", dataset: { pod: dept }, ariaLabel: `${DEPARTMENT_LABELS[dept]} pod` },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "bcb-accordion-head",
+            disabled: members.length === 0,
+            ariaExpanded: String(!isCollapsed),
+            dataset: { focusKey: `fleet:pod:${dept}` },
+            onClick: () => { if (members.length > 0) onTogglePod?.(dept); },
+          },
+          el(
+            "span",
+            { className: "bcb-card-title-row" },
+            el("strong", {}, `${DEPARTMENT_LABELS[dept]} Pod`),
+            el("span", { className: "bcb-badge bcb-badge-neutral" }, `${enabledCount}/${members.length}`),
+          ),
+          el("span", { className: "bcb-confirm-detail" }, isCollapsed ? "\u25b8" : "\u25be"),
+        ),
+        isCollapsed
+          ? null
+          : el("div", { className: "bcb-accordion-body" }, el("div", { className: "bcb-fleet-grid" }, ...members.map(renderBotCard))),
       );
     }),
   );
@@ -2346,6 +2455,12 @@ function createRepoConfigDraft(
     decision_enabled: Boolean(intel?.decision_enabled),
     visual_qa_enabled: Boolean(intel?.visual_qa_enabled),
     memory_enabled: Boolean(intel?.memory_enabled),
+    handoff_mode:
+      cfg?.handoff_mode === "compact" || cfg?.handoff_mode === "balanced" || cfg?.handoff_mode === "full_file"
+        ? cfg.handoff_mode
+        : "full_file",
+    max_diff_loc_per_submit: String(cfg?.max_diff_loc_per_submit ?? 3000),
+    max_changed_files_per_submit: String(cfg?.max_changed_files_per_submit ?? 50),
     openSections: {
       defaults: true,
       checks: false,
@@ -2369,7 +2484,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 export async function startDashboard(root: HTMLElement, testOverrides?: { app?: App }): Promise<void> {
-  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.11.0" }, {}, { autoResize: true });
+  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.12.0" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
@@ -2403,6 +2518,12 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       const bot = s.bots.find((b) => b.bot_key === botKey);
       if (bot) {
         openDrawer("run_task", bot);
+      }
+    },
+    onToggleBot: (botKey, nextEnabled) => {
+      const bot = s.bots.find((b) => b.bot_key === botKey);
+      if (bot) {
+        void handleToggleBot(bot, nextEnabled);
       }
     },
     onClearStuck: (botKey) => {
@@ -2521,14 +2642,40 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
   }
 
   function onDocumentKeyDown(ev: KeyboardEvent): void {
-    if (disposed || ev.key !== "Escape") return;
-    if (s.openTipKey !== null) {
-      s.openTipKey = null;
-      render();
+    if (disposed) return;
+    if (ev.key === "Escape") {
+      if (s.openTipKey !== null) {
+        s.openTipKey = null;
+        render();
+        return;
+      }
+      if (s.activeDrawer && !(("submitting" in s.activeDrawer) && s.activeDrawer.submitting) && !s.pendingConfirm?.submitting) {
+        closeDrawer(false);
+      }
       return;
     }
-    if (s.activeDrawer && !(("submitting" in s.activeDrawer) && s.activeDrawer.submitting) && !s.pendingConfirm?.submitting) {
-      closeDrawer(false);
+    if ((ev.key === "j" || ev.key === "k") && normalizeTab(s.uiState.active_tab) === "morning_review" && !s.activeDrawer) {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const target = ev.target as HTMLElement | null;
+      const tag = (target?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable)) return;
+      const filter = effectiveFilterRole();
+      const sorted = sortProposals(s.proposals).filter((p) => !filter || filter === "all" || p.role === filter);
+      if (sorted.length < 2) return;
+      const wasInboxFocused = Boolean(
+        document.activeElement &&
+          (document.activeElement as HTMLElement).dataset?.focusKey?.startsWith("inbox:"),
+      );
+      const curIdx = Math.max(0, sorted.findIndex((p) => p.proposal_id === s.selectedProposalId));
+      const nextIdx = ev.key === "j" ? Math.min(sorted.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
+      if (nextIdx !== curIdx) {
+        const nextId = sorted[nextIdx].proposal_id;
+        s.selectedProposalId = nextId;
+        render();
+        if (wasInboxFocused) {
+          (root.querySelector(`[data-focus-key="inbox:${nextId}"]`) as HTMLElement | null)?.focus?.({ preventScroll: true });
+        }
+      }
     }
   }
   document.addEventListener("pointerdown", onDocumentPointerDown);
@@ -2562,6 +2709,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     intelligenceConfig: null,
     scheduleStatus: null,
     sprintState: null,
+    orphanSummary: null,
     workspaces: [],
     auditEntries: [],
     auditLoading: false,
@@ -2587,7 +2735,9 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     togglingBots: new Set(),
     noteDrafts: new Map(),
     fullDiffIds: new Set(),
+    selectedProposalId: null,
     fleetDeptFilter: "all",
+    collapsedPods: new Set(),
     summonedThreads: Object.create(null),
     optimisticBooting: Object.create(null),
     metricsCollapsed: false,
@@ -2661,7 +2811,11 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
 
   let lastBannerSig = "";
   let lastSprintSig = "";
+  let lastExceptionsSig = "";
   let openSprintGoalId: string | null = null;
+  function exceptionsSignature(items: readonly ExceptionItem[]): string {
+    return JSON.stringify(items.map((e) => [e.kind, e.source, e.detail]));
+  }
 
   function bannerSignature(b: BannerNotice | null): string {
     return b ? `${b.kind}|${b.title}|${b.detail}` : "";
@@ -2770,7 +2924,9 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       s.optimisticBooting = Object.create(null);
       s.noteDrafts.clear();
       s.fullDiffIds.clear();
+      s.selectedProposalId = null;
       s.fleetDeptFilter = "all";
+      openSprintGoalId = null;
       clearSavedToast();
     }
     s.repoPath = nextRepo;
@@ -2793,6 +2949,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     if (payload.intelligence_config) s.intelligenceConfig = payload.intelligence_config;
     s.scheduleStatus = payload.schedule_status ?? null;
     s.sprintState = payload.sprint_state ?? null;
+    s.orphanSummary = payload.orphan_summary ?? null;
     if (Array.isArray(payload.workspaces)) s.workspaces = payload.workspaces;
     s.uiState.filter_role = effectiveFilterRole();
     const { activeBootKeys, expiredKeys } = recomputeOptimisticBots(Date.now());
@@ -2817,7 +2974,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       "div",
       { className: "bcb-banner bcb-banner-info bcb-banner-row" },
       el("div", {}, el("strong", {}, "No BCB bots initialized here yet"), el("div", { className: "bcb-confirm-detail" }, "Scaffold starter workers (.bots/*.md) and test config in one click.")),
-      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", onClick: () => { void handlePreviewInitRepo(); } }, "Initialize BCB in this repo"),
+      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", dataset: { focusKey: "workshop:init-repo" }, onClick: () => { void handlePreviewInitRepo(); } }, "Initialize BCB in this repo"),
     );
   }
 
@@ -2843,26 +3000,28 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
           const noticeNode = renderNoticeBanner();
           document.getElementById("bcb-notice-slot")?.replaceChildren(...(noticeNode ? [noticeNode] : []));
         }
-        const headerBar = document.getElementById("bcb-header-bar");
+        const headerBar = document.getElementById("bcb-rail-slot");
         const headerFocused = Boolean(headerBar && document.activeElement && headerBar.contains(document.activeElement));
-        if (!headerFocused) headerBar?.replaceChildren(renderHeader());
+        if (!headerFocused) headerBar?.replaceChildren(renderRail());
         document.getElementById("bcb-kpi-slot")?.replaceChildren(renderKpiStrip());
-        document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
+        const orphanNode = renderOrphanBanner();
+        document.getElementById("bcb-orphan-slot")?.replaceChildren(...(orphanNode ? [orphanNode] : []));
         const nextSprintSig = sprintStripSignature(s.sprintState);
         if (nextSprintSig !== lastSprintSig) {
           lastSprintSig = nextSprintSig;
           const sprintNode = renderSprintStrip();
           document.getElementById("bcb-sprint-slot")?.replaceChildren(...(sprintNode ? [sprintNode] : []));
         }
-        const exNode = renderExceptionsBanner();
-        document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
+        const nextExceptionsSig = exceptionsSignature(s.exceptions);
+        if (nextExceptionsSig !== lastExceptionsSig) {
+          lastExceptionsSig = nextExceptionsSig;
+          const exNode = renderExceptionsBanner();
+          document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
+        }
         if (normalizeTab(s.uiState.active_tab) === "workshop") {
-          document.getElementById("bcb-pulse-slot")?.replaceChildren();
           const emptyInitNode = renderWorkshopEmptyInitBanner();
           document.getElementById("bcb-workshop-empty-slot")?.replaceChildren(...(emptyInitNode ? [emptyInitNode] : []));
         } else {
-          const pulseNode = renderPulseBar();
-          document.getElementById("bcb-pulse-slot")?.replaceChildren(...(pulseNode ? [pulseNode] : []));
           document.getElementById("bcb-workshop-empty-slot")?.replaceChildren();
           document.getElementById("bcb-fleet-toolbar")?.replaceWith(renderFleetToolbar());
           document.getElementById("bcb-fleet-dept-bar")?.replaceWith(renderFleetDeptBar());
@@ -3199,6 +3358,8 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       } else if (pending.action === "index_memory") {
         s.intelTestResult = { ok: true, detail: res.detail || "Workspace memory indexed." };
         showSavedToast("Indexed memory \u2713");
+      } else if (pending.action === "clean_orphans") {
+        showSavedToast("Cleaned sandboxes \u2713");
       }
       const retryPlan =
         pending.action === "clear_stuck" &&
@@ -3409,6 +3570,56 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     render();
   }
 
+  async function handlePreviewCleanOrphans(): Promise<void> {
+    if (s.pendingConfirm?.submitting) return;
+    const mySeq = ++actionSeq;
+    s.banner = null;
+    render();
+    await requestPreview(
+      "clean_orphans",
+      "",
+      "",
+      {},
+      "Cleanup preview failed",
+      mySeq,
+    );
+    render();
+  }
+
+  function renderOrphanBanner(): HTMLElement | null {
+    const os = s.orphanSummary;
+    if (!os || os.degraded) return null;
+    const wtCount = Math.max(0, Number(os.worktree_count || 0) || 0);
+    const cacheCount = Math.max(0, Number(os.cache_count || 0) || 0);
+    const runCount = Math.max(0, Number(os.run_dir_count || 0) || 0);
+    const total = wtCount + cacheCount + runCount;
+    if (total <= 0) return null;
+    return el(
+      "div",
+      { className: "bcb-banner bcb-banner-warning bcb-orphan-bar", role: "status" },
+      el(
+        "div",
+        { className: "bcb-banner-row" },
+        el(
+          "span",
+          {},
+          `${total} abandoned sandbox artifact${total === 1 ? "" : "s"} from stopped runs (${wtCount} worktree${wtCount === 1 ? "" : "s"}, ${cacheCount} cache${cacheCount === 1 ? "" : "s"}, ${runCount} run dir${runCount === 1 ? "" : "s"}).`,
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "bcb-btn bcb-btn-sm",
+            disabled: Boolean(s.pendingConfirm?.submitting),
+            dataset: { focusKey: "orphan:clean-now" },
+            onClick: () => { void handlePreviewCleanOrphans(); },
+          },
+          "Clean Now",
+        ),
+      ),
+    );
+  }
+
   async function switchWorkspace(nextRepoRaw: string): Promise<void> {
     if (hasUnsavedDrawerEdits()) {
       promptUnsavedDrawerGuard("Discard or save your open form edits before switching repositories.");
@@ -3427,6 +3638,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     const prevSelected = s.uiState.selected_repo;
     s.activeDrawer = null;
     s.banner = null;
+    openSprintGoalId = null;
     s.uiState.selected_repo = nextRepo;
     s.uiState.expanded_id = null;
     await loadDashboard(true, true);
@@ -3822,7 +4034,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     }
   }
 
-  function renderHeader(): HTMLElement {
+  function renderRail(): HTMLElement {
     const repoLabel = s.repoPath ? basenameFromPath(s.repoPath) : "Workspace";
     const workspaceList: WorkspaceEntry[] =
       s.workspaces.length > 0
@@ -3868,30 +4080,63 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     );
     if (s.repoPath) repoSelect.value = s.repoPath;
 
+    const active = normalizeTab(s.uiState.active_tab);
+    const tabs: Array<{ id: DashboardTab; label: string; ariaLabel?: string; count?: number }> = [
+      { id: "workshop", label: "Workshop", count: s.bots.length },
+      { id: "morning_review", label: "For Review", count: s.proposals.length },
+      { id: "fleet", label: "Bots", ariaLabel: "Bots-Profile", count: s.bots.length },
+      { id: "history", label: "History" },
+    ];
+    const tablist = el(
+      "nav",
+      { className: "bcb-tabs bcb-c-nav", role: "tablist", ariaLabel: "Dashboard views" },
+      ...tabs.map((t) => {
+        const isActive = active === t.id;
+        return el(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            dataset: { tab: t.id, focusKey: `tab:${t.id}` },
+            ariaLabel: t.ariaLabel,
+            ariaSelected: String(isActive),
+            attrs: { tabindex: isActive ? "0" : "-1" },
+            className: `bcb-tab bcb-c-nav-item${isActive ? " bcb-tab-active" : ""}`,
+            onClick: () => { void switchTab(t.id); },
+          },
+          el("span", {}, t.label),
+          t.count !== undefined ? el("span", { className: "bcb-badge bcb-badge-neutral" }, String(t.count)) : null,
+        );
+      }),
+    );
+    tablist.addEventListener("keydown", (ev: KeyboardEvent) => {
+      const idx = tabs.findIndex((t) => t.id === active);
+      let nextIdx = idx;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabs.length - 1;
+      else return;
+      ev.preventDefault();
+      const targetTab = tabs[nextIdx].id;
+      if (switchTab(targetTab)) {
+        const btn = root.querySelector<HTMLElement>(`[data-tab="${targetTab}"]`);
+        btn?.focus();
+      }
+    });
+
     const guideActive = s.activeDrawer?.kind === "guide";
     const settingsActive = s.activeDrawer?.kind === "repo_config";
-    const controls: HTMLElement[] = [
+    const utils: HTMLElement[] = [
       el(
         "button",
         {
           type: "button",
-          className: `bcb-btn bcb-btn-sm${guideActive ? " bcb-btn-primary" : ""}`,
-          ariaExpanded: String(guideActive),
-          dataset: { focusKey: "header:guide" },
-          title: "Open BCB quick user guide",
-          onClick: () => openDrawer("guide"),
-        },
-        "? Guide",
-      ),
-      el(
-        "button",
-        {
-          type: "button",
-          className: `bcb-btn bcb-btn-sm${settingsActive ? " bcb-btn-primary" : ""}`,
+          className: `bcb-btn bcb-btn-sm bcb-c-util-btn${settingsActive ? " bcb-btn-primary" : ""}`,
           ariaExpanded: String(settingsActive),
           dataset: { focusKey: "header:settings" },
           ariaLabel: "Settings",
-          title: "Open workspace Settings (Defaults, Tests & Checks, Smart Features)",
+          title: "Open workspace Settings",
           onClick: () => openDrawer("repo_config"),
         },
         "\u2699 Settings",
@@ -3900,7 +4145,19 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         "button",
         {
           type: "button",
-          className: "bcb-btn bcb-btn-sm",
+          className: `bcb-btn bcb-btn-sm bcb-c-util-btn${guideActive ? " bcb-btn-primary" : ""}`,
+          ariaExpanded: String(guideActive),
+          dataset: { focusKey: "header:guide" },
+          title: "Open BCB quick user guide",
+          onClick: () => openDrawer("guide"),
+        },
+        "? User Guide",
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "bcb-btn bcb-btn-sm bcb-c-util-btn",
           disabled: s.refreshing || s.loading,
           dataset: { focusKey: "header:refresh" },
           onClick: () => { void loadDashboard(true); },
@@ -3908,36 +4165,41 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         s.refreshing ? "Refreshing..." : "Refresh",
       ),
     ];
-
     if (s.capabilities.hasAuxPane) {
       const targetFile = s.proposals.find((p) => p.proposal_id === s.uiState.expanded_id)?.files_touched?.[0];
-      controls.push(
+      utils.push(
         el(
           "button",
           {
             type: "button",
-            className: "bcb-btn bcb-btn-sm",
+            className: "bcb-btn bcb-btn-sm bcb-c-util-btn",
             dataset: { focusKey: "header:popout" },
             title: targetFile ? `Open ${targetFile} in side pane` : "Toggle side pane file view",
             onClick: () => { void handleOpenAuxFile(targetFile); },
           },
-          targetFile ? "Open File Pane" : "Pop Out",
+          targetFile ? "Open File" : "Pop Out",
         ),
       );
     }
 
     return el(
-      "header",
-      { className: "bcb-header" },
+      "div",
+      { className: "bcb-c-rail-inner" },
       el(
         "div",
-        { className: "bcb-header-left" },
+        { className: "bcb-c-brand-row" },
         el("div", { className: "bcb-brand" }, el("span", { className: "bcb-brand-dot" }), "Better Call Bot"),
+        el("span", { className: "bcb-badge bcb-badge-neutral bcb-mono" }, "v1.12.0"),
+      ),
+      el(
+        "div",
+        { className: "bcb-c-ws" },
         mergedWorkspaces.length > 0
           ? repoSelect
           : el("span", { className: "bcb-repo-pill", title: s.repoPath || "Active repository" }, repoLabel),
       ),
-      el("div", { className: "bcb-header-controls" }, ...controls),
+      tablist,
+      el("div", { className: "bcb-c-rail-utils" }, ...utils),
     );
   }
 
@@ -4046,99 +4308,6 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     );
   }
 
-  function renderPulseBar(): HTMLElement | null {
-    if (s.loading || s.bots.length === 0) return null;
-    const priority = (b: BotFleetItem): number => {
-      const st = normalizeStage(b.stage, b.status);
-      if (ACTIVE_STAGES.has(st)) return 0;
-      if (st === "stuck") return 1;
-      if (st === "ready") return 2;
-      return b.enabled ? 3 : 4;
-    };
-    const stageLabels: Record<BotStage, string> = {
-      idle: "Idle",
-      pulling_inbox: "Inbox",
-      worktree: "Worktree",
-      running_tests: "Tests",
-      scoring: "Scoring",
-      ready: "Ready",
-      stuck: "Stuck",
-    };
-    const featured = [...s.bots].sort((a, b) => priority(a) - priority(b)).slice(0, 3);
-    return el(
-      "div",
-      { className: "bcb-pulse-bar", ariaLabel: "Live bot activity" },
-      el(
-        "div",
-        { className: "bcb-pulse-list" },
-        ...featured.map((bot) => {
-          const st = normalizeStage(bot.stage, bot.status);
-          const dotCls = st === "stuck"
-            ? "bcb-dot-err"
-            : ACTIVE_STAGES.has(st)
-              ? "bcb-dot-act"
-              : st === "ready" || bot.enabled
-                ? "bcb-dot-ok"
-                : "bcb-dot-idle";
-          const name = bot.name || bot.bot_key.split("::").pop() || bot.bot_key;
-          return el("span", { className: "bcb-pulse-node" }, el("span", { className: `bcb-dot ${dotCls}` }), el("strong", {}, name), stageLabels[st]);
-        }),
-      ),
-      el(
-        "button",
-        { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", dataset: { focusKey: "pulse:workshop" }, onClick: () => switchTab("workshop") },
-        "Open Workshop \u2192",
-      ),
-    );
-  }
-
-  function renderTabs(): HTMLElement {
-    const active = normalizeTab(s.uiState.active_tab);
-    const tabs: Array<{ id: DashboardTab; label: string; count?: number }> = [
-      { id: "workshop", label: "Workshop", count: s.bots.length },
-      { id: "morning_review", label: "For Review", count: s.proposals.length },
-      { id: "fleet", label: "Bots-Profile", count: s.bots.length },
-      { id: "history", label: "History" },
-    ];
-    const tablist = el(
-      "nav",
-      { className: "bcb-tabs", role: "tablist", ariaLabel: "Dashboard views" },
-      ...tabs.map((t) => {
-        const isActive = active === t.id;
-        return el(
-          "button",
-          {
-            type: "button",
-            role: "tab",
-            dataset: { tab: t.id, focusKey: `tab:${t.id}` },
-            ariaSelected: String(isActive),
-            attrs: { tabindex: isActive ? "0" : "-1" },
-            className: `bcb-tab${isActive ? " bcb-tab-active" : ""}`,
-            onClick: () => { void switchTab(t.id); },
-          },
-          t.label,
-          t.count !== undefined ? el("span", { className: "bcb-badge bcb-badge-neutral" }, String(t.count)) : null,
-        );
-      }),
-    );
-    tablist.addEventListener("keydown", (ev: KeyboardEvent) => {
-      const idx = tabs.findIndex((t) => t.id === active);
-      let nextIdx = idx;
-      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-      else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-      else if (ev.key === "Home") nextIdx = 0;
-      else if (ev.key === "End") nextIdx = tabs.length - 1;
-      else return;
-      ev.preventDefault();
-      const targetTab = tabs[nextIdx].id;
-      if (switchTab(targetTab)) {
-        const btn = root.querySelector<HTMLElement>(`[data-tab="${targetTab}"]`);
-        btn?.focus();
-      }
-    });
-    return tablist;
-  }
-
   function renderNoticeBanner(): HTMLElement | null {
     const b = s.banner;
     if (!b) return null;
@@ -4167,6 +4336,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
             type: "button",
             className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
             ariaLabel: "Dismiss notice",
+            dataset: { focusKey: "notice:dismiss" },
             onClick: () => {
               s.banner = null;
               render();
@@ -4199,7 +4369,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
             el("span", { className: "bcb-mono" }, ex.source),
             el("span", {}, ex.detail),
             ex.kind === "STUCK"
-              ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", onClick: () => { void handlePreviewClearStuck(ex.source); } }, "Clear STUCK")
+              ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", dataset: { focusKey: `ex-banner:clear-stuck:${ex.source}` }, onClick: () => { void handlePreviewClearStuck(ex.source); } }, "Clear STUCK")
               : null,
           ),
         ),
@@ -4287,7 +4457,8 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
             pending.action === "clear_stuck" ||
               pending.action === "init_repo" ||
               pending.action === "test_intelligence" ||
-              pending.action === "index_memory"
+              pending.action === "index_memory" ||
+              pending.action === "clean_orphans"
               ? pending.preview.detail
               : `${pending.preview.detail} (rebase: ${pending.preview.rebase_status})`,
             pending.action === "clear_stuck" && pending.retryStronger
@@ -4298,9 +4469,8 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     );
   }
 
-  function renderProposalCard(proposal: ProposalItem): HTMLElement {
+  function renderProposalDetailCard(proposal: ProposalItem): HTMLElement {
     const verified = isVerifiedMergeReady(proposal);
-    const expanded = s.uiState.expanded_id === proposal.proposal_id;
     const busy = s.actionBusyProposalId === proposal.proposal_id || Boolean(s.pendingConfirm?.submitting);
     const pendingForThis =
       s.pendingConfirm && s.pendingConfirm.proposalId !== "" && s.pendingConfirm.proposalId === proposal.proposal_id
@@ -4308,42 +4478,23 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         : null;
     const filesTouched = Array.isArray(proposal.files_touched) ? proposal.files_touched : [];
     const patchDiff = typeof proposal.patch_diff === "string" ? proposal.patch_diff : "";
+    const qPct = Math.round(Math.max(0, Math.min(1, Number(proposal.q_score ?? 0))) * 100);
+    const isRebaseClean = ["CLEAN", "READY"].includes(String(proposal.rebase_status || "").toUpperCase());
+
+    const bullets: string[] = [];
+    if (proposal.summary) bullets.push(proposal.summary);
+    bullets.push(`Touches ${filesTouched.length} file${filesTouched.length === 1 ? "" : "s"} (${proposal.blast_radius_loc} lines changed).`);
+    if (proposal.integrity_error) {
+      bullets.push(`Integrity check flagged: ${proposal.integrity_error}`);
+    } else {
+      bullets.push(isRebaseClean ? "Merge status: clean and ready." : `Merge status: needs rebase (${proposal.rebase_status}).`);
+    }
 
     const fileChips = filesTouched.map((file) =>
       s.capabilities.hasAuxPane
         ? el("button", { type: "button", className: "bcb-file-chip bcb-file-chip-btn", title: `Open ${file} in side pane`, onClick: () => { void handleOpenAuxFile(file); } }, file)
         : el("span", { className: "bcb-file-chip" }, file),
     );
-
-    const actionButtons: HTMLElement[] = [
-      el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: !verified || busy, title: verified ? "Preview git apply --3way" : "Apply requires verified oracle pass (s_test == 1) and clean integrity", onClick: () => { void handlePreviewAction(proposal, "apply"); } }, "Apply"),
-      el("button", { type: "button", className: "bcb-btn bcb-btn-sm", disabled: !verified || busy, title: verified ? "Preview Draft PR promotion" : "Draft PR requires verified oracle pass and clean integrity", onClick: () => { void handlePreviewAction(proposal, "draft_pr"); } }, "Draft PR"),
-      el("button", { type: "button", className: "bcb-btn bcb-btn-sm", disabled: busy, onClick: () => { void handlePreviewAction(proposal, "revise"); } }, "Ask to Revise"),
-      el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", disabled: busy, onClick: () => { void handlePreviewAction(proposal, "dismiss"); } }, "Dismiss"),
-    ];
-
-    const secondaryActions: HTMLElement[] = [
-      el(
-        "button",
-        {
-          type: "button",
-          className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
-          ariaExpanded: String(expanded),
-          dataset: { focusKey: `diff-toggle:${proposal.proposal_id}` },
-          onClick: () => {
-            s.uiState.expanded_id = s.uiState.expanded_id === proposal.proposal_id ? null : proposal.proposal_id;
-            persistUiState(false);
-            render();
-          },
-        },
-        expanded ? "Hide Diff" : "View Diff",
-      ),
-    ];
-    if (s.capabilities.hasMessage) {
-      secondaryActions.push(
-        el("button", { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", onClick: () => { void handleDiscussInChat(proposal); } }, "Discuss in Chat"),
-      );
-    }
 
     const noteInput = el("input", {
       type: "text",
@@ -4364,62 +4515,103 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
       },
     });
 
-    const isRebaseClean = ["CLEAN", "READY"].includes(String(proposal.rebase_status || "").toUpperCase());
+    const diffExpanded = s.uiState.expanded_id === proposal.proposal_id;
+    const diffHost = el("div", { className: "bcb-diff-host" });
+    if (diffExpanded) {
+      diffHost.replaceChildren(
+        renderUnifiedDiff(patchDiff, s.fullDiffIds.has(proposal.proposal_id), () => {
+          s.fullDiffIds.add(proposal.proposal_id);
+          render();
+        }),
+      );
+    }
+    const changesDetails = el(
+      "details",
+      {
+        className: "bcb-disclosure",
+        attrs: diffExpanded ? { open: "" } : undefined,
+      },
+      el("summary", { dataset: { focusKey: `diff-toggle:${proposal.proposal_id}` } }, "View Changes"),
+      fileChips.length > 0 ? el("div", { className: "bcb-files-row" }, ...fileChips) : null,
+      diffHost,
+    );
+    changesDetails.addEventListener("toggle", () => {
+      const nextExpanded = changesDetails.open ? proposal.proposal_id : null;
+      if (changesDetails.open && diffHost.childElementCount === 0) {
+        diffHost.replaceChildren(
+          renderUnifiedDiff(patchDiff, s.fullDiffIds.has(proposal.proposal_id), () => {
+            s.fullDiffIds.add(proposal.proposal_id);
+            render();
+          }),
+        );
+      }
+      if (s.uiState.expanded_id !== nextExpanded && (changesDetails.open || s.uiState.expanded_id === proposal.proposal_id)) {
+        s.uiState.expanded_id = nextExpanded;
+        persistUiState(false);
+      }
+    });
+
+    const qualityDetails = el(
+      "details",
+      { className: "bcb-disclosure" },
+      el("summary", { dataset: { focusKey: `q-toggle:${proposal.proposal_id}` } }, "Quality Breakdown"),
+      el(
+        "div",
+        { className: "bcb-card-header" },
+        renderQGauge(Number(proposal.q_score ?? 0)),
+        el(
+          "div",
+          { className: "bcb-meta-row" },
+          el("span", { className: "bcb-mono" }, proposal.proposal_id),
+          el("span", { className: "bcb-mono" }, `branch: ${proposal.branch_name}`),
+          el("span", {}, `Role: ${proposal.role}`),
+          el("span", {}, formatShortTime(proposal.created_at)),
+        ),
+      ),
+    );
 
     return el(
       "article",
-      { className: `bcb-card ${verified ? "bcb-card-ready" : "bcb-card-unverified"}` },
+      { className: `bcb-card bcb-review-detail ${verified ? "bcb-card-ready" : "bcb-card-unverified"}` },
       el(
         "div",
         { className: "bcb-card-header" },
         el(
           "div",
-          { className: "bcb-card-left-grp" },
-          renderQGauge(Number(proposal.q_score ?? 0)),
+          { className: "bcb-card-title-group" },
           el(
             "div",
-            { className: "bcb-card-title-group" },
-            el(
-              "div",
-              { className: "bcb-card-title-row" },
-              el("span", { className: "bcb-bot-name" }, proposal.bot_name),
-              el("span", { className: "bcb-badge bcb-badge-neutral" }, proposal.role),
-              verified
-                ? el("span", { className: "bcb-badge bcb-badge-success" }, "Verified")
-                : el("span", { className: "bcb-badge bcb-badge-warning" }, "Needs Check"),
-              el("span", { className: `bcb-badge ${proposal.s_test === 1 ? "bcb-badge-success" : "bcb-badge-danger"}` }, proposal.s_test === 1 ? "Tests Pass" : "Tests Fail"),
-            ),
-            el("p", { className: "bcb-summary" }, proposal.summary || "(No summary provided)"),
+            { className: "bcb-card-title-row" },
+            el("span", { className: `bcb-badge ${verified ? "bcb-badge-success" : "bcb-badge-warning"}` }, verified ? "Ready to Merge" : "Needs Quick Check"),
+            el("span", { className: "bcb-badge bcb-badge-info" }, `Quality ${qPct}%`),
+            el("span", { className: `bcb-badge ${proposal.s_test === 1 ? "bcb-badge-success" : "bcb-badge-danger"}` }, proposal.s_test === 1 ? "Tests: Pass" : "Tests: Fail"),
           ),
-        ),
-        el(
-          "div",
-          { className: "bcb-card-metrics" },
-          el("span", { className: "bcb-badge bcb-badge-neutral" }, `${proposal.blast_radius_loc} LOC`),
-          el("span", { className: `bcb-badge ${isRebaseClean ? "bcb-badge-neutral" : "bcb-badge-warning"}` }, isRebaseClean ? "Clean" : `Rebase: ${proposal.rebase_status}`),
+          el("strong", { className: "bcb-bot-name" }, proposal.bot_name),
         ),
       ),
       proposal.integrity_error
         ? el("div", { className: "bcb-banner bcb-banner-danger" }, el("strong", {}, "Integrity mismatch"), el("span", { className: "bcb-confirm-detail" }, proposal.integrity_error))
         : null,
+      el("ul", { className: "bcb-review-bullets" }, ...bullets.slice(0, 3).map((b) => el("li", {}, b))),
+      el("div", { className: "bcb-note-row" }, noteInput),
       el(
         "div",
-        { className: "bcb-meta-row" },
-        el("span", { className: "bcb-mono" }, proposal.proposal_id),
-        el("span", { className: "bcb-mono" }, `branch: ${proposal.branch_name}`),
-        el("span", {}, `${filesTouched.length} file${filesTouched.length === 1 ? "" : "s"}`),
-        el("span", {}, formatShortTime(proposal.created_at)),
+        { className: "bcb-actions-row" },
+        el(
+          "div",
+          { className: "bcb-actions-group" },
+          el("button", { type: "button", className: "bcb-btn bcb-btn-primary bcb-btn-sm", disabled: !verified || busy, title: verified ? "Preview git apply --3way" : "Apply requires passing tests and clean integrity", onClick: () => { void handlePreviewAction(proposal, "apply"); } }, "Approve & Merge"),
+          el("button", { type: "button", className: "bcb-btn bcb-btn-sm", disabled: !verified || busy, onClick: () => { void handlePreviewAction(proposal, "draft_pr"); } }, "Draft PR"),
+          el("button", { type: "button", className: "bcb-btn bcb-btn-sm", disabled: busy, onClick: () => { void handlePreviewAction(proposal, "revise"); } }, "Ask to Revise"),
+          el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", disabled: busy, onClick: () => { void handlePreviewAction(proposal, "dismiss"); } }, "Discard"),
+        ),
+        s.capabilities.hasMessage
+          ? el("button", { type: "button", className: "bcb-btn bcb-btn-ghost bcb-btn-sm", onClick: () => { void handleDiscussInChat(proposal); } }, "Discuss in Chat")
+          : null,
       ),
-      fileChips.length > 0 ? el("div", { className: "bcb-files-row" }, ...fileChips) : null,
-      el("div", { className: "bcb-note-row" }, noteInput),
-      el("div", { className: "bcb-actions-row" }, el("div", { className: "bcb-actions-group" }, ...actionButtons), el("div", { className: "bcb-actions-group" }, ...secondaryActions)),
       pendingForThis ? renderConfirmBar(pendingForThis) : null,
-      expanded
-        ? renderUnifiedDiff(patchDiff, s.fullDiffIds.has(proposal.proposal_id), () => {
-            s.fullDiffIds.add(proposal.proposal_id);
-            render();
-          })
-        : null,
+      changesDetails,
+      qualityDetails,
     );
   }
 
@@ -4477,7 +4669,48 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         ),
       );
     }
-    return el("section", { className: "bcb-list", ariaLabel: "For Review proposals" }, reviewBar, ...sorted.map(renderProposalCard));
+
+    const activeProposal =
+      sorted.find((p) => p.proposal_id === s.selectedProposalId) ?? sorted[0];
+    s.selectedProposalId = activeProposal.proposal_id;
+
+    const inbox = el(
+      "div",
+      { className: "bcb-review-inbox", role: "listbox", ariaLabel: "Proposals inbox" },
+      ...sorted.map((p) => {
+        const isSel = p.proposal_id === activeProposal.proposal_id;
+        const verified = isVerifiedMergeReady(p);
+        const qPct = Math.round(Math.max(0, Math.min(1, Number(p.q_score ?? 0))) * 100);
+        return el(
+          "button",
+          {
+            type: "button",
+            role: "option",
+            ariaSelected: String(isSel),
+            dataset: { focusKey: `inbox:${p.proposal_id}` },
+            className: `bcb-inbox-item${isSel ? " is-active" : ""}`,
+            onClick: () => {
+              s.selectedProposalId = p.proposal_id;
+              render();
+            },
+          },
+          el(
+            "div",
+            { className: "bcb-fleet-top" },
+            el("span", { className: "bcb-bot-name" }, p.bot_name),
+            el("span", { className: `bcb-badge ${verified ? "bcb-badge-success" : "bcb-badge-warning"}` }, `${qPct}%`),
+          ),
+          el("div", { className: "bcb-confirm-detail" }, p.summary || p.proposal_id),
+        );
+      }),
+    );
+
+    return el(
+      "section",
+      { className: "bcb-list", ariaLabel: "For Review proposals" },
+      reviewBar,
+      el("div", { className: "bcb-review-split" }, inbox, renderProposalDetailCard(activeProposal)),
+    );
   }
 
   function renderScheduleStatusBadge(): HTMLElement | null {
@@ -4702,6 +4935,12 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         else s.expandedBotKeys.add(botKey);
         render();
       },
+      s.collapsedPods,
+      (dept) => {
+        if (s.collapsedPods.has(dept)) s.collapsedPods.delete(dept);
+        else s.collapsedPods.add(dept);
+        render();
+      },
     );
   }
 
@@ -4831,13 +5070,47 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     );
   }
 
+  function computeSprintStepperState(sp: SprintStateSummary): {
+    activeStep: number;
+    completedSteps: Set<number>;
+    aborted: boolean;
+    completedAll: boolean;
+  } {
+    const status = String(sp.status || "").toLowerCase();
+    const phase = String(sp.phase || "").toUpperCase();
+    if (status === "completed") {
+      return { activeStep: 0, completedSteps: new Set([1, 2, 3, 4]), aborted: false, completedAll: true };
+    }
+    if (status === "aborted" || phase === "ABORT") {
+      return { activeStep: 0, completedSteps: new Set(), aborted: true, completedAll: false };
+    }
+    if (phase === "SUBMIT") {
+      return { activeStep: 4, completedSteps: new Set([1, 2, 3]), aborted: false, completedAll: false };
+    }
+    if (phase === "AUDIT" || phase === "TEST" || phase === "VALIDATE") {
+      return { activeStep: 3, completedSteps: new Set([1, 2]), aborted: false, completedAll: false };
+    }
+    if (phase === "BUILD" || phase === "FIX") {
+      return { activeStep: 2, completedSteps: new Set([1]), aborted: false, completedAll: false };
+    }
+    return { activeStep: 1, completedSteps: new Set(), aborted: false, completedAll: false };
+  }
+
   function renderSprintStrip(): HTMLElement | null {
     const sp = s.sprintState;
     if (!sp) return null;
     const isCompletedWithProposal = sp.status === "completed" && Boolean(sp.proposal_id);
-    if (sp.status !== "active" && !isCompletedWithProposal) return null;
+    const isAborted = sp.status === "aborted" || String(sp.phase || "").toUpperCase() === "ABORT";
+    if (sp.status !== "active" && !isCompletedWithProposal && !isAborted) return null;
     const wtBase = sp.shared_worktree ? basenameFromPath(sp.shared_worktree) : null;
     const squadLabel = formatSprintSquadLabel(sp, isCompletedWithProposal);
+    const st = computeSprintStepperState(sp);
+    const steps: ReadonlyArray<[number, string]> = [
+      [1, "Plan"],
+      [2, "Build"],
+      [3, "Audit"],
+      [4, "Merge"],
+    ];
     const goalDisplay = (() => {
       if (!sp.goal) return "";
       const cps = Array.from(sp.goal);
@@ -4847,22 +5120,34 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     return el(
       "div",
       {
-        className: `bcb-sprint-strip${isCompletedWithProposal ? " is-completed" : ""}`,
+        className: `bcb-sprint-strip${isCompletedWithProposal ? " is-completed" : ""}${isAborted ? " is-aborted" : ""}`,
         role: "region",
-        ariaLabel: isCompletedWithProposal ? "Completed sprint pipeline" : "Active sprint pipeline",
+        ariaLabel: isCompletedWithProposal ? "Completed sprint pipeline" : isAborted ? "Aborted sprint pipeline" : "Active sprint pipeline",
       },
       el(
         "div",
+        { className: "bcb-stepper", role: "list", ariaLabel: "Sprint progress" },
+        ...steps.map(([num, label]) => {
+          const done = st.completedSteps.has(num);
+          const act = st.activeStep === num;
+          const cls = done ? "is-done" : act ? "is-active" : "";
+          return el(
+            "span",
+            {
+              className: `bcb-step ${cls}`,
+              role: "listitem",
+              dataset: { step: String(num) },
+              attrs: act ? { "aria-current": "step" } : undefined,
+            },
+            done ? `\u2713 ${num}. ${label}` : `${num}. ${label}`,
+          );
+        }),
+        isAborted ? el("span", { className: "bcb-badge bcb-badge-danger" }, "Aborted") : null,
+      ),
+      el(
+        "div",
         { className: "bcb-sprint-meta" },
-        el("span", { className: `bcb-badge ${isCompletedWithProposal ? "bcb-badge-success" : "bcb-badge-info"}` }, `Sprint: ${sp.sprint_id}`),
-        sp.active_department && !isCompletedWithProposal
-          ? el("span", { className: "bcb-badge bcb-badge-info bcb-mono" }, sp.active_department)
-          : null,
-        el(
-          "span",
-          { className: `bcb-badge ${isCompletedWithProposal ? "bcb-badge-success" : "bcb-badge-neutral"} bcb-mono` },
-          isCompletedWithProposal ? "COMPLETED" : sp.phase,
-        ),
+        el("span", { className: `bcb-badge ${isCompletedWithProposal ? "bcb-badge-success" : isAborted ? "bcb-badge-danger" : "bcb-badge-info"}` }, `Sprint: ${sp.sprint_id}`),
         squadLabel ? el("span", { className: "bcb-mono" }, squadLabel) : null,
         el("span", { className: "bcb-confirm-detail" }, `Loop ${sp.audit_loop}/${sp.max_audit_loops}`),
         wtBase ? el("span", { className: "bcb-mono bcb-confirm-detail" }, wtBase) : null,
@@ -4972,36 +5257,40 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
           })()
         : null;
     const sprintStrip = renderSprintStrip();
+    const orphanBanner = renderOrphanBanner();
     const workshopEmptyInit = renderWorkshopEmptyInitBanner();
     const exBanner = renderExceptionsBanner();
     const globalConfirm =
       s.pendingConfirm &&
-      (s.pendingConfirm.action === "clear_stuck" || s.pendingConfirm.action === "init_repo")
+      (s.pendingConfirm.action === "clear_stuck" ||
+        s.pendingConfirm.action === "init_repo" ||
+        s.pendingConfirm.action === "clean_orphans")
         ? renderConfirmBar(s.pendingConfirm)
         : null;
-    const pulseBar = activeTab === "morning_review" || activeTab === "fleet" ? renderPulseBar() : null;
     const noticeBanner = renderNoticeBanner();
     lastBannerSig = bannerSignature(s.banner);
     lastSprintSig = sprintStripSignature(s.sprintState);
-    const children: Array<HTMLElement | null> = [
+    lastExceptionsSig = exceptionsSignature(s.exceptions);
+    const shell = el(
+      "div",
+      { className: "bcb-c-shell" },
+      el("aside", { className: "bcb-c-rail", attrs: { id: "bcb-rail-slot" }, ariaLabel: "Primary navigation" }, renderRail()),
       el(
-        "div",
-        { className: "bcb-slot", attrs: { id: "bcb-header-slot" } },
-        el("div", { className: "bcb-slot", attrs: { id: "bcb-header-bar" } }, renderHeader()),
+        "main",
+        { className: "bcb-c-main" },
+        el("div", { className: "bcb-slot", attrs: { id: "bcb-orphan-slot" } }, ...(orphanBanner ? [orphanBanner] : [])),
         el("div", { className: "bcb-slot", attrs: { id: "bcb-kpi-slot" } }, renderKpiStrip()),
+        el("div", { className: "bcb-slot", attrs: { id: "bcb-sprint-slot" } }, ...(sprintStrip ? [sprintStrip] : [])),
+        el("div", { className: "bcb-slot", attrs: { id: "bcb-notice-slot" } }, ...(noticeBanner ? [noticeBanner] : [])),
+        topDrawer,
+        el("div", { className: "bcb-slot", attrs: { id: "bcb-workshop-empty-slot" } }, ...(workshopEmptyInit ? [workshopEmptyInit] : [])),
+        el("div", { className: "bcb-slot", attrs: { id: "bcb-exceptions-slot" } }, ...(exBanner ? [exBanner] : [])),
+        globalConfirm,
+        body,
       ),
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-tabs-slot" } }, renderTabs()),
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-pulse-slot" } }, ...(pulseBar ? [pulseBar] : [])),
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-sprint-slot" } }, ...(sprintStrip ? [sprintStrip] : [])),
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-notice-slot" } }, ...(noticeBanner ? [noticeBanner] : [])),
-      topDrawer,
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-workshop-empty-slot" } }, ...(workshopEmptyInit ? [workshopEmptyInit] : [])),
-      el("div", { className: "bcb-slot", attrs: { id: "bcb-exceptions-slot" } }, ...(exBanner ? [exBanner] : [])),
-      globalConfirm,
-      body,
-    ];
+    );
     const savedFocus = captureFocusState();
-    root.replaceChildren(...children.filter((node): node is HTMLElement => node !== null));
+    root.replaceChildren(shell);
     restoreFocusState(savedFocus);
   }
 

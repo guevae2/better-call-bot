@@ -354,6 +354,63 @@ def _read_regular_json_strict(
         ) from exc
 
 
+def _active_sprint_id(state_dir: Path, *, fail_closed: bool = False) -> str | None:
+    sprint_path = state_dir / "sprint.json"
+    try:
+        data = _read_regular_json_strict(
+            sprint_path,
+            label="sprint state",
+            corrupt_code="sprint_state_corrupt",
+        )
+    except WorktreeError:
+        if fail_closed:
+            raise
+        return None
+    if data is None:
+        return None
+    raw_status = data.get("status")
+    if not isinstance(raw_status, str):
+        if fail_closed:
+            raise WorktreeError(
+                f"Refusing to clean while sprint state '{sprint_path}' is missing a string 'status'.",
+                code="sprint_state_corrupt",
+            )
+        return None
+    if raw_status.strip().lower() != "active":
+        return None
+    sid = data.get("sprint_id")
+    if not isinstance(sid, str) or not sid.strip():
+        if fail_closed:
+            raise WorktreeError(
+                f"Refusing to clean while active sprint state '{sprint_path}' is missing a valid 'sprint_id'.",
+                code="sprint_state_corrupt",
+            )
+        return None
+    return sid.strip()
+
+
+def _list_orphan_run_dirs(state: Path, active_sprint_id: str | None) -> list[str]:
+    runs_root = state / "runs"
+    if runs_root.is_symlink():
+        raise WorktreeError(f"Invalid .bcb/runs directory '{runs_root}': symlink is forbidden.", code="symlink_rejected")
+    if not runs_root.exists():
+        return []
+    if not runs_root.is_dir():
+        raise WorktreeError(f"Invalid .bcb/runs path '{runs_root}': not a directory.", code="sprint_state_corrupt")
+    orphans: list[str] = []
+    for entry in sorted(runs_root.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            _assert_inside(entry, runs_root)
+        except WorktreeError:
+            continue
+        if active_sprint_id and entry.name == active_sprint_id:
+            continue
+        orphans.append(entry.name)
+    return orphans
+
+
 def _active_sprint_worktree_name(state_dir: Path, *, fail_closed: bool = False) -> str | None:
     sprint_path = state_dir / "sprint.json"
     try:
@@ -457,6 +514,20 @@ def _strict_lease_lock(lease_registry: ProcessLeaseRegistry) -> Iterator[Process
         raise WorktreeError(str(exc), code=code) from exc
 
 
+@contextmanager
+def _strict_sprint_lock(sprint_lock_target: Path) -> Iterator[None]:
+    try:
+        with AtomicFileLock(sprint_lock_target, timeout_seconds=5.0):
+            yield
+    except LockError as exc:
+        code = (
+            exc.code
+            if exc.code in ("symlink_rejected", "lock_timeout", "lock_io_error")
+            else "sprint_state_corrupt"
+        )
+        raise WorktreeError(str(exc), code=code) from exc
+
+
 def _read_live_lease_ids_strict(lease_registry: ProcessLeaseRegistry, *, acquire_lock: bool) -> set[str]:
     try:
         recs = lease_registry.list_active_strict(acquire_lock=acquire_lock)
@@ -551,7 +622,7 @@ def clean_sprint_artifacts(
     dry_run: bool = False,
     progress_out: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed prune of orphaned `.bcb/worktrees/*` and `.bcb/caches/*` with zero writes on `dry_run`."""
+    """Fail-closed prune of orphaned `.bcb/worktrees/*`, `.bcb/caches/*`, and `.bcb/runs/*` with zero writes on `dry_run`."""
     raw_state = Path(state_dir)
     if raw_state.is_symlink():
         raise WorktreeError(f"Invalid .bcb directory '{raw_state}': symlink is forbidden.", code="symlink_rejected")
@@ -560,6 +631,7 @@ def clean_sprint_artifacts(
             "active_sprint_worktree": None,
             "reclaimed_worktrees": [],
             "removed_caches": [],
+            "removed_run_dirs": [],
         }
     if not raw_state.is_dir():
         raise WorktreeError(f"Invalid .bcb path '{raw_state}': not a directory.", code="sprint_state_corrupt")
@@ -568,6 +640,7 @@ def clean_sprint_artifacts(
     state = Path(os.path.realpath(raw_state))
     wt_root = state / "worktrees"
     cache_root = state / "caches"
+    runs_root = state / "runs"
 
     if dry_run:
         active_sw, _, _, orphan_wts, orphan_caches = _snapshot_clean_state(
@@ -575,19 +648,24 @@ def clean_sprint_artifacts(
             lease_registry,
             acquire_lock=False,
         )
+        active_sid = _active_sprint_id(state, fail_closed=True)
+        orphan_runs = _list_orphan_run_dirs(state, active_sid)
         return {
             "active_sprint_worktree": active_sw,
             "reclaimed_worktrees": orphan_wts,
             "removed_caches": orphan_caches,
+            "removed_run_dirs": orphan_runs,
         }
 
     reclaimed_wts: list[str] = []
     removed_caches: list[str] = []
+    removed_runs: list[str] = []
     did_wt_op = False
 
     # Preflight strictly under lock BEFORE any disk mutation.
     with _strict_lease_lock(lease_registry):
         _, _, _, orphan_wts, _ = _snapshot_clean_state(state, lease_registry, acquire_lock=False)
+        _list_orphan_run_dirs(state, _active_sprint_id(state, fail_closed=True))
 
     # Re-check all guards (leases, sprint.json, bot-ledger.json) while holding lock across teardown.
     for wt_name in orphan_wts:
@@ -623,34 +701,55 @@ def clean_sprint_artifacts(
         _run_git(root, ["worktree", "prune"], check=False)
 
     with _strict_lease_lock(lease_registry):
-        post_sw, post_protected, post_live_wts, _, _ = _snapshot_clean_state(
-            state,
-            lease_registry,
-            acquire_lock=False,
-        )
-        if cache_root.is_dir():
-            expected_cache_real = Path(os.path.realpath(state)) / "caches"
-            cache_real = Path(os.path.realpath(cache_root))
-            if cache_real != expected_cache_real:
-                raise WorktreeError(f"Invalid .bcb/caches realpath '{cache_root}'.", code="symlink_rejected")
-            for entry in sorted(cache_root.iterdir()):
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                if entry.name in post_protected or entry.name in post_live_wts:
-                    continue
-                try:
-                    Path(os.path.realpath(entry)).relative_to(cache_real)
-                except (OSError, ValueError):
-                    continue
-                shutil.rmtree(entry, ignore_errors=False)
-                removed_caches.append(entry.name)
-                if progress_out is not None:
-                    progress_out["removed_caches"].append(entry.name)
+        with _strict_sprint_lock(state / "sprint.json"):
+            post_sw, post_protected, post_live_wts, _, _ = _snapshot_clean_state(
+                state,
+                lease_registry,
+                acquire_lock=False,
+            )
+            if cache_root.is_dir():
+                expected_cache_real = Path(os.path.realpath(state)) / "caches"
+                cache_real = Path(os.path.realpath(cache_root))
+                if cache_real != expected_cache_real:
+                    raise WorktreeError(f"Invalid .bcb/caches realpath '{cache_root}'.", code="symlink_rejected")
+                for entry in sorted(cache_root.iterdir()):
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if entry.name in post_protected or entry.name in post_live_wts:
+                        continue
+                    try:
+                        Path(os.path.realpath(entry)).relative_to(cache_real)
+                    except (OSError, ValueError):
+                        continue
+                    shutil.rmtree(entry, ignore_errors=False)
+                    removed_caches.append(entry.name)
+                    if progress_out is not None:
+                        progress_out["removed_caches"].append(entry.name)
+            post_sid = _active_sprint_id(state, fail_closed=True)
+            orphan_runs = _list_orphan_run_dirs(state, post_sid)
+            if orphan_runs and runs_root.is_dir():
+                expected_runs_real = Path(os.path.realpath(state)) / "runs"
+                runs_real = Path(os.path.realpath(runs_root))
+                if runs_real != expected_runs_real:
+                    raise WorktreeError(f"Invalid .bcb/runs realpath '{runs_root}'.", code="symlink_rejected")
+                for rname in orphan_runs:
+                    entry = runs_root / rname
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    try:
+                        Path(os.path.realpath(entry)).relative_to(runs_real)
+                    except (OSError, ValueError):
+                        continue
+                    shutil.rmtree(entry, ignore_errors=False)
+                    removed_runs.append(rname)
+                    if progress_out is not None:
+                        progress_out.setdefault("removed_run_dirs", []).append(rname)
 
     return {
         "active_sprint_worktree": post_sw,
         "reclaimed_worktrees": reclaimed_wts,
         "removed_caches": removed_caches,
+        "removed_run_dirs": removed_runs,
     }
 
 

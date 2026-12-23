@@ -733,7 +733,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.11\.0"/);
+  assert.match(appSrc, /version: "1\.12\.0"/);
   // Workshop onRunBot must NOT kick user to Bots-Profile tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -1520,6 +1520,7 @@ function installNodeDomShim() {
       return new FakeHTMLElement(low);
     },
     createElementNS: (_ns, tag) => new FakeSVGElement(tag),
+    createDocumentFragment: () => new FakeElement("#document-fragment"),
     getElementById: (id) => docEl.querySelector(`#${id}`),
     querySelector: (sel) => docEl.querySelector(sel),
     querySelectorAll: (sel) => docEl.querySelectorAll(sel),
@@ -2321,6 +2322,260 @@ test("FR-P16-DOM: runtime Squad/All Bots, Spotlight, Bots-Profile unfiltered, Re
     assert.match(goalInp.value, /Retry stronger \(Deep Planning tier \(XHigh\)\)/);
     assert.equal(MODEL_RE.test(goalInp.value), false, "Run Task goal must not trigger MODEL_RE");
     assert.equal(MODEL_RE.test(bodyInp.value), false, "Run Task body must not trigger MODEL_RE");
+  } finally {
+    globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
+    await new Promise((r) => setTimeout(r, 25));
+    shim.restore();
+  }
+});
+
+test("FR-P17-DOM: Sample C Guided Command Rail, Sprint Stepper, Clean Now, Inbox/Detail, Pod Accordions & Settings", async () => {
+  const localSrcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "src");
+  const appSrc = fs.readFileSync(path.join(localSrcDir, "app.ts"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(localSrcDir, "styles.css"), "utf8");
+  assert.match(cssSrc, /@media\(max-width:639px\)\s*\{[^}]*\.bcb-c-shell\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(cssSrc, /\.bcb-c-rail/);
+  assert.match(cssSrc, /\.bcb-slide-inspector\[hidden\]\s*\{\s*display:\s*none\s*!important/);
+  assert.match(cssSrc, /\.bcb-inbox-item:focus-visible/);
+  assert.match(appSrc, /version: "1\.12\.0"/);
+
+  ensureTsLoaderHooks();
+  const shim = installNodeDomShim();
+  const { startDashboard } = await import("./src/app.ts");
+  try {
+    const root = shim.doc.createElement("div");
+    root.id = "bcb-test-v112";
+    shim.doc.body.appendChild(root);
+
+    const toolCalls = [];
+    let currentOrphans = {
+      worktree_count: 1,
+      cache_count: 1,
+      run_dir_count: 1,
+      worktrees: ["wt-orphan"],
+      caches: ["cache-orphan"],
+      run_dirs: ["sp-old"],
+      degraded: false,
+      error_code: null,
+    };
+    let currentPhase = "BUILD";
+    let currentStatus = "active";
+    const fakeApp = {
+      getHostContext() { return { theme: "dark" }; },
+      getHostCapabilities: () => ({ message: {}, serverTools: {} }),
+      async connect() {},
+      async callServerTool({ name, arguments: args }) {
+        toolCalls.push({ name, args });
+        if (name === "app_get_dashboard_state") {
+          return {
+            isError: false,
+            structuredContent: {
+              repo_path: "/tmp/repo-v112",
+              proposals: [
+                {
+                  proposal_id: "prop-a",
+                  bot_name: "builder",
+                  role: "bug_hunter",
+                  q_score: 0.92,
+                  s_test: 1,
+                  rebase_status: "CLEAN",
+                  merge_ready: true,
+                  integrity_error: null,
+                  files_touched: ["src/a.py"],
+                  blast_radius_loc: 14,
+                  summary: "Tighten parser bounds",
+                  patch_diff: "+ok",
+                  branch_name: "bcb/prop-a",
+                  created_at: "2026-12-23T10:00:00Z",
+                },
+                {
+                  proposal_id: "prop-b",
+                  bot_name: "ui-dev",
+                  role: "custom",
+                  q_score: 0.71,
+                  s_test: 0,
+                  rebase_status: "DIRTY",
+                  merge_ready: false,
+                  integrity_error: null,
+                  files_touched: ["ui/x.css"],
+                  blast_radius_loc: 42,
+                  summary: "Adjust spacing",
+                  patch_diff: "+css",
+                  branch_name: "bcb/prop-b",
+                  created_at: "2026-12-23T10:05:00Z",
+                },
+              ],
+              exceptions: [],
+              bots: [
+                { bot_key: "/tmp/repo-v112::pm", name: "project-manager", department: "command", role: "custom", model_tier: "tier_3_deep", enabled: true, status: "ok", stage: "idle", goal: "Coordinate sprints", runs_today: 1, last_run_at: null },
+                { bot_key: "/tmp/repo-v112::builder", name: "builder", department: "build", role: "bug_hunter", model_tier: "tier_2_balanced", enabled: true, status: "ok", stage: "worktree", goal: "Ship features", runs_today: 2, last_run_at: null },
+                { bot_key: "/tmp/repo-v112::auditor", name: "logic-auditor", department: "audit", role: "security_hunter", model_tier: "tier_3_deep", enabled: true, status: "ok", stage: "idle", goal: "Review diffs", runs_today: 1, last_run_at: null },
+                { bot_key: "/tmp/repo-v112::scout", name: "researcher", department: "research", role: "project_researcher", model_tier: "tier_1_local", enabled: false, status: "ok", stage: "idle", goal: "Read docs", runs_today: 0, last_run_at: null },
+              ],
+              sprint_state: {
+                version: 1,
+                sprint_id: "sp-v112",
+                status: currentStatus,
+                goal: "Build Guided Command Rail",
+                phase: currentPhase,
+                current_bot: "builder",
+                active_bots: [{ bot: "builder", department: "build", phase: currentPhase, stage: "worktree", owns: ["ui/**"], started_at: "2026-12-23T10:00:00Z" }],
+                participants: ["builder"],
+                shared_worktree: "/tmp/wt/sp-v112",
+                shared_branch: "bcb/sp-v112",
+                proposal_id: currentStatus === "completed" ? "prop-a" : null,
+                audit_loop: 1,
+                max_audit_loops: 3,
+                started_at: "2026-12-23T10:00:00Z",
+                updated_at: "2026-12-23T10:01:00Z",
+              },
+              orphan_summary: currentOrphans,
+              repo_config: {
+                default_mode: "semi",
+                default_model: "gemini-4-hydrogen",
+                default_thinking_effort: "high",
+                min_oracle_score: 0.75,
+                test_command: ["pytest", "-q"],
+                lint_command: [],
+                handoff_mode: "full_file",
+                max_diff_loc_per_submit: 3000,
+                max_changed_files_per_submit: 50,
+              },
+              ui_state: { selected_repo: "/tmp/repo-v112", active_tab: "workshop", expanded_id: null, filter_role: "all", workshop_theme: "studio" },
+            },
+          };
+        }
+        if (name === "app_preview_action") {
+          return {
+            isError: false,
+            structuredContent: {
+              approval_id: `tok-${args.action}`,
+              expires_at: new Date(Date.now() + 300_000).toISOString(),
+              proposal_id: "",
+              action: args.action,
+              preview: { merge_ready: true, rebase_status: "CLEAN", dry_run_ok: true, detail: `Preview ${args.action}` },
+            },
+          };
+        }
+        if (name === "app_confirm_action") {
+          if (args.approval_id === "tok-clean_orphans") {
+            currentOrphans = { worktree_count: 0, cache_count: 0, run_dir_count: 0, worktrees: [], caches: [], run_dirs: [], degraded: false, error_code: null };
+          }
+          return { isError: false, structuredContent: { outcome: "ok", action: "clean_orphans", detail: "Removed 3 orphan artifact(s)." } };
+        }
+        if (name === "app_save_ui_state") return { isError: false, structuredContent: { saved: true } };
+        return { isError: false, structuredContent: {} };
+      },
+      async sendMessage() { return { isError: false }; },
+      async updateModelContext() {},
+    };
+
+    await startDashboard(root, { app: fakeApp });
+
+    // 1. Sample C left rail & all controls accessible
+    assert.ok(root.querySelector(".bcb-c-rail"));
+    assert.ok(root.querySelector('[data-focus-key="header:repo-switcher"]'));
+    assert.ok(root.querySelector('[data-focus-key="header:settings"]'));
+    assert.ok(root.querySelector('[data-focus-key="header:guide"]'));
+    assert.ok(root.querySelector(".bcb-workshop-dock"));
+    assert.ok(root.querySelector('[data-focus-key="workshop:simulate-toggle"]'));
+
+    // 2. Sprint Stepper maps BUILD -> Step 2 active, Step 1 done, and phases switch cleanly
+    const step1 = root.querySelector('[data-step="1"]');
+    const step2 = root.querySelector('[data-step="2"]');
+    assert.ok(step1?.className.includes("is-done"));
+    assert.ok(step2?.className.includes("is-active"));
+
+    // 2b. Opening station inspector via legend chip and closing with Escape hides .bcb-slide-inspector
+    const alertChip = root.querySelector('[data-station-id="stuck_alarm"]');
+    assert.ok(alertChip);
+    alertChip.click();
+    const slideInsp = root.querySelector(".bcb-slide-inspector");
+    assert.ok(slideInsp && slideInsp.getAttribute("hidden") === null, "Clicking a station must open .bcb-slide-inspector");
+    root.querySelector(".bcb-workshop-shell")?.dispatchEvent(new shim.FakeEvent("keydown", { key: "Escape" }));
+    assert.equal(slideInsp.getAttribute("hidden"), "hidden", "Escape must close .bcb-slide-inspector");
+
+    // 2c. Verify remaining Sprint Stepper phase transitions (PLAN, AUDIT, SUBMIT, completed, aborted)
+    for (const [phase, status, expectActive, expectDone] of [
+      ["PLAN", "active", "1", []],
+      ["AUDIT", "active", "3", ["1", "2"]],
+      ["SUBMIT", "active", "4", ["1", "2", "3"]],
+      ["SUBMIT", "completed", null, ["1", "2", "3", "4"]],
+      ["ABORT", "aborted", null, []],
+    ]) {
+      currentPhase = phase;
+      currentStatus = status;
+      root.querySelector('[data-focus-key="header:refresh"]')?.click();
+      await new Promise((r) => setTimeout(r, 20));
+      if (expectActive) {
+        assert.ok(root.querySelector(`[data-step="${expectActive}"]`)?.className.includes("is-active"), `${phase}/${status} must activate step ${expectActive}`);
+      }
+      for (const dn of expectDone) {
+        assert.ok(root.querySelector(`[data-step="${dn}"]`)?.className.includes("is-done"), `${phase}/${status} must mark step ${dn} done`);
+      }
+      if (status === "aborted") {
+        assert.match(root.querySelector(".bcb-stepper")?.textContent || "", /Aborted/);
+      }
+    }
+    currentPhase = "BUILD";
+    currentStatus = "active";
+    root.querySelector('[data-focus-key="header:refresh"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 3. Clean Now banner -> preview -> confirm hides banner at 0 orphans
+    const cleanBtn = root.querySelector('[data-focus-key="orphan:clean-now"]');
+    assert.ok(cleanBtn, "Clean Now banner must appear when orphan_summary total > 0");
+    cleanBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(toolCalls.some((c) => c.name === "app_preview_action" && c.args.action === "clean_orphans"));
+    root.querySelector("#bcb-confirm-submit")?.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(root.querySelector('[data-focus-key="orphan:clean-now"]'), null, "Clean Now banner must hide when orphan count reaches 0");
+
+    // 4. For Review Inbox/Detail split + j/k navigation + collapsed disclosures
+    const tablist = root.querySelector('[role="tablist"]');
+    tablist.dispatchEvent(new shim.FakeEvent("keydown", { key: "ArrowDown" }));
+    assert.equal(root.querySelector('[data-tab="morning_review"]')?.getAttribute("aria-selected"), "true");
+    assert.ok(root.querySelector(".bcb-review-split"));
+    assert.match(root.querySelector(".bcb-review-detail")?.textContent || "", /Ready to Merge/);
+    assert.match(root.querySelector(".bcb-review-detail")?.textContent || "", /Quality 92%/);
+    const disclosures = root.querySelectorAll("details.bcb-disclosure");
+    assert.equal(disclosures.length, 2);
+    assert.equal(disclosures.every((d) => d.getAttribute("open") === null), true);
+    shim.doc.dispatchEvent(new shim.FakeEvent("keydown", { key: "j" }));
+    assert.match(root.querySelector(".bcb-review-detail")?.textContent || "", /Needs Quick Check/);
+
+    // 5. Bots tab pod accordions (Command, Build, Audit, Research) & zero raw tier_* labels
+    root.querySelector('[data-tab="fleet"]')?.click();
+    const pods = root.querySelectorAll(".bcb-pod");
+    assert.equal(pods.length, 4);
+    assert.equal(/\btier_(1_local|2_balanced|3_deep)\b/.test(root.querySelector("#bcb-fleet-grid-wrap")?.textContent || ""), false);
+    root.querySelector('[data-focus-key="fleet:pod:build"]')?.click();
+    assert.equal(root.querySelector('[data-focus-key="fleet:pod:build"]')?.getAttribute("aria-expanded"), "false");
+
+    // 6. Settings handoff_mode & watchdog validation + payload
+    root.querySelector('[data-focus-key="header:settings"]')?.click();
+    const handoffSel = root.querySelector('[data-focus-key="drawer:handoff_mode"]');
+    assert.ok(handoffSel);
+    handoffSel.value = "balanced";
+    handoffSel.dispatchEvent(new shim.FakeEvent("change"));
+    root.querySelector('[data-focus-key="drawer:sec-checks"]')?.click();
+    const locInp = root.querySelector('[data-focus-key="drawer:max_diff_loc"]');
+    assert.ok(locInp);
+    locInp.value = "10";
+    locInp.dispatchEvent(new shim.FakeEvent("input"));
+    const prevCount = toolCalls.filter((c) => c.name === "app_preview_action").length;
+    root.querySelectorAll(".bcb-drawer button").find((b) => b.textContent === "Preview Changes")?.click();
+    assert.equal(toolCalls.filter((c) => c.name === "app_preview_action").length, prevCount, "Out-of-range max_diff_loc must be blocked");
+    assert.match(root.textContent, /Invalid Max Diff Size/);
+    root.querySelector('[data-focus-key="drawer:max_diff_loc"]').value = "4500";
+    root.querySelector('[data-focus-key="drawer:max_diff_loc"]')?.dispatchEvent(new shim.FakeEvent("input"));
+    root.querySelectorAll(".bcb-drawer button").find((b) => b.textContent === "Preview Changes")?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    const cfgCall = toolCalls.filter((c) => c.name === "app_preview_action" && c.args.action === "update_repo_config").at(-1);
+    assert.equal(cfgCall?.args?.payload?.handoff?.mode, "balanced");
+    assert.equal(cfgCall?.args?.payload?.watchdog?.max_diff_loc_per_submit, 4500);
+    assert.equal(cfgCall?.args?.payload?.watchdog?.max_changed_files_per_submit, 50);
   } finally {
     globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
     await new Promise((r) => setTimeout(r, 25));

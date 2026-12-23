@@ -207,6 +207,12 @@ export const FIELD_HELP_TIPS: Record<string, string> = {
     "Lets Smart Routing inspect screenshots during reviews (only active when Smart Routing and your API key are set).",
   memory_enabled:
     "Opt-in Cross-Project Memory (gemini-embedding-2) saves lessons into a local SQLite index so bots recall past fixes.",
+  handoff_mode:
+    "How much sprint text passes between bots. Full File saves uncut redacted notes in .bcb/runs/<sprint_id>/; Balanced and Compact stay inline.",
+  max_diff_loc_per_submit:
+    "Watchdog limit for changed lines per bot submit (50 to 50000). Default 3000 suits multi-file features.",
+  max_changed_files_per_submit:
+    "Watchdog limit for touched files per bot submit (1 to 500). Default 50 blocks runaway edits.",
 };
 
 export const WORKSHOP_ROOM_GUIDE: ReadonlyArray<{ station: string; plain: string }> = [
@@ -697,6 +703,9 @@ export function serializeRepoConfigDraft(
     | "decision_enabled"
     | "visual_qa_enabled"
     | "memory_enabled"
+    | "handoff_mode"
+    | "max_diff_loc_per_submit"
+    | "max_changed_files_per_submit"
   >,
 ): string {
   return JSON.stringify([
@@ -712,6 +721,9 @@ export function serializeRepoConfigDraft(
     Boolean(d.decision_enabled),
     Boolean(d.visual_qa_enabled),
     Boolean(d.memory_enabled),
+    d.handoff_mode ?? "full_file",
+    (d.max_diff_loc_per_submit ?? "3000").trim(),
+    (d.max_changed_files_per_submit ?? "50").trim(),
   ]);
 }
 

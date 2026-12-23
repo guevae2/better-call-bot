@@ -300,6 +300,9 @@ def test_dashboard_state_populates_bot_spec_metadata_and_repo_config(
         "test_command": ["pytest", "-q"],
         "lint_command": [],
         "model_tier_map": {},
+        "handoff_mode": "full_file",
+        "max_diff_loc_per_submit": 3000,
+        "max_changed_files_per_submit": 50,
     }
     assert len(state["bots"]) == 1
     bot = state["bots"][0]
@@ -647,6 +650,9 @@ def test_repo_config_update_preview_diff_confirm_and_archive(tmp_path: Path) -> 
         "test_command": ["pytest", "-q", "-x"],
         "lint_command": ["ruff", "check", "."],
         "model_tier_map": {},
+        "handoff_mode": "full_file",
+        "max_diff_loc_per_submit": 3000,
+        "max_changed_files_per_submit": 50,
     }
 
 
@@ -761,24 +767,24 @@ def test_ui_fleet_polling_guard_and_ide_auto_switch_in_source() -> None:
 
 
 def test_v1_1_0_version_parity_uv_lock_and_docs_lint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.11.0"
+    assert __version__ == "1.12.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.11.0"
+    assert pyproject["project"]["version"] == "1.12.0"
     assert pyproject["project"]["dependencies"] == ["fastmcp>=2.12.0", "pyyaml>=6.0"]
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.11.0"
+    assert plugin_json["version"] == "1.12.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.11.0"
+    assert ui_pkg["version"] == "1.12.0"
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.11.0"
+    assert ui_lock["version"] == "1.12.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.11.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.12.0"
 
     for doc_rel in (
         "README.md",
@@ -843,12 +849,15 @@ def test_corrupt_lease_entry_does_not_hide_live_leases_or_crash_cli(
     status_out = json.loads(capsys.readouterr().out)
     assert len(status_out["active_leases"]) == 1
 
-    assert cli.main(["doctor", "--repo", str(repo)]) == 0
-    capsys.readouterr()
+    assert cli.main(["doctor", "--repo", str(repo)]) == 1
+    doc_corrupt = json.loads(capsys.readouterr().out)
+    assert any("leases.json error:" in item for item in doc_corrupt["issues"])
 
     # 3. reclaim_stale purges corrupt entries without touching live lease
     reg.reclaim_stale(now=now_dt.timestamp())
     assert [r.lease_id for r in reg.list_active()] == ["live-lease"]
+    assert cli.main(["doctor", "--repo", str(repo)]) == 0
+    capsys.readouterr()
 
 
 def test_validate_backend_config_rejects_invalid_ports_and_control_chars(tmp_path: Path) -> None:

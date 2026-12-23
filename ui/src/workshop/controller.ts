@@ -78,6 +78,7 @@ export interface WorkshopControllerOptions {
   onOpenFleet: () => void;
   onAddBotInFleet: () => void;
   onRunBot?: (botKey: string) => void;
+  onToggleBot?: (botKey: string, nextEnabled: boolean) => void;
   onClearStuck?: (botKey: string) => void;
   onRetryStronger?: (botKey: string) => void;
   onCopyThread?: (convId: string) => void;
@@ -139,6 +140,13 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let streamOpen = false;
   let streamBotId: string | null = null;
   let roomGuideOpen = false;
+  let simulateRunning = false;
+  let simulateTick = 0;
+  let simulateTimer: number | null = null;
+  let lastInspectorTrigger: HTMLElement | null = null;
+  let lastInspectorFocusKey: string | null = null;
+  let lastInspectorStationId: string | null = null;
+  let inspectorWasOpen = false;
   let currentDpr = 0;
 
   const canvas = el("canvas", {
@@ -164,15 +172,25 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     },
   });
   const tooltipEl = el("div", { className: "bcb-workshop-tooltip", attrs: { hidden: "hidden" } });
-  const stageEl = el("div", { className: "bcb-workshop-stage" }, canvas, calloutsEl, moreBtnEl, tooltipEl);
+  const inspectorEl = el("aside", {
+    className: "bcb-workshop-inspector bcb-slide-inspector",
+    ariaLabel: "Bot inspector",
+    attrs: { hidden: "hidden", tabindex: "-1" },
+  });
+  const stageEl = el("div", { className: "bcb-workshop-stage" }, canvas, calloutsEl, moreBtnEl, tooltipEl, inspectorEl);
   const emptyCtaEl = el("div", {
     className: "bcb-workshop-empty-cta",
     attrs: { hidden: "hidden" },
+  });
+  const dockEl = el("div", {
+    className: "bcb-workshop-dock",
+    attrs: { role: "toolbar", "aria-label": "Workshop controls" },
   });
   const canvasFrameEl = el(
     "div",
     { className: "bcb-workshop-canvas-frame" },
     stageEl,
+    dockEl,
     emptyCtaEl,
   );
 
@@ -183,9 +201,19 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       type: "button",
       className: "bcb-btn bcb-btn-sm",
       dataset: { focusKey: "workshop:stream-toggle" },
-      attrs: { "aria-expanded": "false", title: "Toggle collapsible Live Stream panel" },
+      attrs: { "aria-expanded": "false", title: "Toggle collapsible Live Log panel" },
     },
-    "Stream",
+    "Live Log",
+  );
+  const simulateBtnEl = el(
+    "button",
+    {
+      type: "button",
+      className: "bcb-btn bcb-btn-sm",
+      dataset: { focusKey: "workshop:simulate-toggle" },
+      attrs: { "aria-pressed": "false", title: "Preview bot movement on the floor (read-only)" },
+    },
+    "Simulate",
   );
   const motionBtnEl = el("button", {
     type: "button",
@@ -281,13 +309,11 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   const legendBarEl = el("div", { className: "bcb-workshop-legend" });
   const streamPanelEl = el("aside", {
     className: "bcb-workshop-stream",
-    ariaLabel: "Live worker activity stream",
+    ariaLabel: "Live worker activity log",
     attrs: { hidden: "hidden", tabindex: "-1" },
   });
-  const inspectorEl = el("aside", {
-    className: "bcb-workshop-inspector",
-    ariaLabel: "Workshop inspector",
-  });
+
+  dockEl.replaceChildren(filterGroupEl, spotlightBtnEl, simulateBtnEl, streamBtnEl, themeGroupEl);
 
   const toolbarEl = el(
     "div",
@@ -295,22 +321,18 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     el(
       "div",
       { className: "bcb-workshop-toolbar-left" },
-      el("strong", {}, "Workshop Floor"),
+      el("strong", {}, "Workshop"),
       statusPillEl,
-      filterGroupEl,
-      spotlightBtnEl,
-      streamBtnEl,
       roomGuideBtnEl,
     ),
-    el("div", { className: "bcb-workshop-toolbar-right" }, themeGroupEl, motionBtnEl),
+    el("div", { className: "bcb-workshop-toolbar-right" }, motionBtnEl),
   );
 
   const stageWrapEl = el(
     "div",
     { className: "bcb-workshop-stage-wrap" },
-    streamPanelEl,
     canvasFrameEl,
-    inspectorEl,
+    streamPanelEl,
   );
 
   const rootEl = el(
@@ -358,6 +380,11 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (spotlightBtnEl.textContent !== spotLabel) spotlightBtnEl.textContent = spotLabel;
     spotlightBtnEl.classList.toggle("is-active", snap.spotlightEnabled);
     spotlightBtnEl.setAttribute("aria-pressed", snap.spotlightEnabled ? "true" : "false");
+
+    const simLabel = simulateRunning ? "Pause Sim" : "Simulate";
+    if (simulateBtnEl.textContent !== simLabel) simulateBtnEl.textContent = simLabel;
+    simulateBtnEl.classList.toggle("bcb-btn-primary", simulateRunning);
+    simulateBtnEl.setAttribute("aria-pressed", simulateRunning ? "true" : "false");
 
     for (const [id, btn] of themeButtons.entries()) {
       const act = id === snap.workshopTheme;
@@ -425,12 +452,13 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     });
     legendBarEl.replaceChildren(...chips);
     if (focusedStationId) {
-      const match = legendBarEl.querySelector(`[data-station-id="${focusedStationId}"]`) as HTMLElement | null;
+      const match = legendBarEl.querySelector(`[data-station-id="${escapeSelectorValue(focusedStationId)}"]`) as HTMLElement | null;
       match?.focus?.();
     }
   }
 
   function updateEmptyCta(snap: EngineSnapshot): void {
+    canvasFrameEl.classList.toggle("is-empty", snap.workers.length === 0);
     if (snap.workers.length > 0) {
       emptyCtaEl.setAttribute("hidden", "hidden");
       if (emptyCtaEl.childElementCount > 0) emptyCtaEl.replaceChildren();
@@ -591,7 +619,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         { className: "bcb-actions-group" },
         opts.onRunBot
           ? (() => {
-              const isWorking = ACTIVE_WORK_STAGES.has(w.stage) || lastBootingKeys.has(w.id);
+              const realStage = (rawBot ? (rawBot.stage ?? "idle") : (simulateRunning ? "idle" : w.stage)).toLowerCase();
+              const isWorking = ACTIVE_WORK_STAGES.has(realStage) || lastBootingKeys.has(w.id);
               return el(
                 "button",
                 {
@@ -613,6 +642,18 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
                 isWorking ? "Working..." : "Run / Summon",
               );
             })()
+          : null,
+        opts.onToggleBot && rawBot
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "bcb-btn bcb-btn-sm",
+                dataset: { focusKey: `workshop:toggle:${w.id}` },
+                onClick: () => opts.onToggleBot?.(w.id, !rawBot.enabled),
+              },
+              rawBot.enabled ? "Pause" : "Enable",
+            )
           : null,
         canClearStuck && opts.onRetryStronger
           ? el(
@@ -727,6 +768,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
                       {
                         type: "button",
                         className: "bcb-workshop-worker-row",
+                        dataset: { focusKey: `workshop:station-worker:${w.id}` },
                         onClick: () => {
                           engine.setSelectedTarget({
                             kind: "worker",
@@ -804,6 +846,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
                     {
                       type: "button",
                       className: "bcb-workshop-worker-row",
+                      dataset: { focusKey: `workshop:station-worker:${w.id}` },
                       onClick: () => {
                         engine.setSelectedTarget({
                           kind: "worker",
@@ -901,7 +944,83 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     );
   }
 
+  function escapeSelectorValue(raw: string): string {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(raw);
+    }
+    return raw.replace(/["\\]/g, "\\$&");
+  }
+
+  function isBlockingOverlayOpen(): boolean {
+    if (typeof document === "undefined") return false;
+    return Boolean(document.querySelector(".bcb-drawer") || document.querySelector('.bcb-tip-btn[aria-expanded="true"]'));
+  }
+
+  function isSimEligible(b: BotFleetItem): boolean {
+    return (
+      Boolean(b.enabled) &&
+      String(b.status || "").toUpperCase() !== "STUCK" &&
+      String(b.stage || "").toLowerCase() !== "stuck"
+    );
+  }
+
+  function closeInspectorAndRestoreFocus(): void {
+    const restoreEl = lastInspectorTrigger;
+    const restoreFocusKey = lastInspectorFocusKey;
+    const restoreStationId = lastInspectorStationId;
+    lastInspectorTrigger = null;
+    lastInspectorFocusKey = null;
+    lastInspectorStationId = null;
+    engine.setSelectedTarget(null);
+    let target: HTMLElement | null = null;
+    if (
+      restoreEl &&
+      restoreEl.isConnected &&
+      typeof restoreEl.focus === "function" &&
+      restoreEl !== document.body &&
+      !restoreEl.closest("[hidden]")
+    ) {
+      target = restoreEl;
+    }
+    if (!target && restoreFocusKey) {
+      target = rootEl.querySelector(`[data-focus-key="${escapeSelectorValue(restoreFocusKey)}"]`) as HTMLElement | null;
+    }
+    if (!target && restoreStationId) {
+      target = rootEl.querySelector(`[data-station-id="${escapeSelectorValue(restoreStationId)}"]`) as HTMLElement | null;
+    }
+    if (!target || target.closest("[hidden]")) target = canvas;
+    if (target && typeof target.focus === "function") {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        // Ignore detached element focus failures.
+      }
+    }
+  }
+
   function updateInspector(snap: EngineSnapshot): void {
+    const isOpen = snap.selectedTarget !== null;
+    const activeEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    const savedInspFocusKey =
+      activeEl && inspectorEl.contains(activeEl) ? activeEl.dataset?.focusKey ?? null : null;
+    if (isOpen && !inspectorWasOpen) {
+      if (activeEl && !inspectorEl.contains(activeEl)) {
+        lastInspectorTrigger = activeEl;
+        lastInspectorFocusKey = activeEl.dataset?.focusKey ?? null;
+        lastInspectorStationId = activeEl.dataset?.stationId ?? null;
+      }
+    } else if (!isOpen) {
+      lastInspectorTrigger = null;
+      lastInspectorFocusKey = null;
+      lastInspectorStationId = null;
+    }
+    inspectorWasOpen = isOpen;
+    if (isOpen) {
+      inspectorEl.removeAttribute("hidden");
+    } else {
+      inspectorEl.setAttribute("hidden", "hidden");
+    }
+
     const selKey = snap.selectedTarget
       ? snap.selectedTarget.kind === "worker"
         ? `w:${snap.selectedTarget.workerId}`
@@ -933,24 +1052,52 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
           el(
             "div",
             { className: "bcb-fleet-top" },
-            el("span", { className: "bcb-fl" }, "Worker Inspector"),
+            el("span", { className: "bcb-fl" }, "Bot Inspector"),
             el(
               "button",
               {
                 type: "button",
                 className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
+                ariaLabel: "Close inspector",
                 dataset: { focusKey: "workshop:clear-sel" },
-                onClick: () => engine.setSelectedTarget(null),
+                onClick: () => closeInspectorAndRestoreFocus(),
               },
-              "Clear",
+              "\u00d7",
             ),
           ),
           renderWorkerCard(w),
         );
+        if (savedInspFocusKey) {
+          (inspectorEl.querySelector(`[data-focus-key="${escapeSelectorValue(savedInspFocusKey)}"]`) as HTMLElement | null)?.focus?.({ preventScroll: true });
+        }
         return;
       }
     }
-    inspectorEl.replaceChildren(renderStationOrOverview(snap));
+    const headerBar = isOpen
+      ? el(
+          "div",
+          { className: "bcb-fleet-top" },
+          el("span", { className: "bcb-fl" }, "Station Inspector"),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
+              ariaLabel: "Close inspector",
+              dataset: { focusKey: "workshop:clear-sel" },
+              onClick: () => closeInspectorAndRestoreFocus(),
+            },
+            "\u00d7",
+          ),
+        )
+      : null;
+    inspectorEl.replaceChildren(
+      ...(headerBar ? [headerBar] : []),
+      renderStationOrOverview(snap),
+    );
+    if (savedInspFocusKey) {
+      (inspectorEl.querySelector(`[data-focus-key="${escapeSelectorValue(savedInspFocusKey)}"]`) as HTMLElement | null)?.focus?.({ preventScroll: true });
+    }
   }
 
   function clearHover(): void {
@@ -1061,7 +1208,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const activeCount = snap.workers.filter(
       (w) => ACTIVE_WORK_STAGES.has(w.stage) || lastBootingKeys.has(w.id),
     ).length;
-    const btnLabel = activeCount > 0 ? `Stream (${activeCount})` : "Stream";
+    const btnLabel = activeCount > 0 ? `Live Log (${activeCount})` : "Live Log";
     if (streamBtnEl.textContent !== btnLabel) streamBtnEl.textContent = btnLabel;
     if (!streamOpen) return;
 
@@ -1090,6 +1237,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               type: "button",
               className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
               ariaLabel: "Collapse stream panel",
+              dataset: { focusKey: "workshop:stream-close" },
               onClick: () => setStreamPanelOpen(false),
             },
             "\u00d7",
@@ -1110,7 +1258,8 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const selWorker = sorted.find((w) => w.id === streamBotId) ?? sorted[0];
     const { rawBot: selBot, rawStatusUpper: rawBotStatus, canClearStuck } = getBotClearableState(selWorker);
     const isBooting = lastBootingKeys.has(selWorker.id);
-    const isWorking = isBooting || ACTIVE_WORK_STAGES.has(selWorker.stage);
+    const realSelStage = (selBot ? (selBot.stage ?? "idle") : (simulateRunning ? "idle" : selWorker.stage)).toLowerCase();
+    const isWorking = isBooting || ACTIVE_WORK_STAGES.has(realSelStage);
     const isRunBlocked = canClearStuck || rawBotStatus === "ERROR" || selWorker.stage === "stuck";
     const threadInfo = Object.hasOwn(lastSummonedThreads, selWorker.id) ? lastSummonedThreads[selWorker.id] : undefined;
     const logs = Array.isArray(selBot?.stage_log) ? selBot.stage_log : [];
@@ -1118,6 +1267,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const streamSig = [
       selWorker.id,
       selWorker.stage,
+      realSelStage,
       selWorker.status,
       canClearStuck ? "1" : "0",
       selWorker.enabled ? "1" : "0",
@@ -1129,6 +1279,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     ].join("::");
     if (streamSig === lastStreamKey) return;
     lastStreamKey = streamSig;
+    const activeStreamEl = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    const savedStreamFocusKey =
+      activeStreamEl && streamPanelEl.contains(activeStreamEl) ? activeStreamEl.dataset?.focusKey ?? null : null;
     const prevFeedScrollTop =
       selWorker.id === lastStreamBotId
         ? (streamPanelEl.querySelector<HTMLElement>(".bcb-stream-feed")?.scrollTop ?? 0)
@@ -1143,6 +1296,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         {
           type: "button",
           className: `bcb-stream-bot-chip${w.id === selWorker.id ? " is-active" : ""}`,
+          dataset: { focusKey: `workshop:stream-bot:${w.id}` },
           title: `${w.name} (${compact})`,
           attrs: { "aria-pressed": w.id === selWorker.id ? "true" : "false" },
           onClick: () => {
@@ -1229,6 +1383,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
             type: "button",
             className: "bcb-btn bcb-btn-ghost bcb-btn-sm",
             ariaLabel: "Collapse stream panel",
+            dataset: { focusKey: "workshop:stream-close" },
             onClick: () => setStreamPanelOpen(false),
           },
           "\u00d7",
@@ -1245,6 +1400,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               {
                 type: "button",
                 className: "bcb-btn bcb-btn-primary bcb-btn-sm",
+                dataset: { focusKey: `workshop:stream-summon:${selWorker.id}` },
                 disabled: !selWorker.enabled || isRunBlocked || isWorking,
                 onClick: () => opts.onRunBot?.(selWorker.id),
               },
@@ -1252,7 +1408,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
             )
           : null,
         canClearStuck && opts.onClearStuck
-          ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", onClick: () => opts.onClearStuck?.(selWorker.id) }, "Clear STUCK")
+          ? el("button", { type: "button", className: "bcb-btn bcb-btn-danger bcb-btn-sm", dataset: { focusKey: `workshop:stream-clear-stuck:${selWorker.id}` }, onClick: () => opts.onClearStuck?.(selWorker.id) }, "Clear STUCK")
           : null,
         threadInfo?.conversationId && opts.onCopyThread
           ? el(
@@ -1260,6 +1416,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
               {
                 type: "button",
                 className: "bcb-btn bcb-btn-sm",
+                dataset: { focusKey: `workshop:stream-thread:${selWorker.id}` },
                 onClick: () => opts.onCopyThread?.(threadInfo.conversationId),
               },
               `Thread ${threadInfo.conversationId.slice(0, 6)}`,
@@ -1271,6 +1428,9 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     const nextFeedEl = streamPanelEl.querySelector<HTMLElement>(".bcb-stream-feed");
     if (nextFeedEl && prevFeedScrollTop > 0) {
       nextFeedEl.scrollTop = prevFeedScrollTop;
+    }
+    if (savedStreamFocusKey) {
+      (streamPanelEl.querySelector(`[data-focus-key="${escapeSelectorValue(savedStreamFocusKey)}"]`) as HTMLElement | null)?.focus?.({ preventScroll: true });
     }
   }
 
@@ -1470,9 +1630,26 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
   });
 
+  const SIM_STAGES: readonly string[] = ["pulling_inbox", "worktree", "running_tests", "scoring", "ready", "idle"];
+
+  function stopSimulate(): void {
+    simulateRunning = false;
+    if (simulateTimer !== null) {
+      window.clearInterval(simulateTimer);
+      simulateTimer = null;
+    }
+  }
+
   function applyFloorFilterAndSync(): void {
+    const sourceBots = simulateRunning
+      ? lastBots.map((b, idx) =>
+          isSimEligible(b)
+            ? { ...b, stage: SIM_STAGES[(simulateTick + idx) % SIM_STAGES.length] as BotFleetItem["stage"] }
+            : b,
+        )
+      : lastBots;
     const res = filterVisibleWorkshopBots({
-      bots: lastBots,
+      bots: sourceBots,
       sprintState: lastSprintState,
       proposals: lastProposals,
       bootingBotKeys: lastBootingKeys,
@@ -1519,6 +1696,32 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     setStreamPanelOpen(!streamOpen);
   });
 
+  simulateBtnEl.addEventListener("click", () => {
+    if (simulateRunning) {
+      stopSimulate();
+    } else {
+      if (!lastBots.some(isSimEligible)) {
+        return;
+      }
+      simulateRunning = true;
+      simulateTick = 1;
+      simulateTimer = window.setInterval(() => {
+        if (controllerDisposed) {
+          stopSimulate();
+          return;
+        }
+        if (!lastBots.some(isSimEligible)) {
+          stopSimulate();
+          applyFloorFilterAndSync();
+          return;
+        }
+        simulateTick += 1;
+        applyFloorFilterAndSync();
+      }, 1500);
+    }
+    applyFloorFilterAndSync();
+  });
+
   roomGuideBtnEl.addEventListener("click", () => {
     roomGuideOpen = !roomGuideOpen;
     roomGuideBtnEl.setAttribute("aria-expanded", roomGuideOpen ? "true" : "false");
@@ -1530,10 +1733,31 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
   });
 
+  const onDocumentEscape = (ev: KeyboardEvent): void => {
+    if (ev.key !== "Escape") return;
+    const snap = engine.getSnapshot();
+    if (!snap.visible || snap.hidden || snap.selectedTarget === null) return;
+    if (isBlockingOverlayOpen()) return;
+    closeInspectorAndRestoreFocus();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("keydown", onDocumentEscape);
+  }
+
+  rootEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && engine.getSnapshot().selectedTarget !== null && !isBlockingOverlayOpen()) {
+      ev.stopPropagation();
+      closeInspectorAndRestoreFocus();
+    }
+  });
+
   canvas.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      engine.setSelectedTarget(null);
-    } else if (ev.key === "t" || ev.key === "T") {
+      if (engine.getSnapshot().selectedTarget !== null && !isBlockingOverlayOpen()) {
+        ev.stopPropagation();
+        closeInspectorAndRestoreFocus();
+      }
+    } else if ((ev.key === "t" || ev.key === "T") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       const cur = engine.getSnapshot().workshopTheme;
       const idx = THEME_OPTIONS.findIndex((o) => o.id === cur);
       const next = THEME_OPTIONS[(idx + 1) % THEME_OPTIONS.length].id;
@@ -1591,12 +1815,21 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       lastSprintState = input.sprintState ?? null;
       lastBootingKeys = input.bootingBotKeys ?? new Set();
       lastSummonedThreads = input.summonedThreads ?? Object.create(null);
+      if (simulateRunning && !lastBots.some(isSimEligible)) {
+        stopSimulate();
+      }
       applyFloorFilterAndSync();
       updateCanvasScale();
     },
     setVisible(visible: boolean): void {
       if (controllerDisposed) return;
-      if (!visible) clearHover();
+      if (!visible) {
+        clearHover();
+        if (simulateRunning) {
+          stopSimulate();
+          applyFloorFilterAndSync();
+        }
+      }
       engine.setVisible(visible);
       if (visible) {
         if (typeof queueMicrotask === "function") {
@@ -1610,7 +1843,13 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     },
     setHidden(hidden: boolean): void {
       if (controllerDisposed) return;
-      if (hidden) clearHover();
+      if (hidden) {
+        clearHover();
+        if (simulateRunning) {
+          stopSimulate();
+          applyFloorFilterAndSync();
+        }
+      }
       engine.setHidden(hidden);
     },
     setTheme(theme: ThemeMode): void {
@@ -1623,6 +1862,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     },
     dispose(): void {
       controllerDisposed = true;
+      stopSimulate();
       engine.dispose();
       resizeObserver?.disconnect();
       if (motionQuery && typeof motionQuery.removeEventListener === "function") {
@@ -1631,6 +1871,13 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       if (typeof window !== "undefined") {
         window.removeEventListener("resize", onWindowResize);
       }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("keydown", onDocumentEscape);
+      }
+      lastInspectorTrigger = null;
+      lastInspectorFocusKey = null;
+      lastInspectorStationId = null;
+      lastPointerClient = null;
     },
   };
 }

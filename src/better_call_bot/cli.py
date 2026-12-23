@@ -3574,34 +3574,43 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         load_repo_config(bcb_dir / "config.yaml", repo_root=repo)
     except BotSpecError as exc:
-        issues.append(f"config.yaml error: {exc}")
+        issues.append(f"config.yaml error: {redact_secrets(str(exc))}")
 
     ledger_path = bcb_dir / "bot-ledger.json"
-    if ledger_path.exists():
-        try:
-            ledger = locking.read_json_locked(ledger_path, default=lambda: {"version": 1, "bots": {}})
-            if not isinstance(ledger, dict) or not isinstance(ledger.get("bots"), dict):
+    try:
+        ledger = locking.read_regular_json_strict(
+            ledger_path, "bot-ledger.json", corrupt_code="ledger_corrupt"
+        )
+        if ledger is not None:
+            if not isinstance(ledger.get("bots"), dict):
                 issues.append("bot-ledger.json malformed: missing 'bots' mapping")
             else:
                 for b_key, entry in ledger["bots"].items():
                     if isinstance(entry, dict) and entry.get("status") == "STUCK":
-                        issues.append(f"ledger bot '{b_key}' is marked STUCK")
-        except (OSError, json.JSONDecodeError, locking.LockError) as exc:
-            issues.append(f"bot-ledger.json error: {exc}")
+                        issues.append(f"ledger bot '{redact_secrets(str(b_key))}' is marked STUCK")
+    except locking.LockError as exc:
+        issues.append(f"bot-ledger.json error: {redact_secrets(str(exc))}")
+
+    sprint_path = bcb_dir / "sprint.json"
+    try:
+        locking.read_regular_json_strict(
+            sprint_path, "sprint state", corrupt_code="sprint_state_corrupt"
+        )
+    except locking.LockError as exc:
+        issues.append(f"sprint.json error: {redact_secrets(str(exc))}")
 
     leases_path = bcb_dir / "leases.json"
     stale_leases = 0
-    if leases_path.exists():
-        try:
-            reg = locking.ProcessLeaseRegistry(leases_path)
-            now_ts = time.time()
-            for rec in reg.list_active():
-                if (now_ts - rec.acquired_at) > reg.ttl_seconds or not locking.is_pid_alive(
-                    rec.pid, rec.process_start_time
-                ):
-                    stale_leases += 1
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, locking.LockError) as exc:
-            issues.append(f"leases.json error: {exc}")
+    try:
+        reg = locking.ProcessLeaseRegistry(leases_path)
+        now_ts = time.time()
+        for rec in reg.list_active_strict(acquire_lock=False):
+            if (now_ts - rec.acquired_at) > reg.ttl_seconds or not locking.is_pid_alive(
+                rec.pid, rec.process_start_time
+            ):
+                stale_leases += 1
+    except locking.LockError as exc:
+        issues.append(f"leases.json error: {redact_secrets(str(exc))}")
 
     worktrees_dir = bcb_dir / "worktrees"
     if worktrees_dir.is_symlink():
@@ -3621,7 +3630,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             try:
                 load_bot_spec(md, bots_dir)
             except BotSpecError as exc:
-                issues.append(f"{md.name}: {exc}")
+                issues.append(f"{md.name}: {redact_secrets(str(exc))}")
 
     adapter = resolve_adapter(repo, mode=_resolve_cli_adapter_mode(args))
     targets = adapter.discover_workspaces()
@@ -3636,14 +3645,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         wake_thread = watcher.inspect_watch_thread(repo)
     except (LintError, ValueError, OSError) as exc:
-        issues.append(f"wake_thread error: {exc}")
+        red_err = redact_secrets(str(exc))
+        issues.append(f"wake_thread error: {red_err}")
         wake_thread = {
             "status": "error",
             "active": False,
             "exists": False,
             "needs_rotation": False,
-            "warning": str(exc),
-            "error": str(exc),
+            "warning": red_err,
+            "error": red_err,
         }
 
     report: dict[str, Any] = {
@@ -4086,6 +4096,15 @@ def build_parser() -> argparse.ArgumentParser:
     wd_swp.add_argument("--auto-trip-stuck", action="store_true", help="Atomically mark stalled active bots STUCK with last_failure_sig=watchdog_stall_timeout.")
     wd_swp.add_argument("--json", action="store_true")
 
+    wd_vis = wd_sub.add_parser("visual-check", help="Run optional local desktop+mobile DOM overlap/overflow check.")
+    wd_vis.add_argument("--repo", default=".", help="Target repository path.")
+    wd_vis.add_argument("--worktree", default=None, help="Optional worktree path (defaults to --repo).")
+    wd_vis_target = wd_vis.add_mutually_exclusive_group(required=True)
+    wd_vis_target.add_argument("--html", default=None, help="Worktree-relative .html/.htm file path.")
+    wd_vis_target.add_argument("--url", default=None, help="Loopback http(s) URL (127.0.0.1 / ::1 / localhost).")
+    wd_vis.add_argument("--timeout", type=int, default=30, help="Hard timeout in seconds (1..30).")
+    wd_vis.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -4425,7 +4444,7 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             bcb_dir = _state_dir(repo)
             dry_run = bool(getattr(args, "dry_run", False))
             lease_reg = locking.ProcessLeaseRegistry(bcb_dir / "leases.json")
-            progress: dict[str, list[str]] = {"reclaimed_worktrees": [], "removed_caches": []}
+            progress: dict[str, list[str]] = {"reclaimed_worktrees": [], "removed_caches": [], "removed_run_dirs": []}
             audit_warning: str | None = None
             try:
                 try:
@@ -4437,7 +4456,11 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                         progress_out=progress,
                     )
                 finally:
-                    if not dry_run and (progress["reclaimed_worktrees"] or progress["removed_caches"]):
+                    if not dry_run and (
+                        progress["reclaimed_worktrees"]
+                        or progress["removed_caches"]
+                        or progress["removed_run_dirs"]
+                    ):
                         try:
                             actions._append_audit_event(
                                 repo,
@@ -4447,16 +4470,37 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                                     "outcome": "cleaned",
                                     "reclaimed_worktrees": list(progress["reclaimed_worktrees"]),
                                     "removed_caches": list(progress["removed_caches"]),
+                                    "removed_run_dirs": list(progress["removed_run_dirs"]),
                                     "detail": (
-                                        f"Pruned {len(progress['reclaimed_worktrees'])} worktree(s) "
-                                        f"and {len(progress['removed_caches'])} cache dir(s)."
+                                        f"Pruned {len(progress['reclaimed_worktrees'])} worktree(s), "
+                                        f"{len(progress['removed_caches'])} cache dir(s), and "
+                                        f"{len(progress['removed_run_dirs'])} run folder(s)."
                                     ),
                                 },
                             )
                         except Exception as audit_exc:
                             audit_warning = redact_secrets(str(audit_exc))
-            except worktree.WorktreeError as exc:
-                raise sprint.SprintError(str(exc), code=exc.code) from exc
+            except (worktree.WorktreeError, OSError, locking.LockError) as exc:
+                err_code = getattr(exc, "code", None) or "sprint_io_error"
+                if getattr(args, "json", False) and (
+                    progress["reclaimed_worktrees"]
+                    or progress["removed_caches"]
+                    or progress["removed_run_dirs"]
+                    or audit_warning
+                ):
+                    err_payload: dict[str, Any] = {
+                        "ok": False,
+                        "error": err_code,
+                        "detail": redact_secrets(str(exc)),
+                        "reclaimed_worktrees": list(progress["reclaimed_worktrees"]),
+                        "removed_caches": list(progress["removed_caches"]),
+                        "removed_run_dirs": list(progress["removed_run_dirs"]),
+                    }
+                    if audit_warning:
+                        err_payload["audit_warning"] = audit_warning
+                    print(json.dumps(err_payload), file=sys.stderr)
+                    return 1
+                raise sprint.SprintError(str(exc), code=err_code) from exc
 
             clean_out: dict[str, Any] = {
                 "ok": True,
@@ -4465,6 +4509,7 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                 "active_sprint_worktree": clean_res["active_sprint_worktree"],
                 "reclaimed_worktrees": clean_res["reclaimed_worktrees"],
                 "removed_caches": clean_res["removed_caches"],
+                "removed_run_dirs": list(clean_res.get("removed_run_dirs") or []),
             }
             if audit_warning:
                 clean_out["audit_warning"] = audit_warning
@@ -4473,8 +4518,9 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
             else:
                 verb = "Would prune" if dry_run else "Pruned"
                 print(
-                    f"{verb} {len(clean_out['reclaimed_worktrees'])} worktree(s) "
-                    f"and {len(clean_out['removed_caches'])} cache dir(s)."
+                    f"{verb} {len(clean_out['reclaimed_worktrees'])} worktree(s), "
+                    f"{len(clean_out['removed_caches'])} cache dir(s), and "
+                    f"{len(clean_out['removed_run_dirs'])} run folder(s)."
                 )
             return 0
         else:
@@ -4820,6 +4866,42 @@ def _cmd_watchdog(args: argparse.Namespace) -> int:
                     f"Watchdog sweep: {len(res['stalled'])} stalled, "
                     f"{len(res['tripped_stuck'])} tripped STUCK."
                 )
+            return 0
+
+        if args.watchdog_action == "visual-check":
+            wt_arg = getattr(args, "worktree", None)
+            wt_dir = _resolve_safe_worktree_dir(str(wt_arg), repo, label="--worktree") if wt_arg else repo
+            raw_timeout = getattr(args, "timeout", 30)
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or not (1 <= raw_timeout <= 30):
+                err_msg = "--timeout must be an integer in [1, 30]."
+                print(
+                    json.dumps({"ok": False, "error": "invalid_timeout", "detail": err_msg}, indent=2)
+                    if args.json
+                    else f"Error: {err_msg}",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                vis_res = watchdog.run_visual_overlap_check(
+                    wt_dir,
+                    html_rel_path=getattr(args, "html", None),
+                    loopback_url=getattr(args, "url", None),
+                    timeout_seconds=raw_timeout,
+                )
+            except watchdog.VisualCheckContainmentError as exc:
+                err_msg = redact_secrets(str(exc))
+                print(
+                    json.dumps({"ok": False, "error": exc.code, "detail": err_msg}, indent=2)
+                    if args.json
+                    else f"Error: {err_msg}",
+                    file=sys.stderr,
+                )
+                return 2
+            print(json.dumps(vis_res, indent=2) if args.json else (
+                f"Visual check skipped ({vis_res.get('reason')})."
+                if vis_res.get("skipped")
+                else f"Visual check {'passed' if vis_res.get('passed') else 'found issues'} ({len(vis_res.get('issues') or [])})."
+            ))
             return 0
 
         if args.watchdog_action != "check":

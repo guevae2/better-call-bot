@@ -1036,9 +1036,12 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
         explicit_bot_owns={"builder": ["src/**"], "ui-designer": ["ui/**"]},
     )
     script = orchestrator.render_antigravity_workflow_script(plan)
-    assert "_format_fix_findings(pair[1], max_chars=12000)" in script
-    assert "_format_fix_findings(builder_fixes[fb_name][1], max_chars=8000)" in script
-    assert "max_extra_chars=8500" in script
+    assert 'FINDINGS_MAX_CHARS = int(HANDOFF_CFG.get("findings_max_chars") or 12000)' in script
+    assert 'RESCUE_FINDINGS_MAX_CHARS = int(HANDOFF_CFG.get("rescue_findings_max_chars") or 8000)' in script
+    assert 'RESCUE_EXTRA_MAX_CHARS = int(HANDOFF_CFG.get("rescue_extra_max_chars") or 8500)' in script
+    assert "_format_fix_findings(pair[1], max_chars=FINDINGS_MAX_CHARS)" in script
+    assert "_format_fix_findings(builder_fixes[fb_name][1], max_chars=RESCUE_FINDINGS_MAX_CHARS)" in script
+    assert "max_extra_chars=RESCUE_EXTRA_MAX_CHARS" in script
     assert 'report["cleanup_hint"]' in script
     assert '"--rescue-attempted"' in script
     assert "stage_target = rescue_bot" in script
@@ -1137,6 +1140,8 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
         "WORKTREE": str(repo),
         "SPRINT_ID": "sp-rescue-full",
         "AUTO_RESCUE_ENABLED": True,
+        "RESCUE_EXTRA_MAX_CHARS": 8500,
+        "_write_handoff_file": lambda *_a, **_k: None,
         "contract_block": "",
         "rescue_counts": {},
         "report": {"auto_rescues": []},

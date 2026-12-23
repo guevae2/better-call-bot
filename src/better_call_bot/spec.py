@@ -193,6 +193,89 @@ class IntelligenceConfig:
     memory: MemoryIntelligenceConfig = field(default_factory=MemoryIntelligenceConfig)
 
 
+VALID_HANDOFF_MODES: tuple[str, ...] = ("compact", "balanced", "full_file")
+HANDOFF_ARTIFACT_MAX_BYTES = 524_288
+WATCHDOG_MIN_CHANGED_FILES = 1
+WATCHDOG_MAX_CHANGED_FILES = 500
+WATCHDOG_MIN_DIFF_LOC = 50
+WATCHDOG_MAX_DIFF_LOC = 50000
+HANDOFF_BOUNDS: dict[str, tuple[int, int]] = {
+    "goal_max_chars": (240, 16000),
+    "contract_max_bytes": (1024, 16384),
+    "findings_max_chars": (1500, 48000),
+    "rescue_extra_max_chars": (1500, 32000),
+    "artifact_max_bytes": (8192, 2_097_152),
+}
+
+HANDOFF_PRESETS: dict[str, dict[str, Any]] = {
+    "compact": {
+        "goal_max_chars": 1000,
+        "contract_max_bytes": 2048,
+        "findings_max_chars": 4000,
+        "rescue_findings_max_chars": 3000,
+        "rescue_extra_max_chars": 3500,
+        "write_files": False,
+    },
+    "balanced": {
+        "goal_max_chars": 4000,
+        "contract_max_bytes": 4096,
+        "findings_max_chars": 12000,
+        "rescue_findings_max_chars": 8000,
+        "rescue_extra_max_chars": 8500,
+        "write_files": False,
+    },
+    "full_file": {
+        "goal_max_chars": 16000,
+        "contract_max_bytes": 4096,
+        "findings_max_chars": 12000,
+        "rescue_findings_max_chars": 8000,
+        "rescue_extra_max_chars": 8500,
+        "write_files": True,
+    },
+}
+
+
+@dataclass(frozen=True)
+class HandoffConfig:
+    mode: str = "full_file"
+    goal_max_chars: int | None = None
+    contract_max_bytes: int | None = None
+    findings_max_chars: int | None = None
+    rescue_extra_max_chars: int | None = None
+    artifact_max_bytes: int = HANDOFF_ARTIFACT_MAX_BYTES
+
+
+def _validate_handoff_int(key: str, value: Any, *, allow_none: bool, path: Path | None = None) -> int | None:
+    if value is None and allow_none:
+        return None
+    lo, hi = HANDOFF_BOUNDS[key]
+    if isinstance(value, bool) or not isinstance(value, int) or not (lo <= value <= hi):
+        suffix = " or null" if allow_none else ""
+        raise BotSpecError(
+            f"config.handoff.{key} must be an integer in [{lo}, {hi}]{suffix}.",
+            line=1,
+            path=path,
+        )
+    return value
+
+
+def resolve_handoff_limits(cfg: HandoffConfig | None = None) -> dict[str, Any]:
+    """Resolve effective handoff envelope limits and file-backed mode from `HandoffConfig`."""
+    hc = cfg or HandoffConfig()
+    if not isinstance(hc.mode, str) or hc.mode not in HANDOFF_PRESETS:
+        raise BotSpecError(f"config.handoff.mode must be one of {list(VALID_HANDOFF_MODES)}.", line=1)
+    mode = hc.mode
+    base = dict(HANDOFF_PRESETS[mode])
+    base["mode"] = mode
+    for key in ("goal_max_chars", "contract_max_bytes", "findings_max_chars", "rescue_extra_max_chars"):
+        checked = _validate_handoff_int(key, getattr(hc, key), allow_none=True)
+        if checked is not None:
+            base[key] = checked
+    art_checked = _validate_handoff_int("artifact_max_bytes", hc.artifact_max_bytes, allow_none=False)
+    base["artifact_max_bytes"] = art_checked
+    return base
+
+
 @dataclass(frozen=True)
 class WatchdogConfig:
     stage_stall_seconds: int = 900
@@ -217,6 +300,7 @@ class RepoConfig:
     model_tier_map: dict[str, str] = field(default_factory=dict)
     intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
     watchdog: WatchdogConfig = field(default_factory=WatchdogConfig)
+    handoff: HandoffConfig = field(default_factory=HandoffConfig)
 
 
 @dataclass(frozen=True)
@@ -980,20 +1064,38 @@ def load_repo_config(
     if raw_watchdog is not None:
         if not isinstance(raw_watchdog, dict):
             raise BotSpecError("config.watchdog must be a mapping.", line=1, path=p)
+        allowed_w_keys = {
+            "stage_stall_seconds",
+            "max_changed_files_per_submit",
+            "max_diff_loc_per_submit",
+            "alignment_min_confidence",
+            "auto_rescue_enabled",
+        }
+        extra_w = sorted(set(raw_watchdog.keys()) - allowed_w_keys)
+        if extra_w:
+            raise BotSpecError(f"Unknown keys under config.watchdog: {', '.join(extra_w)}.", line=1, path=p)
         w_stall = raw_watchdog.get("stage_stall_seconds", 900)
         if isinstance(w_stall, bool) or not isinstance(w_stall, int) or not (60 <= w_stall <= 86400):
             raise BotSpecError("config.watchdog.stage_stall_seconds must be an integer in [60, 86400].", line=1, path=p)
         w_max_files = raw_watchdog.get("max_changed_files_per_submit", 50)
-        if isinstance(w_max_files, bool) or not isinstance(w_max_files, int) or not (1 <= w_max_files <= 500):
+        if (
+            isinstance(w_max_files, bool)
+            or not isinstance(w_max_files, int)
+            or not (WATCHDOG_MIN_CHANGED_FILES <= w_max_files <= WATCHDOG_MAX_CHANGED_FILES)
+        ):
             raise BotSpecError(
-                "config.watchdog.max_changed_files_per_submit must be an integer in [1, 500].",
+                f"config.watchdog.max_changed_files_per_submit must be an integer in [{WATCHDOG_MIN_CHANGED_FILES}, {WATCHDOG_MAX_CHANGED_FILES}].",
                 line=1,
                 path=p,
             )
         w_max_loc = raw_watchdog.get("max_diff_loc_per_submit", 3000)
-        if isinstance(w_max_loc, bool) or not isinstance(w_max_loc, int) or not (50 <= w_max_loc <= 50000):
+        if (
+            isinstance(w_max_loc, bool)
+            or not isinstance(w_max_loc, int)
+            or not (WATCHDOG_MIN_DIFF_LOC <= w_max_loc <= WATCHDOG_MAX_DIFF_LOC)
+        ):
             raise BotSpecError(
-                "config.watchdog.max_diff_loc_per_submit must be an integer in [50, 50000].",
+                f"config.watchdog.max_diff_loc_per_submit must be an integer in [{WATCHDOG_MIN_DIFF_LOC}, {WATCHDOG_MAX_DIFF_LOC}].",
                 line=1,
                 path=p,
             )
@@ -1020,6 +1122,59 @@ def load_repo_config(
             auto_rescue_enabled=w_auto_rescue,
         )
 
+    raw_handoff = data.get("handoff")
+    handoff_cfg = HandoffConfig()
+    if raw_handoff is not None:
+        if not isinstance(raw_handoff, dict):
+            raise BotSpecError("config.handoff must be a mapping.", line=1, path=p)
+        allowed_h_keys = {
+            "mode",
+            "goal_max_chars",
+            "contract_max_bytes",
+            "findings_max_chars",
+            "rescue_extra_max_chars",
+            "artifact_max_bytes",
+        }
+        extra_h = sorted(set(raw_handoff.keys()) - allowed_h_keys)
+        if extra_h:
+            raise BotSpecError(f"Unknown keys under config.handoff: {', '.join(extra_h)}.", line=1, path=p)
+        h_mode_raw = raw_handoff.get("mode", "full_file")
+        if not isinstance(h_mode_raw, str) or h_mode_raw.strip().lower() not in VALID_HANDOFF_MODES:
+            raise BotSpecError(
+                f"config.handoff.mode must be one of {list(VALID_HANDOFF_MODES)}.",
+                line=1,
+                path=p,
+            )
+        h_mode = h_mode_raw.strip().lower()
+
+        def _opt_bound_int(key: str, lo: int, hi: int) -> int | None:
+            v = raw_handoff.get(key)
+            if v is None:
+                return None
+            if isinstance(v, bool) or not isinstance(v, int) or not (lo <= v <= hi):
+                raise BotSpecError(
+                    f"config.handoff.{key} must be an integer in [{lo}, {hi}] or null.",
+                    line=1,
+                    path=p,
+                )
+            return v
+
+        h_art_raw = raw_handoff.get("artifact_max_bytes", HANDOFF_ARTIFACT_MAX_BYTES)
+        if isinstance(h_art_raw, bool) or not isinstance(h_art_raw, int) or not (8192 <= h_art_raw <= 2_097_152):
+            raise BotSpecError(
+                "config.handoff.artifact_max_bytes must be an integer in [8192, 2097152].",
+                line=1,
+                path=p,
+            )
+        handoff_cfg = HandoffConfig(
+            mode=h_mode,
+            goal_max_chars=_opt_bound_int("goal_max_chars", 240, 16000),
+            contract_max_bytes=_opt_bound_int("contract_max_bytes", 1024, 16384),
+            findings_max_chars=_opt_bound_int("findings_max_chars", 1500, 48000),
+            rescue_extra_max_chars=_opt_bound_int("rescue_extra_max_chars", 1500, 32000),
+            artifact_max_bytes=h_art_raw,
+        )
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
@@ -1034,6 +1189,7 @@ def load_repo_config(
         model_tier_map=tier_map,
         intelligence=IntelligenceConfig(decision=decision_cfg, memory=memory_cfg),
         watchdog=watchdog_cfg,
+        handoff=handoff_cfg,
     )
 
 

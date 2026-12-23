@@ -12,7 +12,21 @@ export type PreviewActionType =
   | "clear_stuck"
   | "init_repo"
   | "test_intelligence"
-  | "index_memory";
+  | "index_memory"
+  | "clean_orphans";
+
+export type HandoffMode = "compact" | "balanced" | "full_file";
+
+export interface OrphanSummary {
+  worktree_count: number;
+  cache_count: number;
+  run_dir_count: number;
+  worktrees: string[];
+  caches: string[];
+  run_dirs: string[];
+  degraded: boolean;
+  error_code: string | null;
+}
 
 export type ThinkingEffort = "off" | "low" | "mid" | "high" | "xhigh" | "max";
 
@@ -179,6 +193,9 @@ export interface RepoConfigSummary {
   test_command: string[];
   lint_command: string[];
   model_tier_map?: Record<string, string>;
+  handoff_mode?: HandoffMode;
+  max_diff_loc_per_submit?: number;
+  max_changed_files_per_submit?: number;
 }
 
 export interface ScheduleStatusSummary {
@@ -216,6 +233,7 @@ export interface DashboardStateResponse {
   intelligence_config?: IntelligenceConfigSummary;
   schedule_status?: ScheduleStatusSummary;
   sprint_state?: SprintStateSummary | null;
+  orphan_summary?: OrphanSummary;
   workspaces?: WorkspaceEntry[];
   ui_state: UiState;
   error?: string;
@@ -354,6 +372,9 @@ export interface RepoConfigDraft {
   decision_enabled: boolean;
   visual_qa_enabled: boolean;
   memory_enabled: boolean;
+  handoff_mode: HandoffMode;
+  max_diff_loc_per_submit: string;
+  max_changed_files_per_submit: string;
   openSections: {
     defaults: boolean;
     checks: boolean;

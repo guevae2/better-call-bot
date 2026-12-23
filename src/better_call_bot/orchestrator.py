@@ -1,4 +1,4 @@
-"""Proactive role-driven concurrent multi-bot wave orchestrator for Better Call Bot (`v1.11.0`).
+"""Proactive role-driven concurrent multi-bot wave orchestrator for Better Call Bot (`v1.12.0`).
 
 Turns a single plain-English goal into:
 1. Phase-coherent Smart Routing + Project Memory + strict skill-gap assessment (`>= 0.75`).
@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,13 +30,19 @@ from better_call_bot import actions, intelligence, skills, sprint
 from better_call_bot.action_gate import evaluate_action_verdict
 from better_call_bot.adapters.base import derive_repo_slug
 from better_call_bot.gates import oracle, stop_policy
-from better_call_bot.linter import SECRET_PATTERNS as _LINTER_SECRET_PATTERNS, redact_secrets
+from better_call_bot.linter import (
+    SECRET_PATTERNS as _LINTER_SECRET_PATTERNS,
+    redact_and_clip,
+    redact_and_clip_utf8,
+    redact_secrets,
+)
 from better_call_bot.spec import (
     BOT_NAME_RE,
     BotSpecError,
     DEFAULT_HYDROGEN_MODEL,
     DEFAULT_NEON_MODEL,
     MODEL_EFFORT_SUPPORT,
+    HandoffConfig,
     RepoConfig,
     THINKING_EFFORT_LEVELS,
     VALID_DEPARTMENTS,
@@ -44,6 +51,7 @@ from better_call_bot.spec import (
     load_bot_spec,
     load_repo_config,
     resolve_effective_bot_config,
+    resolve_handoff_limits,
 )
 from better_call_bot.storage import locking, worktree
 
@@ -107,25 +115,20 @@ def _slugify(text: str, *, max_len: int = 24, fallback: str = "task") -> str:
     return trimmed or fallback
 
 
-_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
-
-
 def _sanitize_single_line(raw: str, *, max_len: int = 240, field: str = "goal") -> str:
     if not isinstance(raw, str):
         raise OrchestratorError(f"{field} must be a string.", code="invalid_input")
-    bounded = raw[: max(max_len * 4, 16384)]
-    bounded = _ANSI_CSI_RE.sub(" ", bounded)
+    redacted = redact_secrets(raw)
     stripped = "".join(
         " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
-        for ch in bounded
+        for ch in redacted
     )
     collapsed = " ".join(stripped.split()).strip()
-    redacted = redact_secrets(collapsed)
-    if len(redacted) > max_len:
+    if len(collapsed) > max_len:
         if max_len <= 3:
-            return sprint._clip_safe_text(redacted, max(0, max_len))
-        return sprint._clip_safe_text(redacted, max_len - 3) + "..."
-    return redacted
+            return redact_and_clip(collapsed, max(0, max_len))
+        return redact_and_clip(collapsed, max_len, ellipsis="...")
+    return collapsed
 
 
 def _redact_recursive(value: Any) -> Any:
@@ -887,6 +890,173 @@ def _resolve_bcb_cli_argv() -> list[str]:
     return [sys.executable, "-m", "better_call_bot.cli"]
 
 
+_HANDOFF_FILE_RE = re.compile(
+    r"\A(?:goal\.md|contract\.json|audit_round_(?:[1-9]|[1-9][0-9])_findings\.json|rescue_[A-Za-z0-9._-]{1,64}\.md)\Z"
+)
+
+
+def _ensure_dir_nofollow(parent_fd: int, name: str, *, mode: int = 0o700) -> int:
+    """Open or create `name` under `parent_fd` without following symlinks and `fchmod` to `mode`."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        try:
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), 20, 40):
+            raise OrchestratorError(f"Refusing symlinked or non-directory path '{name}'.", code="symlink_rejected") from exc
+        raise
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def write_handoff_artifact(
+    repo_root: str | Path,
+    sprint_id: str,
+    filename: str,
+    content: str,
+    *,
+    max_bytes: int = 524_288,
+) -> dict[str, Any]:
+    """Atomically write a secret-redacted handoff file (`0o600`, `<= max_bytes`) under `.bcb/runs/<sprint_id>/`."""
+    safe_sid = sprint._validate_sprint_id(sprint_id)
+    if not isinstance(filename, str) or not _HANDOFF_FILE_RE.match(filename):
+        raise OrchestratorError(f"Invalid handoff artifact filename '{filename}'.", code="invalid_input")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 256:
+        raise OrchestratorError("max_bytes must be an integer >= 256.", code="invalid_input")
+    cap = max_bytes
+    root = Path(os.path.realpath(repo_root))
+    bcb_dir = root / ".bcb"
+    runs_root = bcb_dir / "runs"
+    sprint_dir = runs_root / safe_sid
+    target = sprint_dir / filename
+
+    redacted = redact_secrets(str(content or ""))
+    redacted = "".join(
+        " " if ((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+        for ch in redacted
+    )
+    encoded = redacted.encode("utf-8")
+    truncated = False
+    if len(encoded) > cap:
+        truncated = True
+        if filename.endswith(".json"):
+            lo, hi = 0, min(len(redacted), cap)
+            best_payload = json.dumps(
+                {"truncated_at_bytes": True, "max_bytes": cap, "preview": ""},
+                indent=2,
+            )
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand_head = sprint._clip_safe_text(redacted, mid)
+                cand_json = json.dumps(
+                    {"truncated_at_bytes": True, "max_bytes": cap, "preview": cand_head},
+                    indent=2,
+                )
+                if len(cand_json.encode("utf-8")) <= cap:
+                    best_payload = cand_json
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            redacted = best_payload
+        else:
+            header = f"<!-- truncated_at_bytes: true (max_bytes={cap}) -->\n"
+            body_budget = max(0, cap - len(header.encode("utf-8")) - 1)
+            head = redact_and_clip_utf8(redacted, body_budget).rstrip()
+            redacted = f"{header}{head}\n"
+        encoded = redacted.encode("utf-8")
+
+    use_dir_fd = (
+        hasattr(os, "O_NOFOLLOW")
+        and os.open in getattr(os, "supports_dir_fd", set())
+        and os.rename in getattr(os, "supports_dir_fd", set())
+        and os.stat in getattr(os, "supports_dir_fd", set())
+        and os.stat in getattr(os, "supports_follow_symlinks", set())
+    )
+    if use_dir_fd:
+        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        root_fd = os.open(str(root), root_flags)
+        bcb_fd = runs_fd = sprint_fd = -1
+        tmp_leaf = f".bcb-ho-{uuid.uuid4().hex[:12]}.tmp"
+        try:
+            bcb_fd = _ensure_dir_nofollow(root_fd, ".bcb", mode=0o755)
+            runs_fd = _ensure_dir_nofollow(bcb_fd, "runs", mode=0o700)
+            sprint_fd = _ensure_dir_nofollow(runs_fd, safe_sid, mode=0o700)
+            try:
+                lst = os.stat(filename, dir_fd=sprint_fd, follow_symlinks=False)
+                if stat.S_ISLNK(lst.st_mode):
+                    raise OrchestratorError(
+                        f"Refusing to overwrite symlinked handoff file '{target}'.",
+                        code="symlink_rejected",
+                    )
+            except FileNotFoundError:
+                pass
+            if Path(os.path.realpath(runs_root)) != root / ".bcb" / "runs":
+                raise OrchestratorError("Refusing symlinked .bcb/runs path.", code="symlink_rejected")
+            file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            out_fd = os.open(tmp_leaf, file_flags, 0o600, dir_fd=sprint_fd)
+            try:
+                with os.fdopen(out_fd, "wb") as fh:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fh.fileno(), 0o600)
+                    fh.write(encoded)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_leaf, filename, src_dir_fd=sprint_fd, dst_dir_fd=sprint_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_leaf, dir_fd=sprint_fd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            for fd_i in (sprint_fd, runs_fd, bcb_fd, root_fd):
+                if fd_i >= 0:
+                    try:
+                        os.close(fd_i)
+                    except OSError:
+                        pass
+    else:
+        if bcb_dir.is_symlink() or runs_root.is_symlink() or sprint_dir.is_symlink() or target.is_symlink():
+            raise OrchestratorError(f"Refusing symlinked handoff path '{target}'.", code="symlink_rejected")
+        bcb_dir.mkdir(parents=True, exist_ok=True)
+        runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sprint_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if Path(os.path.realpath(runs_root)) != root / ".bcb" / "runs":
+            raise OrchestratorError("Refusing symlinked .bcb/runs path.", code="symlink_rejected")
+        fd, tmp_name = tempfile.mkstemp(prefix=".bcb-ho-", suffix=".tmp", dir=str(sprint_dir))
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if bcb_dir.is_symlink() or runs_root.is_symlink() or sprint_dir.is_symlink() or target.is_symlink():
+                raise OrchestratorError(f"Refusing symlinked handoff path '{target}'.", code="symlink_rejected")
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return {
+        "path": str(target),
+        "bytes": len(encoded),
+        "truncated_at_bytes": truncated,
+    }
+
+
 def _recommend_ephemeral_bots(
     *,
     goal: str,
@@ -917,7 +1087,7 @@ def _recommend_ephemeral_bots(
                     "thinking_effort": "high",
                     "ephemeral": True,
                     "sprint_id": sprint_id,
-                    "goal": f"Deliver UI and visual polish for: {goal[:120]}",
+                    "goal": f"Deliver UI and visual polish for: {redact_and_clip(goal, 120)}",
                     "reason": "Goal targets UI/visual surfaces and no enabled UI specialist is active in build.",
                 }
             )
@@ -935,7 +1105,7 @@ def _recommend_ephemeral_bots(
                     "thinking_effort": "high",
                     "ephemeral": True,
                     "sprint_id": sprint_id,
-                    "goal": f"Co-develop isolated module and regression tests for: {goal[:120]}",
+                    "goal": f"Co-develop isolated module and regression tests for: {redact_and_clip(goal, 120)}",
                     "reason": (
                         "Skill gap detected with <2 build bots; adding an ephemeral specialist unlocks concurrent Wave 1 execution."
                         if skill_gap
@@ -984,19 +1154,22 @@ def plan_orchestration(
         lo=sprint.MIN_AUDIT_LOOPS,
         hi=sprint.MAX_AUDIT_LOOPS_LIMIT,
     )
-    clean_sprint_id = sprint._validate_sprint_id(sprint_id) if sprint_id else generate_sprint_id(clean_goal, now=now)
-
-    bots_dir = root / ".bots"
-    if not bots_dir.is_dir() or bots_dir.is_symlink():
-        raise OrchestratorError(
-            f"Repository '{root}' has no '.bots/' directory. Run 'bcb init --repo \"{root}\"' first.",
-            code="repo_not_initialized",
-        )
-
     cfg_path = root / ".bcb" / "config.yaml"
     repo_cfg = load_repo_config(cfg_path, repo_root=root) if cfg_path.exists() and not cfg_path.is_symlink() else RepoConfig()
+    handoff_limits = resolve_handoff_limits(repo_cfg.handoff)
+    if repo_cfg.handoff.goal_max_chars is not None:
+        inline_goal_cap = int(repo_cfg.handoff.goal_max_chars)
+    elif repo_cfg.handoff.mode == "compact":
+        inline_goal_cap = int(handoff_limits["goal_max_chars"])
+    else:
+        inline_goal_cap = MAX_ORCHESTRATION_GOAL_CHARS
+    clean_goal = _sanitize_single_line(goal, max_len=inline_goal_cap, field="goal")
+    if not clean_goal:
+        raise OrchestratorError("Orchestration goal must be a non-empty string.", code="invalid_input")
+    clean_sprint_id = sprint._validate_sprint_id(sprint_id) if sprint_id else generate_sprint_id(clean_goal, now=now)
     enabled_bots = _load_enabled_bots(root, repo_cfg)
     if not enabled_bots:
+        bots_dir = root / ".bots"
         raise OrchestratorError(
             f"No enabled non-STUCK bots found under '{bots_dir}'. Enable or create bots first.",
             code="empty_squad",
@@ -1323,6 +1496,9 @@ def plan_orchestration(
             "alignment_min_confidence": repo_cfg.watchdog.alignment_min_confidence,
             "auto_rescue_enabled": effective_auto_rescue,
         },
+        "handoff_config": handoff_limits,
+        "handoff_artifacts": {},
+        "visual_qa_enabled": bool(repo_cfg.intelligence.decision.visual_qa_enabled),
         "waves": waves,
         "parallel_subagent_calls": parallel_subagent_calls,
         "recommended_ephemeral_bots": recommended_ephemeral,
@@ -1365,6 +1541,7 @@ def _inject_worktree_into_plan(
     branch_name: str | None,
     task_id: str | None,
     worktree_cache_env: Mapping[str, str] | None,
+    goal_artifact: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update plan & worker prompts in-place (on a copy) with concrete worktree details without re-invoking routing."""
     updated = deepcopy(plan)
@@ -1377,6 +1554,11 @@ def _inject_worktree_into_plan(
     test_cmd = updated["test_command"]
     bcb_cli_argv = updated["bcb_cli_argv"]
     mem_hints = updated.get("memory_hints") or []
+    ptr_line = ""
+    if goal_artifact is not None and goal_artifact.get("path"):
+        trunc_note = "truncated at byte cap" if goal_artifact.get("truncated_at_bytes") else "0 truncation"
+        ptr_line = f"\n\nFULL UNCUT SPRINT GOAL FILE: `{goal_artifact['path']}` (read if needed; {trunc_note})."
+        updated.setdefault("handoff_artifacts", {})["goal"] = dict(goal_artifact)
 
     for wave in updated.get("waves") or []:
         phase = wave["phase"]
@@ -1401,7 +1583,7 @@ def _inject_worktree_into_plan(
                 audit_lenses=w.get("audit_lenses") or (),
                 bcb_cli_argv=bcb_cli_argv,
                 worktree_cache_env=worktree_cache_env,
-            )
+            ) + ptr_line
 
     wave1 = updated["waves"][0]
     updated["parallel_subagent_calls"] = [
@@ -1450,8 +1632,11 @@ def activate_orchestration(
     clean_goal = plan["goal"]
     pinned_dept = plan["primary_department"]
     bcb_dir = root / ".bcb"
+    handoff_cfg = plan.get("handoff_config") or {}
+    goal_art: dict[str, Any] | None = None
+    handoff_warning: str | None = None
 
-    # 1. Initialize sprint (tracking any force-aborted prior sprint bots)
+    # 1. Initialize sprint (tracking any force-aborted prior sprint bots) BEFORE writing `.bcb/runs/<sid>/goal.md`.
     init_prev_box: dict[str, Any] = {}
     try:
         sp_state = sprint.init_sprint(
@@ -1470,8 +1655,29 @@ def activate_orchestration(
 
     spawned_ephemeral: list[dict[str, Any]] = []
     provisioned_handle: Any = None
+    wrote_goal_file = False
 
     try:
+        if handoff_cfg.get("write_files"):
+            try:
+                raw_goal_text = str(goal or "")
+                goal_art = write_handoff_artifact(
+                    root,
+                    sid,
+                    "goal.md",
+                    raw_goal_text,
+                    max_bytes=int(handoff_cfg.get("artifact_max_bytes") or 524_288),
+                )
+                wrote_goal_file = True
+                plan.setdefault("handoff_artifacts", {})["goal"] = goal_art
+            except OrchestratorError as exc:
+                if exc.code == "symlink_rejected":
+                    raise
+                handoff_warning = redact_secrets(str(exc))
+                plan["handoff_warning"] = handoff_warning
+            except OSError as exc:
+                handoff_warning = redact_secrets(str(exc))
+                plan["handoff_warning"] = handoff_warning
         if auto_stage:
             aborted_bots = init_prev_box.get("prev_bots") or []
             aborted_sid = init_prev_box.get("aborted_sprint_id")
@@ -1648,12 +1854,24 @@ def activate_orchestration(
             branch_name=wt_branch,
             task_id=wt_task_id,
             worktree_cache_env=wt_cache_env,
+            goal_artifact=goal_art,
         )
+        if handoff_warning:
+            final_plan["handoff_warning"] = handoff_warning
         final_plan["activated"] = True
         final_plan["sprint_state"] = sp_state
         final_plan["spawned_ephemeral_bots"] = spawned_ephemeral
         return final_plan
     except Exception:
+        if wrote_goal_file and goal_art is not None:
+            try:
+                gp = Path(goal_art["path"])
+                if gp.is_file() and not gp.is_symlink():
+                    gp.unlink()
+                if gp.parent.is_dir() and not any(gp.parent.iterdir()):
+                    gp.parent.rmdir()
+            except OSError:
+                pass
         # Best-effort atomic rollback: abort sprint, settle ledger, retire spawned ephemeral bots, remove worktree
         try:
             parts_box: dict[str, Any] = {}
@@ -1766,7 +1984,7 @@ def render_antigravity_workflow_script(
         [(pat.pattern, int(pat.flags)) for _, pat in _LINTER_SECRET_PATTERNS]
     )
 
-    script = f'''"""Auto-generated Better Call Bot v1.11.0 Antigravity Concurrent Wave Workflow.
+    script = f'''"""Auto-generated Better Call Bot v1.12.0 Antigravity Concurrent Wave Workflow.
 
 Run via Antigravity `run_workflow(ScriptPath=..., Cwd=PLAN["repo_path"], Description=...)`.
 All bots within each wave execute concurrently via `parallel(items, fn)`.
@@ -1792,6 +2010,14 @@ WAVES = list(PLAN.get("waves") or [])
 MAX_AUDIT_LOOPS = int(PLAN.get("max_audit_loops") or 3)
 AUTO_RESCUE_ENABLED = bool(PLAN.get("auto_rescue_enabled", True))
 MAX_AUTO_RESCUES_PER_BOT = 1
+HANDOFF_CFG = dict(PLAN.get("handoff_config") or {{}})
+HANDOFF_WRITE_FILES = bool(HANDOFF_CFG.get("write_files", False))
+HANDOFF_MAX_BYTES = int(HANDOFF_CFG.get("artifact_max_bytes") or 524288)
+CONTRACT_MAX_BYTES = int(HANDOFF_CFG.get("contract_max_bytes") or 4096)
+FINDINGS_MAX_CHARS = int(HANDOFF_CFG.get("findings_max_chars") or 12000)
+RESCUE_FINDINGS_MAX_CHARS = int(HANDOFF_CFG.get("rescue_findings_max_chars") or 8000)
+RESCUE_EXTRA_MAX_CHARS = int(HANDOFF_CFG.get("rescue_extra_max_chars") or 8500)
+VISUAL_QA_ENABLED = bool(PLAN.get("visual_qa_enabled", False))
 
 _SECRET_PATTERNS = tuple(re.compile(pat, flags) for pat, flags in {secret_specs_literal})
 
@@ -1854,7 +2080,13 @@ CONTRACT_FREEZE_SCHEMA = {{
 }}
 
 
-_ANSI_CSI_RE = re.compile(r"(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_CSI_RE = re.compile(
+    r"(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\\x1b\\][^\\x07\\x1b\\r\\n]*(?:\\x07|\\x1b\\\\|\\r?\\n)?"
+    r"|\\x9d[^\\x9c\\x07\\r\\n]*(?:\\x9c|\\x07|\\r?\\n)?"
+    r"|(?:\\x1bP|\\x90)[^\\x1b\\x9c]*(?:\\x1b\\\\|\\x9c)?"
+    r"|\\x1b[()*+][ -~]"
+)
 
 
 def _clip_no_split_tag(text, cap):
@@ -1862,34 +2094,205 @@ def _clip_no_split_tag(text, cap):
         return ""
     if len(text) <= cap:
         return text
-    out = text[:cap].rstrip()
-    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", out)
+    out = text[:cap]
+    m = re.search(r"\\[R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?$", out)
     if m:
-        out = out[: m.start()].rstrip()
-    return out
+        return out[: m.start()].rstrip()
+    if out.endswith("[") and text[cap:].startswith("REDACTED"):
+        return out[:-1].rstrip()
+    return out.rstrip()
 
 
 def _clip_utf8_bytes_no_split_tag(text, max_bytes):
     if max_bytes <= 0:
         return ""
-    if len(text.encode("utf-8")) <= max_bytes:
+    raw_b = text.encode("utf-8")
+    if len(raw_b) <= max_bytes:
         return text
-    encoded = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
-    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", encoded)
+    decoded = raw_b[:max_bytes].decode("utf-8", errors="ignore")
+    m = re.search(r"\\[R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?$", decoded)
     if m:
-        encoded = encoded[: m.start()].rstrip()
-    return encoded
+        return decoded[: m.start()].rstrip()
+    if decoded.endswith("[") and text[len(decoded):].startswith("REDACTED"):
+        return decoded[:-1].rstrip()
+    return decoded.rstrip()
 
 
 def _redact_text(text):
-    cleaned = _ANSI_CSI_RE.sub(" ", str(text or ""))
+    raw = str(text or "")
+    if _ANSI_CSI_RE.search(raw):
+        stripped_chars = []
+        orig_map = []
+        pos = 0
+        for em in _ANSI_CSI_RE.finditer(raw):
+            for i in range(pos, em.start()):
+                stripped_chars.append(raw[i])
+                orig_map.append(i)
+            pos = em.end()
+        for i in range(pos, len(raw)):
+            stripped_chars.append(raw[i])
+            orig_map.append(i)
+        stripped = "".join(stripped_chars)
+        repls = []
+        for pat in _SECRET_PATTERNS:
+            for sm in pat.finditer(stripped):
+                if sm.end() <= sm.start():
+                    continue
+                repls.append((orig_map[sm.start()], orig_map[sm.end() - 1] + 1, "[REDACTED]"))
+        if repls:
+            repls.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+            merged = []
+            cursor = 0
+            for s_idx, e_idx, tag in repls:
+                if s_idx < cursor:
+                    continue
+                merged.append(raw[cursor:s_idx])
+                merged.append(tag)
+                cursor = e_idx
+            merged.append(raw[cursor:])
+            raw = "".join(merged)
+        raw = _ANSI_CSI_RE.sub(" ", raw)
     out = "".join(
         " " if ((ord(ch) < 32 and ch != "\\n") or ord(ch) == 127 or ch in ("\\u2028", "\\u2029")) else ch
-        for ch in cleaned
+        for ch in raw
     )
     for pat in _SECRET_PATTERNS:
         out = pat.sub("[REDACTED]", out)
     return out
+
+
+def _write_handoff_file(filename, content):
+    if not HANDOFF_WRITE_FILES:
+        return None
+    if not re.match(r"\\A(?:goal\\.md|contract\\.json|audit_round_(?:[1-9]|[1-9][0-9])_findings\\.json|rescue_[A-Za-z0-9._-]{{1,64}}\\.md)\\Z", str(filename or "")):
+        return None
+    if isinstance(HANDOFF_MAX_BYTES, bool) or not isinstance(HANDOFF_MAX_BYTES, int) or HANDOFF_MAX_BYTES < 256:
+        report["handoff_warning"] = "invalid_max_bytes"
+        return None
+    try:
+        root_real = Path(os.path.realpath(REPO))
+        bcb_dir = root_real / ".bcb"
+        runs_root = bcb_dir / "runs"
+        sprint_dir = runs_root / SPRINT_ID
+        target = sprint_dir / filename
+        red = _redact_text(str(content or ""))
+        enc = red.encode("utf-8")
+        cap = HANDOFF_MAX_BYTES
+        if len(enc) > cap:
+            if filename.endswith(".json"):
+                lo, hi = 0, min(len(red), cap)
+                best_payload = json.dumps({{"truncated_at_bytes": True, "max_bytes": cap, "preview": ""}}, indent=2)
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand_head = _clip_no_split_tag(red, mid)
+                    cand_json = json.dumps({{"truncated_at_bytes": True, "max_bytes": cap, "preview": cand_head}}, indent=2)
+                    if len(cand_json.encode("utf-8")) <= cap:
+                        best_payload = cand_json
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                red = best_payload
+            else:
+                header = f"<!-- truncated_at_bytes: true (max_bytes={{cap}}) -->\\n"
+                body_budget = max(0, cap - len(header.encode("utf-8")) - 1)
+                head = _clip_utf8_bytes_no_split_tag(red, body_budget).rstrip()
+                red = f"{{header}}{{head}}\\n"
+            enc = red.encode("utf-8")
+        use_dir_fd = (
+            hasattr(os, "O_NOFOLLOW")
+            and os.open in getattr(os, "supports_dir_fd", set())
+            and os.rename in getattr(os, "supports_dir_fd", set())
+            and os.stat in getattr(os, "supports_dir_fd", set())
+            and os.stat in getattr(os, "supports_follow_symlinks", set())
+        )
+        if use_dir_fd:
+            def _mkdir_open(pfd, nm, mode=0o700):
+                fl = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    cfd = os.open(nm, fl, dir_fd=pfd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(nm, mode, dir_fd=pfd)
+                    except FileExistsError:
+                        pass
+                    cfd = os.open(nm, fl, dir_fd=pfd)
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(cfd, mode)
+                    except OSError:
+                        pass
+                return cfd
+            rfd = os.open(str(root_real), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            bfd = ufd = sfd = -1
+            import uuid as _uuid_mod
+            tmp_leaf = f".bcb-ho-{{_uuid_mod.uuid4().hex[:12]}}.tmp"
+            try:
+                bfd = _mkdir_open(rfd, ".bcb", 0o755)
+                ufd = _mkdir_open(bfd, "runs", 0o700)
+                sfd = _mkdir_open(ufd, SPRINT_ID, 0o700)
+                if Path(os.path.realpath(runs_root)) != root_real / ".bcb" / "runs":
+                    report["handoff_warning"] = "symlink_rejected"
+                    return None
+                try:
+                    import stat as _st_mod
+                    if _st_mod.S_ISLNK(os.stat(filename, dir_fd=sfd, follow_symlinks=False).st_mode):
+                        report["handoff_warning"] = "symlink_rejected"
+                        return None
+                except FileNotFoundError:
+                    pass
+                ofd = os.open(tmp_leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=sfd)
+                try:
+                    with os.fdopen(ofd, "wb") as fh:
+                        fh.write(enc)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_leaf, filename, src_dir_fd=sfd, dst_dir_fd=sfd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_leaf, dir_fd=sfd)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                for _fd_i in (sfd, ufd, bfd, rfd):
+                    if _fd_i >= 0:
+                        try:
+                            os.close(_fd_i)
+                        except OSError:
+                            pass
+            return str(target)
+        if bcb_dir.is_symlink() or runs_root.is_symlink() or sprint_dir.is_symlink() or target.is_symlink():
+            report["handoff_warning"] = "symlink_rejected"
+            return None
+        bcb_dir.mkdir(parents=True, exist_ok=True)
+        runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sprint_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if Path(os.path.realpath(runs_root)) != root_real / ".bcb" / "runs":
+            report["handoff_warning"] = "symlink_rejected"
+            return None
+        fd, tmp_name = tempfile.mkstemp(prefix=".bcb-ho-", suffix=".tmp", dir=str(sprint_dir))
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(enc)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if bcb_dir.is_symlink() or runs_root.is_symlink() or sprint_dir.is_symlink() or target.is_symlink() or Path(os.path.realpath(runs_root)) != root_real / ".bcb" / "runs":
+                os.unlink(tmp_name)
+                report["handoff_warning"] = "symlink_rejected"
+                return None
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return str(target)
+    except Exception as exc:
+        report["handoff_warning"] = _clean_field(str(exc), max_len=240)
+        return None
 
 
 def _strip_rel(raw):
@@ -2196,7 +2599,7 @@ def _redact_obj(obj):
         return _redact_text(obj)
     if isinstance(obj, dict):
         return {{_redact_text(str(k)): _redact_obj(v) for k, v in obj.items()}}
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [_redact_obj(v) for v in obj]
     return obj
 
@@ -2204,13 +2607,12 @@ def _redact_obj(obj):
 def _clean_field(raw, max_len=1200):
     if not isinstance(raw, str):
         raw = "" if raw is None else str(raw)
-    bounded = raw[: max(max_len * 4, 16384)]
-    bounded = _ANSI_CSI_RE.sub(" ", bounded)
+    red = _redact_text(raw)
     cleaned = "".join(
         " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\\u2028", "\\u2029")) else ch
-        for ch in bounded
+        for ch in red
     )
-    return _clip_no_split_tag(_redact_text(" ".join(cleaned.split()).strip()), max_len)
+    return _clip_no_split_tag(" ".join(cleaned.split()).strip(), max_len)
 
 
 def _format_fix_findings(findings, max_chars=12000):
@@ -2295,8 +2697,8 @@ def _format_fix_findings(findings, max_chars=12000):
             elif rem >= 20:
                 h_allow = max(1, rem - len(" | Fix: ") - 3)
                 h_txt = " | Fix: " + _clip_no_split_tag(h_body, h_allow) + ("..." if len(h_body) > h_allow else "")
-        lines.append((prefix + d_txt + h_txt)[:cap])
-    return "\\n".join(lines)[:max_chars]
+        lines.append(_clip_no_split_tag(prefix + d_txt + h_txt, cap))
+    return _clip_no_split_tag("\\n".join(lines), max_chars)
 
 
 rescue_counts = {{}}
@@ -2355,9 +2757,11 @@ if wave1["phase"] == "BUILD" and PLAN.get("contract_freeze_enabled") and len(wav
     }}
     if isinstance(cf_res, dict):
         cf_safe = _redact_obj(cf_res)
+        cf_path = _write_handoff_file("contract.json", json.dumps(cf_safe, indent=2))
         cf_header = "LOCKED WAVE 0.5 INTERFACE CONTRACT (FOLLOW STRICTLY — ZERO DUPLICATE OR SPLIT-BRAIN IMPLEMENTATIONS):\\n"
-        # Stay strictly <= 4096 UTF-8 bytes so bcb submit --contract-file never silently clips the tail.
-        max_cf_bytes = max(512, 4096 - len(cf_header.encode("utf-8")))
+        if cf_path:
+            cf_header += f"Full uncut contract file: `{{cf_path}}`\\n"
+        max_cf_bytes = max(512, min(4096, CONTRACT_MAX_BYTES) - len(cf_header.encode("utf-8")))
         cf_pretty = json.dumps(cf_safe, indent=2)
         if len(cf_pretty.encode("utf-8")) > max_cf_bytes:
             cf_pretty = json.dumps(cf_safe, separators=(",", ":"))
@@ -2369,7 +2773,7 @@ if wave1["phase"] == "BUILD" and PLAN.get("contract_freeze_enabled") and len(wav
         contract_block = cf_header + _clip_utf8_bytes_no_split_tag(cf_pretty, max_cf_bytes)
 
 
-async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_context="", max_extra_chars=8500):
+async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_context="", max_extra_chars=RESCUE_EXTRA_MAX_CHARS):
     bot_name = worker["bot"]
     if not AUTO_RESCUE_ENABLED or rescue_counts.get(bot_name, 0) >= MAX_AUTO_RESCUES_PER_BOT:
         return None
@@ -2378,13 +2782,18 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
     rescue_bot = str(rp.get("rescue_bot") or bot_name)
     wf_model = str(rp.get("workflow_model") or "pro")
     strategy = str(rp.get("strategy") or "effort_bump")
-    safe_reason = _clip_no_split_tag(_redact_text(str(trigger_reason or "")[:16384]), 240)
-    safe_diag = _clip_no_split_tag(_redact_text(str(diagnostics or "")[:32768]), 3000)
+    safe_reason = _clip_no_split_tag(_redact_text(str(trigger_reason or "")), 240)
+    safe_diag = _clip_no_split_tag(_redact_text(str(diagnostics or "")), 3000)
     safe_extra = (
-        _clip_no_split_tag(_redact_text(str(extra_context)[: max(max_extra_chars * 4, 32768)]), max_extra_chars)
+        _clip_no_split_tag(_redact_text(str(extra_context)), max_extra_chars)
         if extra_context
         else ""
     )
+    rescue_file = _write_handoff_file(
+        f"rescue_{{re.sub(r'[^A-Za-z0-9._-]+', '_', str(bot_name))[:48]}}.md",
+        f"# Auto-Rescue Context ({{bot_name}})\\n\\nReason: {{trigger_reason}}\\n\\n## Diagnostics\\n{{diagnostics}}\\n\\n## Extra Context\\n{{extra_context}}\\n",
+    )
+    rescue_ptr = f"Full uncut rescue context file: `{{rescue_file}}`\\n" if rescue_file else ""
     handoff_note = ""
     if rescue_bot != bot_name:
         handoff_note = (
@@ -2395,6 +2804,7 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
         (contract_block + "\\n\\n" if contract_block else "")
         + f"AUTO-RESCUE PASS (1 OF 1 — STRICTLY BOUNDED | strategy={{strategy}} | rescue_bot={{rescue_bot}}):\\n"
         + f"Previous attempt for `{{bot_name}}` failed: {{safe_reason}}\\n"
+        + rescue_ptr
         + f"Exact failure diagnostics (redacted):\\n{{safe_diag}}\\n"
         + handoff_note
         + (("\\n" + safe_extra) if safe_extra else "")
@@ -2499,7 +2909,7 @@ if w1_ro_snap_error is not None:
     report["error"] = "readonly_snapshot_failed"
     report["watchdog_stderr"] = w1_ro_snap_error
     _abort_sprint("Pre-Wave-1 read-only snapshot failed")
-    print(json.dumps(report, indent=2))
+    print(json.dumps(_redact_obj(report), indent=2))
     raise SystemExit(0)
 w1_runs = await parallel(wave1["workers"], lambda w: _run_worker(w, w1_schema, extra_prompt=contract_block))
 report["waves_executed"].append({{"wave": 1, "phase": wave1["phase"], "runs": w1_runs}})
@@ -2732,8 +3142,96 @@ if wave1["phase"] == "BUILD":
                             blocking.append({{
                                 "severity": "medium",
                                 "file": "",
-                                "detail": f"Auditor {{run['bot']}} reported verdict '{{verdict}}': {{str(res.get('summary') or '')[:240]}}",
+                                "detail": f"Auditor {{run['bot']}} reported verdict '{{verdict}}': {{_clean_field(res.get('summary') or '', max_len=240)}}",
                             }})
+
+                    # Decision 2A: Auto-run optional $0 local visual-check whenever .html/.htm files changed (or Visual QA enabled).
+                    html_targets = []
+                    _wt_real = Path(os.path.realpath(WORKTREE))
+                    _rp_real = Path(os.path.realpath(REPO))
+                    _prior_runs = list(w1_runs) if isinstance(w1_runs, list) else []
+                    for _we in (report.get("waves_executed") or []):
+                        if isinstance(_we, dict) and _we.get("wave") == "fix" and isinstance(_we.get("runs"), list):
+                            _prior_runs.extend(_we.get("runs") or [])
+                    for _run in _prior_runs:
+                        if not isinstance(_run, dict):
+                            continue
+                        _res = _run.get("result")
+                        if not isinstance(_res, dict):
+                            continue
+                        _fm = _res.get("files_modified")
+                        if not isinstance(_fm, list):
+                            continue
+                        for _mf in _fm:
+                            if not isinstance(_mf, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in _mf):
+                                continue
+                            _raw_m = _mf.strip().replace("\\\\", "/")
+                            for _pfx in (str(_wt_real).replace("\\\\", "/") + "/", str(_rp_real).replace("\\\\", "/") + "/"):
+                                if _raw_m.startswith(_pfx):
+                                    _raw_m = _raw_m[len(_pfx):]
+                                    break
+                            _mrel = posixpath.normpath(_strip_rel(_raw_m))
+                            if not _mrel or _mrel in (".", "..") or _mrel.startswith("/") or ".." in _mrel.split("/"):
+                                continue
+                            if not _mrel.lower().endswith((".html", ".htm")) or _mrel in html_targets:
+                                continue
+                            _cur = _wt_real
+                            _has_sym = False
+                            for _seg in Path(_mrel).parts:
+                                _cur = _cur / _seg
+                                if _cur.is_symlink():
+                                    _has_sym = True
+                                    break
+                            if not _has_sym and _cur.is_file():
+                                html_targets.append(_mrel)
+                    _vis_is_fallback = False
+                    if not html_targets and VISUAL_QA_ENABLED:
+                        for _fallback in ("index.html", "ui/index.html", "public/index.html", "static/dashboard.html"):
+                            _fb_cur = _wt_real
+                            _fb_sym = False
+                            for _seg in Path(_fallback).parts:
+                                _fb_cur = _fb_cur / _seg
+                                if _fb_cur.is_symlink():
+                                    _fb_sym = True
+                                    break
+                            if not _fb_sym and _fb_cur.is_file():
+                                html_targets.append(_fallback)
+                                _vis_is_fallback = True
+                                break
+                    if html_targets:
+                        vis_checks = []
+                        for _ht in html_targets[:3]:
+                            _rc_v, _v_data, _v_err = _run_bcb([
+                                "watchdog", "visual-check",
+                                "--repo", REPO,
+                                "--worktree", WORKTREE,
+                                "--html", _ht,
+                                "--json",
+                            ], timeout_s=45)
+                            vis_checks.append({{"html": _ht, "rc": _rc_v, "fallback": _vis_is_fallback, "result": _v_data, "stderr": _v_err}})
+                            if _rc_v != 0 or not isinstance(_v_data, dict):
+                                report.setdefault("visual_check_warnings", []).append({{"html": _ht, "rc": _rc_v, "detail": _clean_field(_v_err or "visual-check failed", max_len=240)}})
+                            elif _v_data.get("reason") in ("timeout", "runtime_error"):
+                                report.setdefault("visual_check_warnings", []).append({{"html": _ht, "rc": _rc_v, "reason": _v_data.get("reason"), "detail": _clean_field(str((_v_data.get("issues") or [{{}}])[0].get("detail") if isinstance((_v_data.get("issues") or [None])[0], dict) else _v_data.get("reason")), max_len=240)}})
+                            elif not _v_data.get("skipped") and not _v_data.get("passed", True):
+                                for _vi in (_v_data.get("issues") or []):
+                                    if not isinstance(_vi, dict):
+                                        continue
+                                    if _vis_is_fallback:
+                                        report.setdefault("visual_check_warnings", []).append({{
+                                            "html": _ht,
+                                            "rc": _rc_v,
+                                            "reason": "fallback_visual_issue",
+                                            "detail": f"[visual-check {{_clean_field(_vi.get('viewport', ''), max_len=24)}} {{_clean_field(_vi.get('kind', ''), max_len=32)}}] {{_clean_field(_vi.get('detail') or '', max_len=240)}}",
+                                        }})
+                                    else:
+                                        blocking.append({{
+                                            "severity": str(_vi.get("severity") or "high").lower(),
+                                            "file": _ht,
+                                            "detail": f"[visual-check {{_clean_field(_vi.get('viewport', ''), max_len=24)}} {{_clean_field(_vi.get('kind', ''), max_len=32)}}] {{_clean_field(_vi.get('detail') or '', max_len=240)}}",
+                                            "fix_hint": "Fix overlapping/overflowing/clipped layout at desktop and mobile viewports.",
+                                        }})
+                        report.setdefault("visual_checks", []).extend(vis_checks)
 
                     if not blocking and not unclean_auditors:
                         audit_clean = True
@@ -2746,9 +3244,15 @@ if wave1["phase"] == "BUILD":
                     if round_idx >= MAX_AUDIT_LOOPS:
                         report["ok"] = False
                         report["error"] = "max_audit_loops_exceeded"
-                        report["remaining_findings"] = blocking[:25]
+                        report["remaining_findings"] = _redact_obj(blocking[:25])
                         _abort_sprint("Exceeded max_audit_loops during Wave 2 audit")
                         break
+
+                    audit_file = _write_handoff_file(
+                        f"audit_round_{{round_idx}}_findings.json",
+                        json.dumps(_redact_obj(blocking), indent=2),
+                    )
+                    audit_ptr = f"Full uncut findings JSON: `{{audit_file}}`\\n" if audit_file else ""
 
                     builder_fixes = {{}}
                     for finding in blocking[:25]:
@@ -2791,7 +3295,8 @@ if wave1["phase"] == "BUILD":
                             extra_prompt=(
                                 (contract_block + "\\n\\n" if contract_block else "")
                                 + "AUDIT FINDINGS TO FIX IN YOUR OWNED FILES (ALL BLOCKING ITEMS):\\n"
-                                + _format_fix_findings(pair[1], max_chars=12000)
+                                + audit_ptr
+                                + _format_fix_findings(pair[1], max_chars=FINDINGS_MAX_CHARS)
                             ),
                         ),
                     )
@@ -2807,7 +3312,7 @@ if wave1["phase"] == "BUILD":
                             workers_by_bot[fb_name],
                             f"Fix Loop round {{round_idx}} builder failed",
                             f_diag,
-                            extra_context="AUDIT FINDINGS (ALL BLOCKING ITEMS):\\n" + _format_fix_findings(builder_fixes[fb_name][1], max_chars=8000),
+                            extra_context=audit_ptr + "AUDIT FINDINGS (ALL BLOCKING ITEMS):\\n" + _format_fix_findings(builder_fixes[fb_name][1], max_chars=RESCUE_FINDINGS_MAX_CHARS),
                         )
                         if f_rescue is not None and isinstance(f_rescue.get("result"), dict) and f_rescue["result"].get("status") == "ok":
                             fix_runs[f_idx] = f_rescue
@@ -2998,7 +3503,7 @@ else:
             report["ok"] = False
             report["complete_stderr"] = comp_err
 
-print(json.dumps(report, indent=2))
+print(json.dumps(_redact_obj(report), indent=2))
 '''
 
     try:

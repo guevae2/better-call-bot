@@ -26,7 +26,7 @@ from urllib.parse import unquote, urlparse
 import urllib.request
 
 from better_call_bot.adapters.base import derive_repo_slug
-from better_call_bot.linter import redact_secrets
+from better_call_bot.linter import redact_and_clip, redact_and_clip_utf8, redact_secrets
 from better_call_bot.spec import (
     BOT_NAME_RE,
     DecisionIntelligenceConfig,
@@ -604,7 +604,7 @@ def decide_action(
         safe_model = _validate_gemini_model_segment(config.model, field_name="intelligence.decision.model")
     except ValueError:
         return _fallback("invalid_model")
-    safe_prompt = redact_secrets(prompt or "")[:_MAX_TEXT_BYTES]
+    safe_prompt = redact_and_clip(prompt or "", _MAX_TEXT_BYTES)
 
     compact_props: list[dict[str, Any]] = []
     if clean_kind == "route":
@@ -653,7 +653,7 @@ def decide_action(
                     "proposal_id": str(p.get("proposal_id") or "").strip(),
                     "q_score": _safe_q_score(p.get("q_score")),
                     "rebase_status": str(p.get("rebase_status") or ""),
-                    "summary": redact_secrets(str(p.get("summary") or ""))[:200],
+                    "summary": redact_and_clip(str(p.get("summary") or ""), 200),
                 }
             )
         if not compact_props:
@@ -681,11 +681,11 @@ def decide_action(
             "questions": questions,
         }
     elif clean_kind == "align":
-        safe_summary = _truncate_utf8_bytes(redact_secrets(summary or ""), 4096)
-        safe_contract = _truncate_utf8_bytes(redact_secrets(contract or ""), 4096)
-        safe_diff_stat = _truncate_utf8_bytes(redact_secrets(diff_stat or ""), 4096)
+        safe_summary = redact_and_clip_utf8(summary or "", 4096)
+        safe_contract = redact_and_clip_utf8(contract or "", 4096)
+        safe_diff_stat = redact_and_clip_utf8(diff_stat or "", 4096)
         safe_files = [
-            redact_secrets(str(f).strip())[:256]
+            redact_and_clip(str(f).strip(), 256)
             for f in (files_touched or ())
             if isinstance(f, str) and f.strip()
         ][:100]
@@ -939,7 +939,7 @@ def _embed_via_gemini(
         return None
     parts: list[dict[str, Any]] = []
     if text.strip():
-        parts.append({"text": redact_secrets(text)[:16000]})
+        parts.append({"text": redact_and_clip(text, 16000)})
     if image_path is not None:
         try:
             mime, b64 = _read_safe_image_b64(image_path)
@@ -995,7 +995,7 @@ def _read_redacted_excerpt(file_path: Path, *, max_out_chars: int) -> str:
     fd = os.open(str(file_path), flags)
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
         raw = fh.read(_MAX_READ_CHARS)
-    return redact_secrets(raw)[:max_out_chars].strip()
+    return redact_and_clip(raw, max_out_chars).strip()
 
 
 def _collect_repo_chunks(repo_root: Path) -> list[tuple[str, str, str]]:
@@ -1215,7 +1215,7 @@ def query_workspace_memory(
             "repo_path": rpath,
             "kind": kind,
             "path": rel,
-            "excerpt": safe_excerpt_full[:280],
+            "excerpt": redact_and_clip(str(excerpt or ""), 280),
         }
         if q_vec and blob and int(dims) == len(q_vec):
             vec = _unpack_vec(blob, int(dims))

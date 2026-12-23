@@ -138,10 +138,25 @@ class AtomicFileLock:
 
     def _acquire_windows(self, fd: int) -> None:
         msvcrt_mod = _get_msvcrt()
-        # msvcrt.locking requires at least 1 byte at offset 0 to lock reliably.
-        if os.fstat(fd).st_size == 0:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"\0")
+        try:
+            # msvcrt.locking requires at least 1 byte at offset 0 to lock reliably.
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or exc.errno in (
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                errno.EDEADLK,
+            ):
+                raise LockTimeoutError(
+                    f"Windows lock init contended for {self.lock_path}: {exc}"
+                ) from exc
+            raise LockError(
+                f"Windows lock init failed for {self.lock_path}: {exc}",
+                code="lock_io_error",
+            ) from exc
 
         if self.blocking_windows:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -149,8 +164,18 @@ class AtomicFileLock:
                 msvcrt_mod.locking(fd, msvcrt_mod.LK_LOCK, 1)
                 return
             except OSError as exc:
-                raise LockTimeoutError(
-                    f"Windows LK_LOCK failed for {self.lock_path}: {exc}"
+                if isinstance(exc, PermissionError) or exc.errno in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                    errno.EDEADLK,
+                ):
+                    raise LockTimeoutError(
+                        f"Windows LK_LOCK timed out for {self.lock_path}: {exc}"
+                    ) from exc
+                raise LockError(
+                    f"Windows LK_LOCK failed for {self.lock_path}: {exc}",
+                    code="lock_io_error",
                 ) from exc
 
         deadline = time.monotonic() + self.timeout_seconds
@@ -403,8 +428,8 @@ class LeaseRecord:
         raw_pid = payload["pid"]
         if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
             raise ValueError("pid must be an integer")
-        if abs(raw_pid) > 0x7FFFFFFF:
-            raise ValueError("pid out of 32-bit signed integer range")
+        if raw_pid <= 0 or raw_pid > 0x7FFFFFFF:
+            raise ValueError("pid out of valid positive 32-bit integer range")
         raw_acq = payload["acquired_at"]
         if isinstance(raw_acq, bool) or not isinstance(raw_acq, (int, float)):
             raise ValueError("acquired_at must be a finite number")
@@ -563,7 +588,12 @@ class ProcessLeaseRegistry:
         now: float | None = None,
     ) -> LeaseRecord:
         """Acquire `lease_id`, reclaiming any stale lease first or raising `LeaseConflictError`."""
-        owner_pid = os.getpid() if pid is None else int(pid)
+        if pid is None:
+            owner_pid = os.getpid()
+        else:
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0x7FFFFFFF:
+                raise ValueError("pid must be a positive 32-bit integer.")
+            owner_pid = pid
         start_time = self._get_start_time(owner_pid)
         with self._lock:
             now_ts = time.time() if now is None else float(now)

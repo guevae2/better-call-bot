@@ -363,7 +363,7 @@ def test_dashboard_state_locked_json_contract_and_ranking(
     )
 
     state = mcp_server.app_get_dashboard_state(repo_path=str(tmp_path))
-    assert set(state.keys()) == {"repo_path", "proposals", "exceptions", "bots", "ui_state", "repo_config", "intelligence_config", "schedule_status", "workspaces", "sprint_state"}
+    assert set(state.keys()) == {"repo_path", "proposals", "exceptions", "bots", "ui_state", "repo_config", "intelligence_config", "schedule_status", "workspaces", "sprint_state", "orphan_summary"}
     assert [p["proposal_id"] for p in state["proposals"]] == ["prop-sec", "prop-bug"]
     first = state["proposals"][0]
     assert set(first.keys()) == {

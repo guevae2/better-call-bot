@@ -40,12 +40,17 @@ from better_call_bot.linter import (
     check_no_banned_prose,
     check_no_secrets,
     normalize_line_breaks,
+    redact_and_clip,
     redact_secrets,
     validate_markdown_note,
 )
 from better_call_bot.spec import (
     BOT_NAME_RE,
     BOT_SKILL_NAME_RE,
+    WATCHDOG_MAX_CHANGED_FILES,
+    WATCHDOG_MAX_DIFF_LOC,
+    WATCHDOG_MIN_CHANGED_FILES,
+    WATCHDOG_MIN_DIFF_LOC,
     MAX_SKILLS_PER_BOT,
     SPRINT_ID_SPEC_RE,
     VALID_BACKENDS,
@@ -89,6 +94,7 @@ VALID_ACTIONS = frozenset(
         "init_repo",
         "test_intelligence",
         "index_memory",
+        "clean_orphans",
     }
 )
 VALID_TABS = frozenset({"morning_review", "fleet", "workshop", "history"})
@@ -128,10 +134,15 @@ ALLOWED_REPO_CONFIG_KEYS = frozenset(
         "lint_command",
         "model_tier_map",
         "intelligence",
+        "handoff",
+        "watchdog",
     }
 )
 ALLOWED_TEST_INTELLIGENCE_KEYS = frozenset()
 ALLOWED_INDEX_MEMORY_KEYS = frozenset({"all_repos"})
+ALLOWED_CLEAN_ORPHANS_KEYS = frozenset()
+ALLOWED_REPO_HANDOFF_KEYS = frozenset({"mode"})
+ALLOWED_REPO_WATCHDOG_KEYS = frozenset({"max_diff_loc_per_submit", "max_changed_files_per_submit"})
 ALLOWED_REPO_INTELLIGENCE_KEYS = frozenset(
     {"decision_enabled", "visual_qa_enabled", "memory_enabled"}
 )
@@ -1264,7 +1275,46 @@ def _repo_config_summary(cfg: RepoConfig) -> dict[str, Any]:
         "test_command": list(cfg.test_command),
         "lint_command": list(cfg.lint_command),
         "model_tier_map": dict(cfg.model_tier_map),
+        "handoff_mode": cfg.handoff.mode,
+        "max_diff_loc_per_submit": int(cfg.watchdog.max_diff_loc_per_submit),
+        "max_changed_files_per_submit": int(cfg.watchdog.max_changed_files_per_submit),
     }
+
+
+def _orphan_summary_readonly(repo_root: Path) -> dict[str, Any]:
+    bcb_dir = repo_root / ".bcb"
+    try:
+        res = worktree.clean_sprint_artifacts(
+            repo_root,
+            bcb_dir,
+            locking.ProcessLeaseRegistry(bcb_dir / "leases.json"),
+            dry_run=True,
+        )
+        wts = list(res.get("reclaimed_worktrees") or [])
+        caches = list(res.get("removed_caches") or [])
+        runs = list(res.get("removed_run_dirs") or [])
+        return {
+            "worktree_count": len(wts),
+            "cache_count": len(caches),
+            "run_dir_count": len(runs),
+            "worktrees": wts[:32],
+            "caches": caches[:32],
+            "run_dirs": runs[:32],
+            "degraded": False,
+            "error_code": None,
+        }
+    except (worktree.WorktreeError, locking.LockError, OSError) as exc:
+        code = getattr(exc, "code", None) or "orphan_scan_failed"
+        return {
+            "worktree_count": 0,
+            "cache_count": 0,
+            "run_dir_count": 0,
+            "worktrees": [],
+            "caches": [],
+            "run_dirs": [],
+            "degraded": True,
+            "error_code": str(code),
+        }
 
 
 def _intelligence_config_summary(cfg: RepoConfig) -> dict[str, Any]:
@@ -1441,6 +1491,7 @@ def get_dashboard_state(
         "intelligence_config": _intelligence_config_summary(repo_cfg),
         "schedule_status": schedule_status,
         "sprint_state": sprint_state,
+        "orphan_summary": _orphan_summary_readonly(repo_root),
         "workspaces": discover_dashboard_workspaces(repo_root, ui_state_path=ui_state_path),
     }
 
@@ -2667,6 +2718,53 @@ def preview_update_repo_config(
                 intel_sec["memory"] = mem_sec
             updated_cfg["intelligence"] = intel_sec
 
+        if "handoff" in payload:
+            raw_handoff = payload["handoff"]
+            if not isinstance(raw_handoff, Mapping):
+                raise ActionError("Field 'handoff' must be a mapping.")
+            extra_h = sorted(set(raw_handoff.keys()) - ALLOWED_REPO_HANDOFF_KEYS)
+            if extra_h:
+                raise ActionError(f"Unexpected keys under handoff: {', '.join(extra_h)}")
+            h_sec = dict(updated_cfg["handoff"]) if isinstance(updated_cfg.get("handoff"), dict) else {}
+            if "mode" in raw_handoff:
+                hm = raw_handoff["mode"]
+                if not isinstance(hm, str) or hm.strip().lower() not in {"compact", "balanced", "full_file"}:
+                    raise ActionError("Field 'handoff.mode' must be 'compact', 'balanced', or 'full_file'.")
+                h_sec["mode"] = hm.strip().lower()
+            updated_cfg["handoff"] = h_sec
+
+        if "watchdog" in payload:
+            raw_wd = payload["watchdog"]
+            if not isinstance(raw_wd, Mapping):
+                raise ActionError("Field 'watchdog' must be a mapping.")
+            extra_wd = sorted(set(raw_wd.keys()) - ALLOWED_REPO_WATCHDOG_KEYS)
+            if extra_wd:
+                raise ActionError(f"Unexpected keys under watchdog: {', '.join(extra_wd)}")
+            wd_sec = dict(updated_cfg["watchdog"]) if isinstance(updated_cfg.get("watchdog"), dict) else {}
+            if "max_diff_loc_per_submit" in raw_wd:
+                v_loc = raw_wd["max_diff_loc_per_submit"]
+                if (
+                    isinstance(v_loc, bool)
+                    or not isinstance(v_loc, int)
+                    or not (WATCHDOG_MIN_DIFF_LOC <= v_loc <= WATCHDOG_MAX_DIFF_LOC)
+                ):
+                    raise ActionError(
+                        f"Field 'watchdog.max_diff_loc_per_submit' must be an integer in [{WATCHDOG_MIN_DIFF_LOC}, {WATCHDOG_MAX_DIFF_LOC}]."
+                    )
+                wd_sec["max_diff_loc_per_submit"] = v_loc
+            if "max_changed_files_per_submit" in raw_wd:
+                v_files = raw_wd["max_changed_files_per_submit"]
+                if (
+                    isinstance(v_files, bool)
+                    or not isinstance(v_files, int)
+                    or not (WATCHDOG_MIN_CHANGED_FILES <= v_files <= WATCHDOG_MAX_CHANGED_FILES)
+                ):
+                    raise ActionError(
+                        f"Field 'watchdog.max_changed_files_per_submit' must be an integer in [{WATCHDOG_MIN_CHANGED_FILES}, {WATCHDOG_MAX_CHANGED_FILES}]."
+                    )
+                wd_sec["max_changed_files_per_submit"] = v_files
+            updated_cfg["watchdog"] = wd_sec
+
         rendered_config = yaml.safe_dump(updated_cfg, sort_keys=False, allow_unicode=True)
         check_no_secrets(rendered_config, field_name="config.yaml")
         with tempfile.TemporaryDirectory(prefix="bcb-cfg-check-") as tmp_dir:
@@ -3418,6 +3516,134 @@ def _confirm_init_repo(
     return "ok", str(repo_root), f"Initialized BCB in {repo_root.name}: {summary}."
 
 
+def preview_clean_orphans(
+    repo_root: Path,
+    bcb_dir: Path,
+    payload: Mapping[str, Any] | None,
+    *,
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Dry-run orphan worktree/cache/run-dir cleanup and mint a single-use 300s `approval_id`."""
+    if payload is not None:
+        if not isinstance(payload, Mapping):
+            return {"error": "clean_orphans requires an empty payload mapping."}
+        extra = sorted(set(payload.keys()) - ALLOWED_CLEAN_ORPHANS_KEYS)
+        if extra:
+            return {"error": f"Unexpected payload keys in clean_orphans: {', '.join(extra)}"}
+    try:
+        res = worktree.clean_sprint_artifacts(
+            repo_root,
+            bcb_dir,
+            locking.ProcessLeaseRegistry(bcb_dir / "leases.json"),
+            dry_run=True,
+        )
+    except (worktree.WorktreeError, locking.LockError, OSError) as exc:
+        code = getattr(exc, "code", None) or "clean_failed"
+        return {"error": redact_secrets(str(exc)), "code": str(code)}
+    wts = list(res.get("reclaimed_worktrees") or [])
+    caches = list(res.get("removed_caches") or [])
+    runs = list(res.get("removed_run_dirs") or [])
+    detail = (
+        f"Will remove {len(wts)} abandoned sandbox(es), {len(caches)} cache dir(s), "
+        f"and {len(runs)} run folder(s). Active sprints stay protected."
+    )
+    now_dt = _utc_now(now)
+    token_record: dict[str, Any] = {
+        "proposal_id": "",
+        "action": "clean_orphans",
+        "repo_path": str(repo_root),
+        "note": note,
+        "worktree_count": len(wts),
+        "cache_count": len(caches),
+        "run_dir_count": len(runs),
+    }
+    try:
+        approval_id, expires_dt = _mint_approval_token(bcb_dir, token_record, now_dt)
+    except (ActionError, OSError, json.JSONDecodeError, locking.LockError) as exc:
+        return {"error": redact_secrets(f"Failed to update approval store: {exc}")}
+    return {
+        "approval_id": approval_id,
+        "expires_at": _iso_utc(expires_dt),
+        "proposal_id": "",
+        "action": "clean_orphans",
+        "preview": {
+            "merge_ready": True,
+            "rebase_status": "CLEAN",
+            "dry_run_ok": True,
+            "detail": detail,
+            "worktree_count": len(wts),
+            "cache_count": len(caches),
+            "run_dir_count": len(runs),
+        },
+    }
+
+
+def _confirm_clean_orphans(
+    repo_root: Path,
+    bcb_dir: Path,
+    token: Mapping[str, Any],
+    *,
+    extra_out: dict[str, Any] | None = None,
+) -> tuple[str, str | None, str]:
+    _ = token
+    progress: dict[str, list[str]] = {"reclaimed_worktrees": [], "removed_caches": [], "removed_run_dirs": []}
+    audit_warning: str | None = None
+    try:
+        res = worktree.clean_sprint_artifacts(
+            repo_root,
+            bcb_dir,
+            locking.ProcessLeaseRegistry(bcb_dir / "leases.json"),
+            dry_run=False,
+            progress_out=progress,
+        )
+    except Exception:
+        if extra_out is not None:
+            extra_out["reclaimed_worktrees"] = list(progress["reclaimed_worktrees"])
+            extra_out["removed_caches"] = list(progress["removed_caches"])
+            extra_out["removed_run_dirs"] = list(progress["removed_run_dirs"])
+        raise
+    finally:
+        if progress["reclaimed_worktrees"] or progress["removed_caches"] or progress["removed_run_dirs"]:
+            try:
+                _append_audit_event(
+                    repo_root,
+                    {
+                        "ts": _iso_utc(_utc_now()),
+                        "action": "sprint_clean",
+                        "outcome": "cleaned",
+                        "reclaimed_worktrees": list(progress["reclaimed_worktrees"]),
+                        "removed_caches": list(progress["removed_caches"]),
+                        "removed_run_dirs": list(progress["removed_run_dirs"]),
+                        "detail": (
+                            f"Pruned {len(progress['reclaimed_worktrees'])} sandbox(es), "
+                            f"{len(progress['removed_caches'])} cache dir(s), "
+                            f"and {len(progress['removed_run_dirs'])} run folder(s)."
+                        ),
+                    },
+                )
+            except Exception as audit_exc:
+                audit_warning = redact_secrets(str(audit_exc))
+                if extra_out is not None:
+                    extra_out["audit_warning"] = audit_warning
+    wts = list(res.get("reclaimed_worktrees") or [])
+    caches = list(res.get("removed_caches") or [])
+    runs = list(res.get("removed_run_dirs") or [])
+    if extra_out is not None:
+        extra_out["reclaimed_worktrees"] = wts
+        extra_out["removed_caches"] = caches
+        extra_out["removed_run_dirs"] = runs
+        if audit_warning:
+            extra_out["audit_warning"] = audit_warning
+    detail = (
+        f"Cleaned {len(wts)} abandoned sandbox(es), {len(caches)} cache dir(s), "
+        f"and {len(runs)} run folder(s)."
+    )
+    if audit_warning:
+        detail = f"{detail} (audit warning: {audit_warning})"
+    return "ok", None, detail
+
+
 def preview_action(
     proposal_id: str = "",
     action: str = "apply",
@@ -3454,6 +3680,7 @@ def preview_action(
         "init_repo": preview_init_repo,
         "test_intelligence": preview_test_intelligence,
         "index_memory": preview_index_memory,
+        "clean_orphans": preview_clean_orphans,
     }
     handler = non_proposal_previews.get(action)
     if handler is not None:
@@ -3793,7 +4020,7 @@ def create_draft_pr_or_fallback(
             if pr_proc.returncode == 0:
                 pr_url = pr_proc.stdout.strip() or branch
                 return "ok", pr_url, f"Opened Draft PR via gh: {pr_url}"
-            gh_err = redact_secrets((pr_proc.stderr or pr_proc.stdout).strip())[:240]
+            gh_err = redact_and_clip((pr_proc.stderr or pr_proc.stdout).strip(), 240)
 
     # Clean fallback: write lint-validated markdown draft artifact under .bcb/pr-drafts/
     bcb_dir = _bcb_dir(repo_root)
@@ -4210,6 +4437,7 @@ def confirm_action(
     outcome = "error"
     result_path: str | None = None
     detail = ""
+    extra_out: dict[str, Any] = {}
 
     try:
         note = _validate_note(note)
@@ -4229,6 +4457,10 @@ def confirm_action(
             outcome, result_path, detail = _confirm_test_intelligence(repo_root, bcb_dir, token)
         elif action == "index_memory":
             outcome, result_path, detail = _confirm_index_memory(repo_root, bcb_dir, token)
+        elif action == "clean_orphans":
+            outcome, result_path, detail = _confirm_clean_orphans(
+                repo_root, bcb_dir, token, extra_out=extra_out
+            )
         else:
             source_bot_name: str | None = None
             try:
@@ -4359,6 +4591,7 @@ def confirm_action(
         UnicodeDecodeError,
         json.JSONDecodeError,
         locking.LockError,
+        worktree.WorktreeError,
     ) as exc:
         outcome = "error"
         result_path = None
@@ -4387,13 +4620,16 @@ def confirm_action(
     except (ActionError, OSError, locking.LockError):
         pass
 
-    return {
+    resp: dict[str, Any] = {
         "outcome": outcome,
         "action": action,
         "proposal_id": proposal_id,
         "path": result_path,
         "detail": detail,
     }
+    if extra_out:
+        resp.update(extra_out)
+    return resp
 
 
 def toggle_bot(

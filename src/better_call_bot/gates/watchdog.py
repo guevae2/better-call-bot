@@ -6,13 +6,17 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 import fnmatch
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import subprocess
+import sys
+import time
 from typing import Any
 
 from better_call_bot.gates import stop_policy
-from better_call_bot.linter import redact_secrets
+from better_call_bot.linter import redact_and_clip, redact_secrets
 from better_call_bot.storage import locking
 
 READONLY_DEPARTMENTS: frozenset[str] = frozenset({"audit", "research", "command"})
@@ -338,9 +342,9 @@ def sweep_stalled_bots(
             entry["status"] = "STUCK"
             entry["stage"] = "stuck"
             entry["last_failure_sig"] = "watchdog_stall_timeout"
-            entry["blocked_reason"] = redact_secrets(note)[:140]
+            entry["blocked_reason"] = redact_and_clip(note, 140)
             entry["stage_updated_at"] = iso_now
-            entry["stage_note"] = redact_secrets(note)[:140]
+            entry["stage_note"] = redact_and_clip(note, 140)
             stop_policy._append_stage_log_entry(
                 entry,
                 ts=iso_now,
@@ -696,3 +700,490 @@ def compute_worktree_snapshot_hash(wt_real: Path) -> str:
         except OSError as exc:
             raise ValueError(f"Failed to hash file '{rel}': {exc}") from exc
     return h.hexdigest()
+
+
+class VisualCheckContainmentError(ValueError):
+    """Raised when `visual-check` receives a path/URL escaping worktree or loopback boundaries."""
+
+    def __init__(self, message: str, *, code: str = "containment_rejected") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _validate_visual_target(
+    worktree_real: Path,
+    *,
+    html_rel_path: str | None = None,
+    loopback_url: str | None = None,
+) -> str:
+    from urllib.parse import quote, urlparse
+
+    has_html = isinstance(html_rel_path, str) and bool(html_rel_path.strip())
+    has_url = isinstance(loopback_url, str) and bool(loopback_url.strip())
+    if has_html == has_url:
+        raise VisualCheckContainmentError("Specify exactly one of --html or --url.")
+
+    if has_html:
+        raw_html = str(html_rel_path)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_html):
+            raise VisualCheckContainmentError(f"Disallowed control character in --html path '{html_rel_path}'.")
+        raw_rel = raw_html.strip().replace("\\", "/")
+        if raw_rel.startswith("/") or _has_traversal_segment(raw_rel):
+            raise VisualCheckContainmentError(f"Disallowed --html path '{html_rel_path}'.")
+        if Path(raw_rel).suffix.lower() not in {".html", ".htm"}:
+            raise VisualCheckContainmentError("--html target must be a .html or .htm file.")
+        wt_real = Path(os.path.realpath(worktree_real))
+        cur = wt_real
+        for seg in Path(raw_rel).parts:
+            cur = cur / seg
+            if cur.is_symlink():
+                raise VisualCheckContainmentError(f"Refusing symlink inside --html path '{html_rel_path}'.")
+        if not cur.is_file():
+            raise VisualCheckContainmentError(f"--html target '{html_rel_path}' does not exist in worktree.")
+        target_real = Path(os.path.realpath(cur))
+        try:
+            target_real.relative_to(wt_real)
+        except ValueError as exc:
+            raise VisualCheckContainmentError(f"--html target escapes worktree: '{html_rel_path}'.") from exc
+        return "file://" + quote(str(target_real), safe="/:")
+
+    raw_url_orig = str(loopback_url)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url_orig):
+        raise VisualCheckContainmentError("Disallowed control character in --url.")
+    raw_url = raw_url_orig.strip()
+    try:
+        parsed = urlparse(raw_url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise VisualCheckContainmentError(f"Malformed --url: {exc}") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise VisualCheckContainmentError("--url scheme must be http or https.")
+    if parsed.username is not None or parsed.password is not None:
+        raise VisualCheckContainmentError("--url must not contain userinfo credentials.")
+    host = (parsed.hostname or "").strip().lower()
+    if not _is_loopback_host(host):
+        raise VisualCheckContainmentError(f"--url host '{host}' is forbidden; only loopback hosts are allowed.")
+    return raw_url
+
+
+_ALLOWED_VISUAL_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+_ALLOWED_VISUAL_KINDS = frozenset({"horizontal_overflow", "overlap", "clipped_text", "page_error", "timeout", "runtime_error"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+        return addr == ipaddress.IPv4Address("127.0.0.1") or addr == ipaddress.IPv6Address("::1")
+    except ValueError:
+        return False
+
+
+def _has_playwright() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("playwright") is not None
+
+
+_VISUAL_AUDIT_JS = r"""
+() => {
+  const issues = [];
+  const doc = document.documentElement;
+  if (doc.scrollWidth > doc.clientWidth + 2) {
+    issues.push({
+      severity: "high",
+      kind: "horizontal_overflow",
+      detail: `Horizontal overflow: scrollWidth=${doc.scrollWidth}px > clientWidth=${doc.clientWidth}px.`
+    });
+  }
+  const isVisible = (el) => {
+    const cs = getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 8 && r.height >= 8;
+  };
+  const label = (el) => {
+    const id = el.id ? "#" + el.id : "";
+    const cls = typeof el.className === "string" && el.className.trim()
+      ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
+      : "";
+    return el.tagName.toLowerCase() + id + cls;
+  };
+  const candidates = Array.from(document.querySelectorAll("section, article, header, footer, nav, main, button, a, input, [role='button'], .card, [data-card]"))
+    .filter((el) => {
+      if (!isVisible(el)) return false;
+      const cs = getComputedStyle(el);
+      if (cs.pointerEvents === "none" || cs.position === "fixed" || cs.position === "sticky") return false;
+      return true;
+    })
+    .slice(0, 180);
+  for (let i = 0; i < candidates.length; i++) {
+    const a = candidates[i];
+    const ra = a.getBoundingClientRect();
+    for (let j = i + 1; j < candidates.length; j++) {
+      const b = candidates[j];
+      if (a.contains(b) || b.contains(a)) continue;
+      const rb = b.getBoundingClientRect();
+      const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+      const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+      if (ix > 4 && iy > 4) {
+        const minArea = Math.min(ra.width * ra.height, rb.width * rb.height);
+        if (minArea > 0 && (ix * iy) / minArea > 0.15) {
+          issues.push({
+            severity: "high",
+            kind: "overlap",
+            detail: `Elements '${label(a)}' and '${label(b)}' overlap by ${Math.round(ix)}x${Math.round(iy)}px.`
+          });
+          if (issues.length >= 20) break;
+        }
+      }
+    }
+    if (issues.length >= 20) break;
+  }
+  const clipped = Array.from(document.querySelectorAll("div, p, span, h1, h2, h3, button, label")).slice(0, 200);
+  for (const el of clipped) {
+    if (issues.length >= 25) break;
+    if (!isVisible(el)) continue;
+    const cs = getComputedStyle(el);
+    if (cs.overflowY === "hidden" && cs.textOverflow !== "ellipsis" && (el.textContent || "").trim().length > 0) {
+      if (el.scrollHeight > el.clientHeight + 4) {
+        issues.push({
+          severity: "medium",
+          kind: "clipped_text",
+          detail: `Clipped content inside '${label(el)}' (scrollHeight=${el.scrollHeight} > clientHeight=${el.clientHeight}).`
+        });
+      }
+    }
+  }
+  return issues;
+}
+"""
+
+
+def _run_playwright_visual_probe(target_url: str, wt_real: Path, timeout_s: int) -> dict[str, Any]:
+    """Run Playwright Chromium overlap/overflow/clipping audit inside this process (invoked in a hard-timed subprocess)."""
+    from urllib.parse import unquote, urljoin, urlparse
+
+    deadline = time.monotonic() + timeout_s
+    is_file_target = target_url.startswith("file://")
+
+    def _is_allowed_req(req_url: str) -> bool:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in req_url):
+            return False
+        if req_url.startswith("data:") or req_url.startswith("about:"):
+            return True
+        try:
+            pu = urlparse(req_url)
+            _ = pu.port
+        except ValueError:
+            return False
+        if pu.scheme == "file":
+            if not is_file_target:
+                return False
+            if pu.netloc not in ("", "localhost"):
+                return False
+            raw_path = unquote(pu.path or "")
+            if not raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+                return False
+            try:
+                Path(os.path.realpath(raw_path)).relative_to(wt_real)
+                return True
+            except (OSError, ValueError):
+                return False
+        if is_file_target:
+            return False
+        if pu.username is not None or pu.password is not None:
+            return False
+        return pu.scheme in {"http", "https"} and _is_loopback_host(pu.hostname or "")
+
+    def _safe_detail(text: Any, max_len: int) -> str:
+        from better_call_bot import sprint as _sprint
+
+        return _sprint._clip_safe_text(redact_secrets(str(text or "")).replace("\r", " ").replace("\n", " "), max_len)
+
+    def _handle_route(route: Any) -> None:
+        req_url = str(getattr(route.request, "url", "") or "")
+        if not _is_allowed_req(req_url):
+            route.abort()
+            return
+        if req_url.lower().startswith(("http://", "https://")):
+            cur_url = req_url
+            for _ in range(4):
+                try:
+                    resp = route.fetch(url=cur_url, max_redirects=0)
+                except Exception:
+                    route.abort()
+                    return
+                if 300 <= resp.status < 400:
+                    loc = resp.headers.get("location") or resp.headers.get("Location")
+                    if not loc:
+                        route.fulfill(response=resp)
+                        return
+                    next_url = urljoin(cur_url, loc)
+                    if not _is_allowed_req(next_url):
+                        route.abort()
+                        return
+                    cur_url = next_url
+                    continue
+                route.fulfill(response=resp)
+                return
+            route.abort()
+            return
+        route.continue_()
+
+    viewports = [("1280x800", 1280, 800), ("390x844", 390, 844)]
+    checked: list[str] = []
+    issues: list[dict[str, str]] = []
+    allowed_severities = _ALLOWED_VISUAL_SEVERITIES
+    allowed_kinds = _ALLOWED_VISUAL_KINDS
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            launch_rem_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+            try:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--disable-dev-shm-usage"],
+                    timeout=launch_rem_ms,
+                )
+            except Exception as launch_exc:
+                raw_launch_low = str(launch_exc).lower()
+                if (
+                    "executable doesn't exist" in raw_launch_low
+                    or "please run the following command to download" in raw_launch_low
+                    or "playwright install" in raw_launch_low
+                ):
+                    return {
+                        "ok": True,
+                        "passed": True,
+                        "skipped": True,
+                        "reason": "headless_browser_unavailable",
+                        "viewports_checked": [],
+                        "issues": [],
+                    }
+                raise
+            try:
+                for vp_name, w, h in viewports:
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        issues.append({
+                            "severity": "high",
+                            "viewport": vp_name,
+                            "kind": "timeout",
+                            "detail": _safe_detail(f"Visual check exceeded {timeout_s}s deadline.", 240),
+                        })
+                        break
+                    context = browser.new_context(viewport={"width": w, "height": h})
+                    context.route("**/*", _handle_route)
+                    if hasattr(context, "route_web_socket"):
+                        context.route_web_socket("**/*", lambda ws: ws.close())
+                    page = context.new_page()
+                    context.on("page", lambda popup: popup.close() if popup is not page else None)
+                    page.set_default_timeout(rem_ms)
+                    page_errors: list[str] = []
+                    page.on("pageerror", lambda exc: page_errors.append(_safe_detail(exc, 200)))
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=rem_ms)
+                    vp_issues = page.evaluate(_VISUAL_AUDIT_JS) or []
+                    vp_list: list[dict[str, str]] = []
+                    for item in vp_issues:
+                        if not isinstance(item, dict):
+                            continue
+                        sev = str(item.get("severity") or "high").lower()
+                        kind = str(item.get("kind") or "overlap").lower()
+                        vp_list.append({
+                            "severity": sev if sev in allowed_severities else "high",
+                            "viewport": vp_name,
+                            "kind": kind if kind in allowed_kinds else "overlap",
+                            "detail": _safe_detail(item.get("detail") or "Visual layout issue detected.", 300),
+                        })
+                    for err in page_errors[:5]:
+                        vp_list.append({
+                            "severity": "high",
+                            "viewport": vp_name,
+                            "kind": "page_error",
+                            "detail": err,
+                        })
+                    issues.extend(vp_list[:12])
+                    checked.append(vp_name)
+                    context.close()
+            finally:
+                browser.close()
+    except Exception as exc:
+        msg = _safe_detail(exc, 240)
+        low = str(exc).lower()
+        return {
+            "ok": True,
+            "passed": False,
+            "skipped": False,
+            "reason": "timeout" if "timeout" in low else "runtime_error",
+            "viewports_checked": checked,
+            "issues": [{"severity": "high", "viewport": "all", "kind": "timeout" if "timeout" in low else "runtime_error", "detail": msg}],
+        }
+
+    return {
+        "ok": True,
+        "passed": len(issues) == 0,
+        "skipped": False,
+        "reason": None,
+        "viewports_checked": checked,
+        "issues": issues[:25],
+    }
+
+
+def run_visual_overlap_check(
+    worktree_real: Path,
+    *,
+    html_rel_path: str | None = None,
+    loopback_url: str | None = None,
+    timeout_seconds: int = 30,
+    _browser_probe: Any = None,
+) -> dict[str, Any]:
+    """Run optional local desktop+mobile DOM overlap/overflow/clipping check (fail-open if browser missing)."""
+    target_url = _validate_visual_target(
+        worktree_real,
+        html_rel_path=html_rel_path,
+        loopback_url=loopback_url,
+    )
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= 30):
+        raise VisualCheckContainmentError("timeout_seconds must be an integer in [1, 30].", code="invalid_timeout")
+    timeout_s = timeout_seconds
+
+    def _sanitize_field(val: Any, max_len: int) -> str:
+        cleaned = "".join(
+            " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+            for ch in redact_secrets(str(val or ""))
+        )
+        return redact_and_clip(" ".join(cleaned.split()).strip(), max_len)
+
+    def _sanitize_probe_result(raw: dict[str, Any]) -> dict[str, Any]:
+        raw_issues = raw.get("issues")
+        iter_issues = raw_issues if isinstance(raw_issues, (list, tuple)) else []
+        clean_issues: list[dict[str, str]] = []
+        for item in iter_issues:
+            if not isinstance(item, dict):
+                continue
+            sev_cand = _sanitize_field(item.get("severity") or "high", 16).lower()
+            kind_cand = _sanitize_field(item.get("kind") or "overlap", 32).lower()
+            clean_issues.append({
+                "severity": sev_cand if sev_cand in _ALLOWED_VISUAL_SEVERITIES else "high",
+                "viewport": _sanitize_field(item.get("viewport") or "all", 24) or "all",
+                "kind": kind_cand if kind_cand in _ALLOWED_VISUAL_KINDS else "overlap",
+                "detail": _sanitize_field(item.get("detail") or "", 300),
+            })
+        raw_vps = raw.get("viewports_checked")
+        clean_vps = [_sanitize_field(v, 24) for v in (raw_vps if isinstance(raw_vps, (list, tuple)) else [])][:8]
+        raw_reason = raw.get("reason")
+        clean_reason = _sanitize_field(raw_reason, 64) if raw_reason is not None and str(raw_reason).strip() else None
+        return {
+            "ok": bool(raw.get("ok", True)),
+            "passed": bool(raw.get("passed", len(clean_issues) == 0)),
+            "skipped": bool(raw.get("skipped", False)),
+            "reason": clean_reason,
+            "viewports_checked": clean_vps,
+            "issues": clean_issues[:25],
+        }
+
+    if _browser_probe is not None:
+        return _sanitize_probe_result(dict(_browser_probe(target_url, timeout_s)))
+    if not _has_playwright():
+        return {
+            "ok": True,
+            "passed": True,
+            "skipped": True,
+            "reason": "headless_browser_unavailable",
+            "viewports_checked": [],
+            "issues": [],
+        }
+
+    wt_real = Path(os.path.realpath(worktree_real))
+    child_env = dict(os.environ)
+    child_env["PYTHONSAFEPATH"] = "1"
+    import signal
+
+    try:
+        proc_obj = subprocess.Popen(
+            [sys.executable, "-P", "-m", "better_call_bot.gates.watchdog", target_url, str(wt_real), str(timeout_s)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+            start_new_session=(os.name == "posix"),
+        )
+        stdout_text, stderr_text = proc_obj.communicate(timeout=timeout_s + 2)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc_obj.pid, signal.SIGKILL)
+            except OSError:
+                proc_obj.kill()
+        else:
+            proc_obj.kill()
+        try:
+            proc_obj.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        return {
+            "ok": True,
+            "passed": False,
+            "skipped": False,
+            "reason": "timeout",
+            "viewports_checked": [],
+            "issues": [{
+                "severity": "high",
+                "viewport": "all",
+                "kind": "timeout",
+                "detail": f"Visual check exceeded {timeout_s}s hard timeout.",
+            }],
+        }
+    except OSError as exc:
+        return {
+            "ok": True,
+            "passed": False,
+            "skipped": False,
+            "reason": "runtime_error",
+            "viewports_checked": [],
+            "issues": [{
+                "severity": "high",
+                "viewport": "all",
+                "kind": "runtime_error",
+                "detail": redact_and_clip(str(exc), 240),
+            }],
+        }
+    proc = subprocess.CompletedProcess(proc_obj.args, proc_obj.returncode, stdout_text, stderr_text)
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                return _sanitize_probe_result(parsed)
+        except json.JSONDecodeError:
+            pass
+    return {
+        "ok": True,
+        "passed": False,
+        "skipped": False,
+        "reason": "runtime_error",
+        "viewports_checked": [],
+        "issues": [{
+            "severity": "high",
+            "viewport": "all",
+            "kind": "runtime_error",
+            "detail": redact_and_clip((proc.stderr or raw_out or f"exit {proc.returncode}").strip(), 240),
+        }],
+    }
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        print(json.dumps({"ok": False, "error": "invalid_args"}))
+        raise SystemExit(2)
+    _url = sys.argv[1]
+    _wt = Path(sys.argv[2])
+    _to = max(1, min(30, int(sys.argv[3])))
+    print(json.dumps(_run_playwright_visual_probe(_url, _wt, _to)))

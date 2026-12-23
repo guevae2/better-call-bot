@@ -125,6 +125,7 @@ def app_preview_action(
         "init_repo",
         "test_intelligence",
         "index_memory",
+        "clean_orphans",
     ] = "apply",
     repo_path: str | None = None,
     note: str = "",
