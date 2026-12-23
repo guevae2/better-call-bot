@@ -667,6 +667,9 @@ html, body {
 .bcb-sprint-strip.is-completed { border-color: var(--ok, #10b981); }
 .bcb-sprint-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .bcb-sprint-goal { min-width: 0; overflow-wrap: anywhere; }
+.bcb-sprint-goal-details { min-width: 0; max-width: 100%; }
+.bcb-sprint-goal-details summary { cursor: pointer; }
+.bcb-sprint-goal-details summary:focus-visible { outline: 2px solid var(--rg); outline-offset: 2px; border-radius: 3px; }
 .bcb-workshop-canvas-frame { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 8px; background: var(--c); border: 1px solid var(--b1); border-radius: var(--rc); box-shadow: var(--sh); backdrop-filter: var(--bl); overflow: hidden; min-height: 200px; }
 .bcb-workshop-stage { position: relative; display: block; width: 100%; max-width: 960px; line-height: 0; border: 1px solid var(--b2); border-radius: calc(var(--rc) - 2px); overflow: hidden; }
 .bcb-workshop-canvas { display: block; border: 0; width: 100%; height: auto; aspect-ratio: 16 / 9; outline: none; }

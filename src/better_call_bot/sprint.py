@@ -55,6 +55,7 @@ PHASE_DEFAULT_DEPARTMENT: dict[str, str] = {
 }
 VALID_SPRINT_STATUSES: tuple[str, ...] = ("active", "completed", "aborted")
 MAX_SPRINT_HISTORY = 50
+MAX_SPRINT_GOAL_CHARS = 4000
 MIN_AUDIT_LOOPS = 1
 MAX_AUDIT_LOOPS_LIMIT = 5
 DEFAULT_MAX_AUDIT_LOOPS = 3
@@ -85,16 +86,33 @@ def _iso_utc(now: datetime | None = None) -> str:
     return _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+
+
+def _normalize_single_line_for_redaction(raw: str, *, max_scan_chars: int = 16384) -> str:
+    """Bound input, replace ANSI CSI and control/line-separator chars with spaces so word boundaries survive."""
+    bounded = raw[:max_scan_chars]
+    bounded = _ANSI_CSI_RE.sub(" ", bounded)
+    normalized = "".join(
+        " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+        for ch in bounded
+    )
+    return " ".join(normalized.split()).strip()
+
+
 def _clean_single_line(raw: str | None, *, max_len: int = 140, field: str = "note") -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or any(ch in raw for ch in ("\x00", "\r", "\n", "\u2028", "\u2029")):
         raise SprintError(f"{field} must be a single-line string.", code="invalid_input")
-    cleaned = redact_secrets(raw.strip())
+    normalized = _normalize_single_line_for_redaction(raw, max_scan_chars=max(max_len * 4, 16384))
+    cleaned = redact_secrets(normalized)
     if not cleaned:
         return None
     if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+        if max_len <= 3:
+            return _clip_safe_text(cleaned, max(0, max_len))
+        cleaned = _clip_safe_text(cleaned, max_len - 3) + "..."
     return cleaned
 
 
@@ -374,7 +392,10 @@ def _sanitize_active_bots(raw: Any) -> list[dict[str, Any]]:
                         owns.append(_validate_own_pattern(pat))
                     except SprintError:
                         continue
-        started_at = redact_secrets(" ".join(str(item.get("started_at") or "").replace("\x00", "").splitlines()).strip())[:40]
+        started_at = _clip_safe_text(
+            redact_secrets(_normalize_single_line_for_redaction(str(item.get("started_at") or ""), max_scan_chars=512)),
+            40,
+        )
         cleaned.append(
             {
                 "bot": bot_name,
@@ -428,6 +449,19 @@ def _merge_participants(existing: list[str], *more: str | None) -> list[str]:
     return result[:32]
 
 
+def _clip_safe_text(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    clipped = text[:max_len].rstrip()
+    # Avoid slicing anywhere inside `[REDACTED...]` (including partial `[RED` prefixes).
+    m = re.search(r"\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\]]*)?)?)?)?)?)?)?)?)?$", clipped)
+    if m:
+        clipped = clipped[: m.start()].rstrip()
+    return clipped
+
+
 def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -452,7 +486,11 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
     else:
         max_parallel = max(1, min(MAX_PARALLEL_LIMIT, raw_max_par))
     active_bots = _sanitize_active_bots(raw.get("active_bots"))
-    goal = redact_secrets(" ".join(str(raw.get("goal") or "").replace("\x00", "").splitlines()).strip())[:240]
+    goal_norm = _normalize_single_line_for_redaction(
+        str(raw.get("goal") or ""),
+        max_scan_chars=max(MAX_SPRINT_GOAL_CHARS * 4, 16384),
+    )
+    goal = _clip_safe_text(redact_secrets(goal_norm), MAX_SPRINT_GOAL_CHARS)
     raw_wt = raw.get("shared_worktree")
     shared_wt = raw_wt.strip() if isinstance(raw_wt, str) and _SAFE_SPRINT_WORKTREE_RE.match(raw_wt.strip()) else None
     raw_br = raw.get("shared_branch")
@@ -473,7 +511,10 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
         for item in raw_hist[-MAX_SPRINT_HISTORY:]:
             if not isinstance(item, dict):
                 continue
-            h_ts = redact_secrets(" ".join(str(item.get("ts") or "").replace("\x00", "").splitlines()).strip())[:40]
+            h_ts = _clip_safe_text(
+                redact_secrets(_normalize_single_line_for_redaction(str(item.get("ts") or ""), max_scan_chars=512)),
+                40,
+            )
             h_phase = str(item.get("phase") or "").strip().upper()
             if h_phase not in _HISTORY_PHASES:
                 h_phase = "INIT"
@@ -486,11 +527,12 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
             if h_bot:
                 hist_bots.append(h_bot)
             h_note_raw = item.get("note")
-            h_note = (
-                redact_secrets(" ".join(str(h_note_raw).replace("\x00", "").splitlines()).strip())[:140]
+            h_note_norm = (
+                _normalize_single_line_for_redaction(h_note_raw, max_scan_chars=2048)
                 if isinstance(h_note_raw, str) and h_note_raw.strip()
-                else None
+                else ""
             )
+            h_note = _clip_safe_text(redact_secrets(h_note_norm), 140) if h_note_norm else None
             history.append({"ts": h_ts, "phase": h_phase, "bot": h_bot, "note": h_note})
 
     raw_parts = raw.get("participants")
@@ -502,8 +544,14 @@ def _sanitize_sprint_record(raw: Any) -> dict[str, Any] | None:
         *hist_bots,
     )
 
-    started_at = redact_secrets(" ".join(str(raw.get("started_at") or "").replace("\x00", "").splitlines()).strip())[:40]
-    updated_at = redact_secrets(" ".join(str(raw.get("updated_at") or "").replace("\x00", "").splitlines()).strip())[:40]
+    started_at = _clip_safe_text(
+        redact_secrets(_normalize_single_line_for_redaction(str(raw.get("started_at") or ""), max_scan_chars=512)),
+        40,
+    )
+    updated_at = _clip_safe_text(
+        redact_secrets(_normalize_single_line_for_redaction(str(raw.get("updated_at") or ""), max_scan_chars=512)),
+        40,
+    )
     sprint_owned_globs = _sanitize_sprint_owned_globs(raw.get("sprint_owned_globs"))
     for slot in active_bots:
         if slot.get("phase") == "BUILD" and slot.get("owns"):
@@ -630,7 +678,7 @@ def init_sprint(
     """Initialize a new active sprint in `.bcb/sprint.json` (fails closed if another sprint is active)."""
     clean_id = _validate_sprint_id(sprint_id)
     clean_owner = _validate_bot_name(owner)
-    clean_goal = _clean_single_line(goal, max_len=240, field="goal")
+    clean_goal = _clean_single_line(goal, max_len=MAX_SPRINT_GOAL_CHARS, field="goal")
     if not clean_goal:
         raise SprintError("Sprint goal must be non-empty.", code="invalid_goal")
     if isinstance(max_audit_loops, bool) or not isinstance(max_audit_loops, int) or not (
@@ -712,7 +760,7 @@ def init_sprint(
                     "ts": iso_now,
                     "phase": "INIT",
                     "bot": clean_owner,
-                    "note": f"Initialized sprint: {clean_goal[:110]}",
+                    "note": f"Initialized sprint: {_clip_safe_text(clean_goal, 110)}",
                 }
             ],
         }

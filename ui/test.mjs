@@ -2128,7 +2128,7 @@ test("FR-P16-DOM: runtime Squad/All Bots, Spotlight, Bots-Profile unfiltered, Re
         version: 2,
         sprint_id: "sp-p16-dom",
         status: "active",
-        goal: "Verify Workshop runtime",
+        goal: "Verify Workshop runtime " + "long-goal-clause ".repeat(30) + "TAIL_END",
         phase: "BUILD",
         current_bot: "builder",
         active_bots: [
@@ -2240,6 +2240,28 @@ test("FR-P16-DOM: runtime Squad/All Bots, Spotlight, Bots-Profile unfiltered, Re
     await startDashboard(root, { app: fakeApp });
 
     // FR-06: Squad (2) vs All Bots (3) + Spotlight toggle
+    const sprintStripEl = root.querySelector(".bcb-sprint-strip");
+    assert.ok(sprintStripEl, "Active sprint strip must render");
+    assert.equal(sprintStripEl.getAttribute("role"), "region");
+    assert.equal(sprintStripEl.getAttribute("aria-label"), "Active sprint pipeline");
+    const sprintGoalEl = root.querySelector(".bcb-sprint-goal");
+    assert.ok(sprintGoalEl, "Active sprint strip must render .bcb-sprint-goal");
+    assert.ok(Array.from(sprintGoalEl.textContent).length <= 220, "Sprint strip must truncate long goal cleanly for 380px panes");
+    assert.ok(sprintGoalEl.textContent.endsWith("\u2026"), "Truncated sprint strip goal must end with ellipsis");
+    assert.match(sprintGoalEl.getAttribute("title") || "", /TAIL_END/, "Full sprint goal must remain in title tooltip");
+    const goalDetails = root.querySelector("details.bcb-sprint-goal-details");
+    assert.ok(goalDetails, "Truncated sprint goal must be keyboard/touch expandable via <details>");
+    assert.match(goalDetails.querySelector("div.bcb-sprint-goal")?.textContent || "", /TAIL_END/, "Expanded <details> body must contain full goal");
+    const goalSummary = goalDetails.querySelector("summary");
+    assert.equal(goalSummary?.getAttribute("data-focus-key"), "sprint-goal:sp-p16-dom", "Sprint goal <summary> must carry stable data-focus-key");
+    // Simulate expanding <details> and verify open state persists across full re-renders (tab switch / poll updates)
+    goalDetails.open = true;
+    goalDetails.dispatchEvent(new shim.FakeEvent("toggle"));
+    root.querySelector('[data-tab="fleet"]')?.click();
+    assert.equal(root.querySelector("details.bcb-sprint-goal-details")?.getAttribute("open"), "", "Expanded sprint goal must stay open after re-render");
+    root.querySelector('[data-tab="workshop"]')?.click();
+    assert.equal(root.querySelector("details.bcb-sprint-goal-details")?.getAttribute("open"), "", "Expanded sprint goal must stay open across Workshop re-render");
+
     const autoBtn = root.querySelector('[data-focus-key="workshop:filter:auto"]');
     const allBtn = root.querySelector('[data-focus-key="workshop:filter:all"]');
     const spotBtn = root.querySelector('[data-focus-key="workshop:spotlight-toggle"]');

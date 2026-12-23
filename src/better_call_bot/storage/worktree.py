@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -22,16 +23,24 @@ from better_call_bot.gates.judge import ROLE_CRITICALITY
 from better_call_bot.storage.bundler import RESERVED_PROPOSAL_DIRS
 from better_call_bot.storage.locking import (
     AtomicFileLock,
+    LockError,
     ProcessLeaseRegistry,
     atomic_write_json,
     run_noninteractive_subprocess,
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+_PROTECTED_LEDGER_STAGES: frozenset[str] = frozenset(
+    {"pulling_inbox", "worktree", "running_tests", "scoring", "stuck"}
+)
 
 
 class WorktreeError(RuntimeError):
     """Raised when git worktree provisioning, teardown, or conflict probing fails."""
+
+    def __init__(self, message: str, *, code: str = "worktree_error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -230,6 +239,7 @@ def teardown_worktree(
     state_dir: str | Path | None = None,
     branch_name: str | None = None,
     keep_branch: bool = False,
+    remove_cache: bool = True,
 ) -> None:
     """Unlock, remove, and prune a temporary worktree safely."""
     raw_wt = Path(worktree_path)
@@ -260,20 +270,19 @@ def teardown_worktree(
             shutil.rmtree(wt, ignore_errors=False)
     except OSError as exc:
         rmtree_exc = exc
-    finally:
-        if state_real is not None:
+    if rmtree_exc is not None:
+        raise rmtree_exc
+    if not wt.exists():
+        if remove_cache and state_real is not None:
             cache_root = state_real / "caches"
             if not cache_root.is_symlink():
                 task_cache = cache_root / wt.name
                 if task_cache.exists() and not task_cache.is_symlink():
                     _assert_inside(task_cache, cache_root)
                     shutil.rmtree(task_cache, ignore_errors=True)
-
         if branch_name and not keep_branch:
             safe_branch = _validate_git_ref(branch_name, "branch_name")
             _run_git(root, ["branch", "-D", "--", safe_branch], check=False)
-    if rmtree_exc is not None:
-        raise rmtree_exc
 
 
 @contextmanager
@@ -328,20 +337,338 @@ def managed_worktree(
         )
 
 
-def _active_sprint_worktree_name(state_dir: Path) -> str | None:
-    sprint_path = state_dir / "sprint.json"
-    if not sprint_path.is_file() or sprint_path.is_symlink():
-        return None
+def _read_regular_json_strict(
+    path: Path,
+    *,
+    label: str,
+    symlink_code: str = "symlink_rejected",
+    corrupt_code: str,
+) -> dict[str, Any] | None:
+    """Read a JSON object strictly from a regular non-symlink file; return None if absent."""
     try:
-        data = json.loads(sprint_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        st = os.lstat(path)
+    except FileNotFoundError:
         return None
-    if not isinstance(data, dict) or data.get("status") != "active":
+    except OSError as exc:
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' cannot be stat'd: {exc}", code=corrupt_code) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is a symlink.", code=symlink_code)
+    if not stat.S_ISREG(st.st_mode):
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a regular file.", code=corrupt_code)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        import errno as _errno
+
+        if exc.errno == _errno.ELOOP:
+            raise WorktreeError(f"Refusing to clean while {label} '{path}' is a symlink.", code=symlink_code) from exc
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is unreadable: {exc}", code=corrupt_code) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a regular file.", code=corrupt_code)
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is unreadable or invalid UTF-8: {exc}", code=corrupt_code) from exc
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is corrupt JSON: {exc}", code=corrupt_code) from exc
+    if not isinstance(data, dict):
+        raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a JSON object.", code=corrupt_code)
+    return data
+
+
+def _active_sprint_worktree_name(state_dir: Path, *, fail_closed: bool = False) -> str | None:
+    sprint_path = state_dir / "sprint.json"
+    try:
+        data = _read_regular_json_strict(
+            sprint_path,
+            label="sprint state",
+            corrupt_code="sprint_state_corrupt",
+        )
+    except WorktreeError:
+        if fail_closed:
+            raise
+        return None
+    if data is None:
+        return None
+    raw_status = data.get("status")
+    if not isinstance(raw_status, str):
+        if fail_closed:
+            raise WorktreeError(
+                f"Refusing to clean while sprint state '{sprint_path}' is missing a string 'status'.",
+                code="sprint_state_corrupt",
+            )
+        return None
+    if raw_status.strip().lower() != "active":
         return None
     shared = data.get("shared_worktree")
+    if shared is not None and not isinstance(shared, str):
+        if fail_closed:
+            raise WorktreeError(
+                f"Refusing to clean while sprint state '{sprint_path}' has non-string 'shared_worktree'.",
+                code="sprint_state_corrupt",
+            )
+        return None
     if isinstance(shared, str) and shared.strip():
-        return Path(shared.strip()).name
+        return Path(shared.strip().replace("\\", "/")).name
     return None
+
+
+def _active_ledger_worktree_ids(state_dir: Path, *, fail_closed: bool = False) -> set[str]:
+    ledger_path = state_dir / "bot-ledger.json"
+    try:
+        data = _read_regular_json_strict(
+            ledger_path,
+            label="bot-ledger.json",
+            corrupt_code="ledger_corrupt",
+        )
+    except WorktreeError:
+        if fail_closed:
+            raise
+        return set()
+    if data is None:
+        return set()
+    bots = data.get("bots")
+    if not isinstance(bots, dict):
+        if fail_closed:
+            raise WorktreeError(
+                f"Refusing to clean while bot-ledger.json '{ledger_path}' 'bots' is not a JSON object.",
+                code="ledger_corrupt",
+            )
+        return set()
+    protected: set[str] = set()
+    for b_rec in bots.values():
+        if not isinstance(b_rec, Mapping):
+            if fail_closed:
+                raise WorktreeError(
+                    f"Refusing to clean while bot-ledger.json '{ledger_path}' contains a non-object bot entry.",
+                    code="ledger_corrupt",
+                )
+            continue
+        stage = str(b_rec.get("stage") or "").strip().lower()
+        status = str(b_rec.get("status") or "").strip().upper()
+        if stage in _PROTECTED_LEDGER_STAGES or status == "STUCK":
+            tid = b_rec.get("active_task_id")
+            if isinstance(tid, str) and tid.strip():
+                protected.add(tid.strip())
+    return protected
+
+
+@contextmanager
+def _strict_lease_lock(lease_registry: ProcessLeaseRegistry) -> Iterator[ProcessLeaseRegistry]:
+    try:
+        with lease_registry.locked():
+            yield lease_registry
+    except LockError as exc:
+        code = (
+            exc.code
+            if exc.code in ("symlink_rejected", "lock_timeout", "lock_io_error", "lease_state_corrupt")
+            else "lease_state_corrupt"
+        )
+        raise WorktreeError(str(exc), code=code) from exc
+
+
+def _read_live_lease_ids_strict(lease_registry: ProcessLeaseRegistry, *, acquire_lock: bool) -> set[str]:
+    try:
+        recs = lease_registry.list_active_strict(acquire_lock=acquire_lock)
+    except LockError as exc:
+        code = exc.code if exc.code in ("symlink_rejected", "lease_state_corrupt") else "lease_state_corrupt"
+        raise WorktreeError(str(exc), code=code) from exc
+    return {
+        rec.lease_id
+        for rec in recs
+        if lease_registry._is_alive(rec.pid, rec.process_start_time)
+    }
+
+
+def _snapshot_clean_state(
+    state: Path,
+    lease_registry: ProcessLeaseRegistry,
+    *,
+    acquire_lock: bool,
+    extra_protected: set[str] | frozenset[str] | None = None,
+) -> tuple[str | None, set[str], set[str], list[str], list[str]]:
+    if state.is_symlink():
+        raise WorktreeError(f"Invalid .bcb directory '{state}': symlink is forbidden.", code="symlink_rejected")
+    if state.exists() and not state.is_dir():
+        raise WorktreeError(f"Invalid .bcb path '{state}': not a directory.", code="sprint_state_corrupt")
+    wt_root = state / "worktrees"
+    cache_root = state / "caches"
+    if wt_root.is_symlink():
+        raise WorktreeError(f"Invalid .bcb/worktrees directory '{wt_root}': symlink is forbidden.", code="symlink_rejected")
+    if cache_root.is_symlink():
+        raise WorktreeError(f"Invalid .bcb/caches directory '{cache_root}': symlink is forbidden.", code="symlink_rejected")
+    if wt_root.exists() and not wt_root.is_dir():
+        raise WorktreeError(f"Invalid .bcb/worktrees path '{wt_root}': not a directory.", code="sprint_state_corrupt")
+    if cache_root.exists() and not cache_root.is_dir():
+        raise WorktreeError(f"Invalid .bcb/caches path '{cache_root}': not a directory.", code="sprint_state_corrupt")
+
+    live_lease_ids = _read_live_lease_ids_strict(lease_registry, acquire_lock=acquire_lock)
+    active_sw = _active_sprint_worktree_name(state, fail_closed=True)
+    ledger_ids = _active_ledger_worktree_ids(state, fail_closed=True)
+    protected = live_lease_ids | ledger_ids
+    if active_sw:
+        protected.add(active_sw)
+    if extra_protected:
+        protected |= set(extra_protected)
+
+    live_wt_names: set[str] = set()
+    if wt_root.is_dir():
+        for entry in sorted(wt_root.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                _assert_inside(entry, wt_root)
+            except WorktreeError:
+                continue
+            live_wt_names.add(entry.name)
+    orphan_wt_names = [n for n in sorted(live_wt_names) if n not in protected]
+    orphan_wt_set = set(orphan_wt_names)
+
+    orphan_cache_names: list[str] = []
+    if cache_root.is_dir():
+        for entry in sorted(cache_root.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.name not in protected and (entry.name in orphan_wt_set or entry.name not in live_wt_names):
+                orphan_cache_names.append(entry.name)
+
+    return active_sw, protected, live_wt_names, orphan_wt_names, orphan_cache_names
+
+
+def _resolve_bot_branch(repo_root: Path, entry: Path) -> str | None:
+    if not _is_repo_worktree(repo_root, entry):
+        return None
+    branch_proc = run_noninteractive_subprocess(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=entry,
+        timeout=15.0,
+    )
+    cand_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    if cand_branch and cand_branch != "HEAD" and cand_branch.startswith("bot/"):
+        return cand_branch
+    return None
+
+
+def clean_sprint_artifacts(
+    repo_root: str | Path,
+    state_dir: str | Path,
+    lease_registry: ProcessLeaseRegistry,
+    *,
+    dry_run: bool = False,
+    progress_out: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed prune of orphaned `.bcb/worktrees/*` and `.bcb/caches/*` with zero writes on `dry_run`."""
+    raw_state = Path(state_dir)
+    if raw_state.is_symlink():
+        raise WorktreeError(f"Invalid .bcb directory '{raw_state}': symlink is forbidden.", code="symlink_rejected")
+    if not raw_state.exists():
+        return {
+            "active_sprint_worktree": None,
+            "reclaimed_worktrees": [],
+            "removed_caches": [],
+        }
+    if not raw_state.is_dir():
+        raise WorktreeError(f"Invalid .bcb path '{raw_state}': not a directory.", code="sprint_state_corrupt")
+
+    root = Path(os.path.realpath(repo_root))
+    state = Path(os.path.realpath(raw_state))
+    wt_root = state / "worktrees"
+    cache_root = state / "caches"
+
+    if dry_run:
+        active_sw, _, _, orphan_wts, orphan_caches = _snapshot_clean_state(
+            state,
+            lease_registry,
+            acquire_lock=False,
+        )
+        return {
+            "active_sprint_worktree": active_sw,
+            "reclaimed_worktrees": orphan_wts,
+            "removed_caches": orphan_caches,
+        }
+
+    reclaimed_wts: list[str] = []
+    removed_caches: list[str] = []
+    did_wt_op = False
+
+    # Preflight strictly under lock BEFORE any disk mutation.
+    with _strict_lease_lock(lease_registry):
+        _, _, _, orphan_wts, _ = _snapshot_clean_state(state, lease_registry, acquire_lock=False)
+
+    # Re-check all guards (leases, sprint.json, bot-ledger.json) while holding lock across teardown.
+    for wt_name in orphan_wts:
+        with _strict_lease_lock(lease_registry):
+            _, protected, _, _, _ = _snapshot_clean_state(state, lease_registry, acquire_lock=False)
+            if wt_name in protected:
+                continue
+            entry = wt_root / wt_name
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                _assert_inside(entry, wt_root)
+            except WorktreeError:
+                continue
+            branch = _resolve_bot_branch(root, entry)
+            try:
+                teardown_worktree(
+                    root,
+                    entry,
+                    state_dir=state,
+                    branch_name=branch,
+                    keep_branch=False,
+                    remove_cache=False,
+                )
+                did_wt_op = True
+                reclaimed_wts.append(wt_name)
+                if progress_out is not None:
+                    progress_out["reclaimed_worktrees"].append(wt_name)
+            except (OSError, WorktreeError):
+                continue
+
+    if did_wt_op:
+        _run_git(root, ["worktree", "prune"], check=False)
+
+    with _strict_lease_lock(lease_registry):
+        post_sw, post_protected, post_live_wts, _, _ = _snapshot_clean_state(
+            state,
+            lease_registry,
+            acquire_lock=False,
+        )
+        if cache_root.is_dir():
+            expected_cache_real = Path(os.path.realpath(state)) / "caches"
+            cache_real = Path(os.path.realpath(cache_root))
+            if cache_real != expected_cache_real:
+                raise WorktreeError(f"Invalid .bcb/caches realpath '{cache_root}'.", code="symlink_rejected")
+            for entry in sorted(cache_root.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.name in post_protected or entry.name in post_live_wts:
+                    continue
+                try:
+                    Path(os.path.realpath(entry)).relative_to(cache_real)
+                except (OSError, ValueError):
+                    continue
+                shutil.rmtree(entry, ignore_errors=False)
+                removed_caches.append(entry.name)
+                if progress_out is not None:
+                    progress_out["removed_caches"].append(entry.name)
+
+    return {
+        "active_sprint_worktree": post_sw,
+        "reclaimed_worktrees": reclaimed_wts,
+        "removed_caches": removed_caches,
+    }
 
 
 def resolve_git_common_dir(repo_or_wt: Path) -> Path | None:
@@ -358,6 +685,8 @@ def resolve_git_common_dir(repo_or_wt: Path) -> Path | None:
 
 
 def _is_repo_worktree(repo_root: Path, candidate: Path) -> bool:
+    if candidate.is_symlink() or not candidate.is_dir():
+        return False
     git_ptr = candidate / ".git"
     if git_ptr.is_symlink() or not git_ptr.is_file():
         return False
@@ -372,23 +701,71 @@ def reconcile_worktrees(
     lease_registry: ProcessLeaseRegistry,
     *,
     now: float | None = None,
+    protect_live_pids: bool = False,
+    protected_ids: set[str] | frozenset[str] | None = None,
 ) -> list[str]:
     """Reclaim dead-PID leases and prune orphan `.bcb/worktrees/*` while preserving `.bot-proposals/` & active sprints."""
     raw_state = Path(state_dir)
     if raw_state.is_symlink():
-        raise WorktreeError(f"Refusing to reconcile symlinked state_dir '{raw_state}'.")
+        raise WorktreeError(f"Refusing to reconcile symlinked state_dir '{raw_state}'.", code="symlink_rejected")
     root = Path(os.path.realpath(repo_root))
     state = Path(os.path.realpath(raw_state))
     reclaimed: list[str] = []
     worktrees_root = state / "worktrees"
 
-    # Snapshot orphan candidates under the lease lock, then release before git/rmtree subprocesses.
+    if protect_live_pids:
+        if not raw_state.exists():
+            return []
+        if not raw_state.is_dir():
+            raise WorktreeError(f"Invalid .bcb path '{raw_state}': not a directory.", code="sprint_state_corrupt")
+        if worktrees_root.is_symlink():
+            raise WorktreeError(f"Refusing to reconcile symlinked worktrees root '{worktrees_root}'.", code="symlink_rejected")
+        with _strict_lease_lock(lease_registry):
+            _, _, _, orphan_names, _ = _snapshot_clean_state(
+                state,
+                lease_registry,
+                acquire_lock=False,
+                extra_protected=protected_ids,
+            )
+        did_wt_op = False
+        for task_id in orphan_names:
+            with _strict_lease_lock(lease_registry):
+                _, fresh_protected, _, _, _ = _snapshot_clean_state(
+                    state,
+                    lease_registry,
+                    acquire_lock=False,
+                    extra_protected=protected_ids,
+                )
+                if task_id in fresh_protected:
+                    continue
+                entry = worktrees_root / task_id
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                try:
+                    _assert_inside(entry, worktrees_root)
+                except WorktreeError:
+                    continue
+                branch = _resolve_bot_branch(root, entry)
+                try:
+                    teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
+                    did_wt_op = True
+                    reclaimed.append(task_id)
+                except (OSError, WorktreeError):
+                    continue
+        if did_wt_op:
+            _run_git(root, ["worktree", "prune"], check=False)
+        return reclaimed
+
+    # Legacy mode: reclaim stale leases, then prune orphans.
     orphan_entries: list[Path] = []
     try:
         with lease_registry.locked():
             lease_registry.reclaim_stale(now=now)
             active_ids = {rec.lease_id for rec in lease_registry.list_active()}
-            sprint_wt_name = _active_sprint_worktree_name(state)
+            active_ids |= _active_ledger_worktree_ids(state, fail_closed=False)
+            if protected_ids:
+                active_ids |= set(protected_ids)
+            sprint_wt_name = _active_sprint_worktree_name(state, fail_closed=False)
             if worktrees_root.is_dir() and not worktrees_root.is_symlink():
                 for entry in sorted(worktrees_root.iterdir()):
                     if entry.is_symlink() or not entry.is_dir():
@@ -404,16 +781,7 @@ def reconcile_worktrees(
 
         for entry in orphan_entries:
             task_id = entry.name
-            branch: str | None = None
-            if _is_repo_worktree(root, entry):
-                branch_proc = run_noninteractive_subprocess(
-                    ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
-                    cwd=entry,
-                    timeout=15.0,
-                )
-                cand_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
-                if cand_branch and cand_branch != "HEAD" and cand_branch.startswith("bot/"):
-                    branch = cand_branch
+            branch = _resolve_bot_branch(root, entry)
             try:
                 teardown_worktree(root, entry, state_dir=state, branch_name=branch, keep_branch=False)
                 reclaimed.append(task_id)

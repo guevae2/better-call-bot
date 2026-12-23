@@ -234,6 +234,7 @@ def _cmd_stage(args: argparse.Namespace) -> int:
 
     ledger_path = bcb_dir / "bot-ledger.json"
     bot_key = _resolve_ide_bot_key(repo, bcb_dir, bot_name)
+    stage_outcome: dict[str, Any] = {}
     updated = stop_policy.record_bot_stage(
         ledger_path,
         bot_key,
@@ -243,8 +244,27 @@ def _cmd_stage(args: argparse.Namespace) -> int:
         preserve_task_id=(args.task_id is None),
         rescue_attempted=True if getattr(args, "rescue_attempted", False) else None,
         failure_sig=getattr(args, "failure_sig", None),
+        outcome_out=stage_outcome,
     )
     entry = updated.get("bots", {}).get(bot_key, {})
+    stuck_ignored = stage_outcome.get("skipped_reason") == "stuck_locked"
+    audit_warning: str | None = None
+    if getattr(args, "rescue_attempted", False) and not stuck_ignored:
+        try:
+            actions._append_audit_event(
+                repo,
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "action": "auto_rescue_attempted",
+                    "outcome": "stuck" if args.stage == "stuck" else "attempted",
+                    "bot_name": bot_name,
+                    "task_id": entry.get("active_task_id") or args.task_id,
+                    "stage": entry.get("stage", args.stage),
+                    "detail": entry.get("stage_note") or "Bounded 1-shot auto-rescue recorded.",
+                },
+            )
+        except Exception as audit_exc:
+            audit_warning = redact_secrets(str(audit_exc))
     out = {
         "ok": True,
         "repo_path": str(repo),
@@ -253,6 +273,9 @@ def _cmd_stage(args: argparse.Namespace) -> int:
         "stage_updated_at": entry.get("stage_updated_at"),
         "active_task_id": entry.get("active_task_id"),
         "stage_note": entry.get("stage_note"),
+        "rescue_attempted": bool(entry.get("rescue_attempted", False)),
+        **({"skipped_reason": "stuck_locked"} if stuck_ignored else {}),
+        **({"audit_warning": audit_warning} if audit_warning else {}),
     }
     if getattr(args, "json", False):
         print(json.dumps(out, indent=2))
@@ -314,22 +337,56 @@ def _cmd_worktree(args: argparse.Namespace) -> int:
     slug = (getattr(args, "slug", None) or bot_spec.name).strip() or bot_spec.name
     stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
     task_id = f"ide-{bot_spec.name[:24]}-{stamp}-{uuid.uuid4().hex[:6]}"
-    handle = worktree.provision_worktree(
-        repo,
-        bcb_dir,
-        task_id,
-        verdict.role,
-        slug,
-        base_ref=args.base_ref,
-        probe_bind=False,
-    )
-    stop_policy.record_bot_stage(
-        ledger_path,
-        bot_key,
-        stage="worktree",
-        active_task_id=task_id,
-        stage_note=f"Worktree ready on {handle.branch_name}",
-    )
+    wt_reg = locking.ProcessLeaseRegistry(bcb_dir / "leases.json")
+    wt_lease = wt_reg.acquire(task_id, metadata={"bot": bot_spec.name, "role": verdict.role})
+    handle: worktree.WorktreeHandle | None = None
+    committed = False
+    try:
+        handle = worktree.provision_worktree(
+            repo,
+            bcb_dir,
+            task_id,
+            verdict.role,
+            slug,
+            base_ref=args.base_ref,
+            probe_bind=False,
+        )
+        stage_outcome: dict[str, Any] = {}
+        stop_policy.record_bot_stage(
+            ledger_path,
+            bot_key,
+            stage="worktree",
+            active_task_id=task_id,
+            stage_note=f"Worktree ready on {handle.branch_name}",
+            outcome_out=stage_outcome,
+        )
+        if not stage_outcome.get("applied", True):
+            raise ValueError(
+                f"Bot '{bot_spec.name}' became STUCK while provisioning worktree ({stage_outcome.get('skipped_reason')})."
+            )
+        committed = True
+    except BaseException:
+        if handle is not None and not committed:
+            try:
+                worktree.teardown_worktree(
+                    repo,
+                    handle.path,
+                    state_dir=bcb_dir,
+                    branch_name=handle.branch_name,
+                    keep_branch=False,
+                )
+            except Exception:
+                pass
+        raise
+    finally:
+        try:
+            wt_reg.release(
+                task_id,
+                owner_pid=wt_lease.pid,
+                owner_start_time=wt_lease.process_start_time,
+            )
+        except Exception:
+            pass
     payload = {
         "ok": True,
         "bot": bot_spec.name,
@@ -1578,7 +1635,8 @@ def _cmd_run_from_inbox(args: argparse.Namespace, repo: Path) -> int:
     if getattr(args, "hub_dir", None) is not None:
         raw_hub = str(args.hub_dir).strip()
         if not raw_hub:
-            print("Error: --hub-dir must not be empty.", file=sys.stderr)
+            err_msg = "Error: --hub-dir must not be empty."
+            print(json.dumps({"ok": False, "error": "invalid_hub_dir", "detail": err_msg}) if getattr(args, "json", False) else err_msg, file=sys.stderr)
             return 1
         hub_dir_path = actions.resolve_safe_repo_path(raw_hub)
         if not hub_dir_path.is_dir():
@@ -3462,7 +3520,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if args.hub_dir is not None:
         raw_hub = str(args.hub_dir).strip()
         if not raw_hub:
-            print("Error: --hub-dir must not be empty.", file=sys.stderr)
+            err_msg = "Error: --hub-dir must not be empty."
+            print(json.dumps({"ok": False, "error": "invalid_hub_dir", "detail": err_msg}) if getattr(args, "json", False) else err_msg, file=sys.stderr)
             return 1
         hub_dir_path = actions.resolve_safe_repo_path(raw_hub)
     if getattr(args, "all_repos", False):
@@ -3699,11 +3758,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--allow-public-hub", action="store_true")
     p_watch.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_watch.add_argument("--dry-run", action="store_true")
+    p_watch.add_argument("--json", action="store_true", help="Output JSON (default format; accepted for CLI uniformity).")
 
     p_doc = sub.add_parser("doctor", help="Validate Git, locks, specs, and ToS compliance.")
     p_doc.add_argument("--repo", default=".")
     p_doc.add_argument("--adapter", choices=["auto", "standalone", "ecosystem"], default=None)
     p_doc.add_argument("--sidecar-dir", default=None)
+    p_doc.add_argument("--json", action="store_true", help="Output JSON (default format; accepted for CLI uniformity).")
 
     p_stage = sub.add_parser("stage", help="Record live bot stage and note into .bcb/bot-ledger.json.")
     p_stage.add_argument("bot", help="Bot name (stem of .bots/<name>.md).")
@@ -3839,6 +3900,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_abort.add_argument("--note", default=None, help="Optional abort reason.")
     sp_abort.add_argument("--auto-stage", action="store_true", help="Automatically transition active sprint owner to idle.")
     sp_abort.add_argument("--json", action="store_true")
+
+    sp_clean = sp_sub.add_parser(
+        "clean",
+        help="Prune orphaned/aborted .bcb/worktrees and .bcb/caches while preserving active sprints and live leases.",
+    )
+    sp_clean.add_argument("--repo", default=".", help="Target repository path.")
+    sp_clean.add_argument("--dry-run", action="store_true", help="List orphan worktrees and caches without deleting.")
+    sp_clean.add_argument("--json", action="store_true")
 
     # Specialist Bot Factory (`bcb bot create | retire`)
     p_bot = sub.add_parser("bot", help="Create or manage specialist .bots/*.md manifests.")
@@ -4050,7 +4119,7 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                     outgoing_expected_task_id=prev_bot_box.get("aborted_sprint_id"),
                     next_bot=state["current_bot"],
                     outgoing_stage="idle",
-                    note=f"Initialized sprint: {state['goal']}",
+                    note=f"Initialized sprint: {sprint._clip_safe_text(state['goal'], 110)}",
                 )
         elif action == "attach-worktree":
             state = sprint.attach_sprint_worktree(
@@ -4350,6 +4419,64 @@ def _cmd_sprint(args: argparse.Namespace) -> int:
                         )
                 except Exception:
                     mem_refreshed = None
+        elif action == "clean":
+            if not repo.is_dir():
+                raise sprint.SprintError(f"Repository directory '{repo}' does not exist.", code="invalid_repo")
+            bcb_dir = _state_dir(repo)
+            dry_run = bool(getattr(args, "dry_run", False))
+            lease_reg = locking.ProcessLeaseRegistry(bcb_dir / "leases.json")
+            progress: dict[str, list[str]] = {"reclaimed_worktrees": [], "removed_caches": []}
+            audit_warning: str | None = None
+            try:
+                try:
+                    clean_res = worktree.clean_sprint_artifacts(
+                        repo,
+                        bcb_dir,
+                        lease_reg,
+                        dry_run=dry_run,
+                        progress_out=progress,
+                    )
+                finally:
+                    if not dry_run and (progress["reclaimed_worktrees"] or progress["removed_caches"]):
+                        try:
+                            actions._append_audit_event(
+                                repo,
+                                {
+                                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    "action": "sprint_clean",
+                                    "outcome": "cleaned",
+                                    "reclaimed_worktrees": list(progress["reclaimed_worktrees"]),
+                                    "removed_caches": list(progress["removed_caches"]),
+                                    "detail": (
+                                        f"Pruned {len(progress['reclaimed_worktrees'])} worktree(s) "
+                                        f"and {len(progress['removed_caches'])} cache dir(s)."
+                                    ),
+                                },
+                            )
+                        except Exception as audit_exc:
+                            audit_warning = redact_secrets(str(audit_exc))
+            except worktree.WorktreeError as exc:
+                raise sprint.SprintError(str(exc), code=exc.code) from exc
+
+            clean_out: dict[str, Any] = {
+                "ok": True,
+                "repo_path": str(repo),
+                "dry_run": dry_run,
+                "active_sprint_worktree": clean_res["active_sprint_worktree"],
+                "reclaimed_worktrees": clean_res["reclaimed_worktrees"],
+                "removed_caches": clean_res["removed_caches"],
+            }
+            if audit_warning:
+                clean_out["audit_warning"] = audit_warning
+            if args.json:
+                print(json.dumps(clean_out, indent=2))
+            else:
+                verb = "Would prune" if dry_run else "Pruned"
+                print(
+                    f"{verb} {len(clean_out['reclaimed_worktrees'])} worktree(s) "
+                    f"and {len(clean_out['removed_caches'])} cache dir(s)."
+                )
+            return 0
         else:
             raise sprint.SprintError(f"Unsupported sprint action '{action}'.", code="invalid_action")
     except sprint.SprintError as exc:

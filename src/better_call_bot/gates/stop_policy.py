@@ -575,6 +575,7 @@ def record_bot_stage(
     rescue_attempted: bool | None = None,
     failure_sig: str | None = None,
     blocked_reason: str | None = None,
+    outcome_out: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically record bot lifecycle `stage`, `stage_updated_at`, `active_task_id`, `stage_note`, and `stage_log`."""
@@ -623,6 +624,9 @@ def record_bot_stage(
             cur_stage = str(raw_entry.get("stage") or "").strip().lower()
             is_stuck_locked = cur_status == "STUCK" or (cur_stage == "stuck" and cur_status != "OK")
             if is_stuck_locked and stage != "stuck":
+                if outcome_out is not None:
+                    outcome_out["applied"] = False
+                    outcome_out["skipped_reason"] = "stuck_locked"
                 return state
         entry = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
         entry.setdefault("enabled", True)
@@ -685,6 +689,9 @@ def record_bot_stage(
         )
         bots[cleaned_key] = entry
         state["version"] = 1
+        if outcome_out is not None:
+            outcome_out["applied"] = True
+            outcome_out["skipped_reason"] = None
         return state
 
     return update_json_locked(target_path, _updater, default_factory=lambda: {"version": 1, "bots": {}})

@@ -2660,9 +2660,32 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
   }
 
   let lastBannerSig = "";
+  let lastSprintSig = "";
+  let openSprintGoalId: string | null = null;
 
   function bannerSignature(b: BannerNotice | null): string {
     return b ? `${b.kind}|${b.title}|${b.detail}` : "";
+  }
+  function sprintStripSignature(sp: SprintStateSummary | null): string {
+    if (!sp) return "";
+    const activeBotsSig = Array.isArray(sp.active_bots)
+      ? sp.active_bots.map((b) => `${b.bot}:${b.stage}:${b.department}`).join(",")
+      : "";
+    const partsSig = Array.isArray(sp.participants) ? sp.participants.join(",") : "";
+    return [
+      sp.sprint_id,
+      sp.status,
+      sp.phase,
+      sp.active_department ?? "",
+      sp.current_bot ?? "",
+      sp.goal ?? "",
+      String(sp.audit_loop),
+      String(sp.max_audit_loops),
+      sp.shared_worktree ?? "",
+      sp.proposal_id ?? "",
+      partsSig,
+      activeBotsSig,
+    ].join("\x1f");
   }
 
   function captureFocusState(): { focusKey: string; selStart: number | null; selEnd: number | null } {
@@ -2825,8 +2848,12 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         if (!headerFocused) headerBar?.replaceChildren(renderHeader());
         document.getElementById("bcb-kpi-slot")?.replaceChildren(renderKpiStrip());
         document.getElementById("bcb-tabs-slot")?.replaceChildren(renderTabs());
-        const sprintNode = renderSprintStrip();
-        document.getElementById("bcb-sprint-slot")?.replaceChildren(...(sprintNode ? [sprintNode] : []));
+        const nextSprintSig = sprintStripSignature(s.sprintState);
+        if (nextSprintSig !== lastSprintSig) {
+          lastSprintSig = nextSprintSig;
+          const sprintNode = renderSprintStrip();
+          document.getElementById("bcb-sprint-slot")?.replaceChildren(...(sprintNode ? [sprintNode] : []));
+        }
         const exNode = renderExceptionsBanner();
         document.getElementById("bcb-exceptions-slot")?.replaceChildren(...(exNode ? [exNode] : []));
         if (normalizeTab(s.uiState.active_tab) === "workshop") {
@@ -4811,10 +4838,17 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     if (sp.status !== "active" && !isCompletedWithProposal) return null;
     const wtBase = sp.shared_worktree ? basenameFromPath(sp.shared_worktree) : null;
     const squadLabel = formatSprintSquadLabel(sp, isCompletedWithProposal);
+    const goalDisplay = (() => {
+      if (!sp.goal) return "";
+      const cps = Array.from(sp.goal);
+      if (cps.length <= 220) return sp.goal;
+      return `${cps.slice(0, 217).join("").trimEnd()}\u2026`;
+    })();
     return el(
       "div",
       {
         className: `bcb-sprint-strip${isCompletedWithProposal ? " is-completed" : ""}`,
+        role: "region",
         ariaLabel: isCompletedWithProposal ? "Completed sprint pipeline" : "Active sprint pipeline",
       },
       el(
@@ -4834,7 +4868,34 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         wtBase ? el("span", { className: "bcb-mono bcb-confirm-detail" }, wtBase) : null,
         sp.proposal_id ? el("span", { className: "bcb-badge bcb-badge-success bcb-mono" }, sp.proposal_id) : null,
       ),
-      sp.goal ? el("span", { className: "bcb-confirm-detail bcb-sprint-goal" }, sp.goal) : null,
+      goalDisplay
+        ? goalDisplay !== sp.goal
+          ? (() => {
+              const detailsEl = el(
+                "details",
+                {
+                  className: "bcb-sprint-goal-details",
+                  attrs: openSprintGoalId === sp.sprint_id ? { open: "" } : undefined,
+                },
+                el(
+                  "summary",
+                  {
+                    className: "bcb-confirm-detail bcb-sprint-goal",
+                    title: sp.goal,
+                    dataset: { focusKey: `sprint-goal:${sp.sprint_id}` },
+                  },
+                  goalDisplay,
+                ),
+                el("div", { className: "bcb-confirm-detail bcb-sprint-goal" }, sp.goal),
+              );
+              detailsEl.addEventListener("toggle", () => {
+                if (detailsEl.open) openSprintGoalId = sp.sprint_id;
+                else if (openSprintGoalId === sp.sprint_id) openSprintGoalId = null;
+              });
+              return detailsEl;
+            })()
+          : el("span", { className: "bcb-confirm-detail bcb-sprint-goal" }, goalDisplay)
+        : null,
     );
   }
 
@@ -4921,6 +4982,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
     const pulseBar = activeTab === "morning_review" || activeTab === "fleet" ? renderPulseBar() : null;
     const noticeBanner = renderNoticeBanner();
     lastBannerSig = bannerSignature(s.banner);
+    lastSprintSig = sprintStripSignature(s.sprintState);
     const children: Array<HTMLElement | null> = [
       el(
         "div",

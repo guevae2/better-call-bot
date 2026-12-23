@@ -67,6 +67,7 @@ _UI_NAME_HINTS = frozenset({"visual", "theme", "hud", "style", "scene", "canvas"
 _UI_BOT_HINTS = frozenset({"ui", "artist", "design", "css", "frontend", "visual", "theme", "ux"})
 _TEST_BOT_HINTS = frozenset({"test", "qa", "spec"})
 MAX_OWN_PATTERNS_PER_BOT = 16
+MAX_ORCHESTRATION_GOAL_CHARS = 4000
 _DEFAULT_AUDIT_LENSES: tuple[tuple[str, ...], ...] = (
     ("Bugs & Logic", "State & Concurrency", "Performance & Resources"),
     ("Security & Web Safety", "Errors & Resilience", "Contracts & Boundaries"),
@@ -106,14 +107,24 @@ def _slugify(text: str, *, max_len: int = 24, fallback: str = "task") -> str:
     return trimmed or fallback
 
 
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+
+
 def _sanitize_single_line(raw: str, *, max_len: int = 240, field: str = "goal") -> str:
     if not isinstance(raw, str):
         raise OrchestratorError(f"{field} must be a string.", code="invalid_input")
-    stripped = "".join(" " if ch in ("\r", "\n", "\t") else ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    bounded = raw[: max(max_len * 4, 16384)]
+    bounded = _ANSI_CSI_RE.sub(" ", bounded)
+    stripped = "".join(
+        " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+        for ch in bounded
+    )
     collapsed = " ".join(stripped.split()).strip()
     redacted = redact_secrets(collapsed)
     if len(redacted) > max_len:
-        return redacted[: max_len - 3].rstrip() + "..."
+        if max_len <= 3:
+            return sprint._clip_safe_text(redacted, max(0, max_len))
+        return sprint._clip_safe_text(redacted, max_len - 3) + "..."
     return redacted
 
 
@@ -722,7 +733,8 @@ def _load_enabled_bots(repo: Path, repo_cfg: RepoConfig) -> list[dict[str, Any]]
                 continue
 
         eff_cfg = resolve_effective_bot_config(bs, repo_cfg)
-        agy_map = map_model_to_antigravity(eff_cfg.get("model_name"), eff_cfg.get("thinking_effort", "mid"))
+        eff_effort = str(eff_cfg.get("effective_effort") or "mid").strip().lower()
+        agy_map = map_model_to_antigravity(eff_cfg.get("model_name"), eff_effort)
         records.append(
             {
                 "spec": bs,
@@ -733,8 +745,10 @@ def _load_enabled_bots(repo: Path, repo_cfg: RepoConfig) -> list[dict[str, Any]]
                 "skills": list(bs.skills),
                 "ephemeral": bs.ephemeral,
                 "model_name": eff_cfg.get("model_name"),
-                "thinking_effort": eff_cfg.get("thinking_effort"),
-                "effective_effort": eff_cfg.get("effective_effort"),
+                "thinking_effort": eff_effort,
+                "requested_effort": eff_cfg.get("requested_effort"),
+                "effective_effort": eff_effort,
+                "clamped": bool(eff_cfg.get("clamped", False)),
                 "thinking_budget_tokens": eff_cfg.get("thinking_budget_tokens"),
                 "model_source": eff_cfg.get("model_source"),
                 "effort_source": eff_cfg.get("effort_source"),
@@ -959,7 +973,7 @@ def plan_orchestration(
     root = actions.resolve_safe_repo_path(repo_root)
     if not root.is_dir():
         raise OrchestratorError(f"Repository directory '{root}' does not exist.", code="repo_not_found")
-    clean_goal = _sanitize_single_line(goal, max_len=240, field="goal")
+    clean_goal = _sanitize_single_line(goal, max_len=MAX_ORCHESTRATION_GOAL_CHARS, field="goal")
     if not clean_goal:
         raise OrchestratorError("Orchestration goal must be a non-empty string.", code="invalid_input")
 
@@ -1076,6 +1090,9 @@ def plan_orchestration(
             "audit_lenses": list(lenses),
             "model_name": b["model_name"],
             "thinking_effort": b["thinking_effort"],
+            "requested_effort": b.get("requested_effort", b["thinking_effort"]),
+            "effective_effort": b.get("effective_effort", b["thinking_effort"]),
+            "clamped": bool(b.get("clamped", False)),
             "thinking_budget_tokens": b["thinking_budget_tokens"],
             "antigravity_workflow_model": b["antigravity_workflow_model"],
             "antigravity_subagent_model": b["antigravity_subagent_model"],
@@ -1474,7 +1491,7 @@ def activate_orchestration(
                 sprint_id=sid,
                 phase="INIT",
                 next_bot="project-manager",
-                note=f"Orchestrating: {clean_goal[:90]}",
+                note=f"Orchestrating: {sprint._clip_safe_text(clean_goal, 90)}",
                 now=now,
             )
 
@@ -1538,43 +1555,58 @@ def activate_orchestration(
             verdict = evaluate_action_verdict(lead_spec, repo_config=repo_cfg)
             stamp = _utc_now(now).strftime("%Y%m%d%H%M%S")
             wt_task_id = f"ide-{lead_spec.name[:24]}-{stamp}-{uuid.uuid4().hex[:6]}"
-            provisioned_handle = worktree.provision_worktree(
-                root,
-                bcb_dir,
-                wt_task_id,
-                verdict.role,
-                lead_spec.name,
-                probe_bind=False,
-            )
-            wt_path_str = str(provisioned_handle.path)
-            wt_branch = provisioned_handle.branch_name
-            raw_env = getattr(provisioned_handle, "env", None)
-            if isinstance(raw_env, Mapping):
-                wt_cache_env = {
-                    k: str(v)
-                    for k, v in raw_env.items()
-                    if k in ("PYTEST_CACHE_DIR", "TMPDIR", "RUFF_CACHE_DIR") and isinstance(v, str)
-                }
-            ledger_path = bcb_dir / "bot-ledger.json"
-            if auto_stage:
-                stop_policy.record_bot_stage(
-                    ledger_path,
-                    _resolve_bot_ledger_key(root, lead_bot),
-                    stage="worktree",
-                    active_task_id=sid,
-                    active_sprint_id=sid,
-                    stage_note=f"Worktree ready on {wt_branch}",
-                    now=now,
+            # Hold lease during provision -> attach window so concurrent `bcb sprint clean` cannot reap it.
+            lease_reg = locking.ProcessLeaseRegistry(bcb_dir / "leases.json")
+            wt_lease = None
+            try:
+                wt_lease = lease_reg.acquire(wt_task_id, metadata={"role": verdict.role, "slug": lead_spec.name, "kind": "orchestrate_attach"})
+            except locking.LeaseConflictError:
+                wt_lease = None
+            try:
+                provisioned_handle = worktree.provision_worktree(
+                    root,
+                    bcb_dir,
+                    wt_task_id,
+                    verdict.role,
+                    lead_spec.name,
+                    probe_bind=False,
                 )
-            sp_state = sprint.attach_sprint_worktree(
-                root,
-                sid,
-                provisioned_handle.path,
-                owner=lead_bot,
-                note=f"Attached shared worktree {provisioned_handle.path.name}",
-                now=now,
-                prev_bot_out=attach_prev_box,
-            )
+                wt_path_str = str(provisioned_handle.path)
+                wt_branch = provisioned_handle.branch_name
+                raw_env = getattr(provisioned_handle, "env", None)
+                if isinstance(raw_env, Mapping):
+                    wt_cache_env = {
+                        k: str(v)
+                        for k, v in raw_env.items()
+                        if k in ("PYTEST_CACHE_DIR", "TMPDIR", "RUFF_CACHE_DIR") and isinstance(v, str)
+                    }
+                ledger_path = bcb_dir / "bot-ledger.json"
+                if auto_stage:
+                    stop_policy.record_bot_stage(
+                        ledger_path,
+                        _resolve_bot_ledger_key(root, lead_bot),
+                        stage="worktree",
+                        active_task_id=sid,
+                        active_sprint_id=sid,
+                        stage_note=f"Worktree ready on {wt_branch}",
+                        now=now,
+                    )
+                sp_state = sprint.attach_sprint_worktree(
+                    root,
+                    sid,
+                    provisioned_handle.path,
+                    owner=lead_bot,
+                    note=f"Attached shared worktree {provisioned_handle.path.name}",
+                    now=now,
+                    prev_bot_out=attach_prev_box,
+                )
+            finally:
+                if wt_lease is not None:
+                    lease_reg.release(
+                        wt_task_id,
+                        owner_pid=wt_lease.pid,
+                        owner_start_time=wt_lease.process_start_time,
+                    )
 
         # 4. Fan out Wave 1 immediately so ALL Wave 1 bots activate concurrently
         w1_bots = [w["bot"] for w in wave1["workers"]]
@@ -1847,7 +1879,7 @@ def _run_bcb(sub_args, timeout_s=180):
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        err_msg = _redact_text(str(exc))[:240]
+        err_msg = _clean_field(str(exc), max_len=240)
         return 124, {{"ok": False, "error": "bcb_timeout_or_os_error", "detail": err_msg}}, err_msg
     parsed = None
     raw_out = proc.stdout.strip() or proc.stderr.strip()
@@ -1855,8 +1887,8 @@ def _run_bcb(sub_args, timeout_s=180):
         try:
             parsed = json.loads(raw_out)
         except json.JSONDecodeError:
-            parsed = {{"raw": raw_out[:1000]}}
-    return proc.returncode, parsed, proc.stderr.strip()[:1000]
+            parsed = {{"raw": _clean_field(raw_out, max_len=1000)}}
+    return proc.returncode, parsed, _clean_field(proc.stderr, max_len=1000)
 
 
 def _has_traversal_segment(raw):
@@ -2086,9 +2118,7 @@ async def _run_worker(worker, schema, extra_prompt="", model_override=None, role
 
 
 def _single_line_redacted(text, max_len):
-    cleaned = str(text or "").replace("\\x00", "").replace("\\u2028", " ").replace("\\u2029", " ")
-    collapsed = " ".join(cleaned.splitlines()).strip()
-    return _redact_text(collapsed)[:max_len]
+    return _clean_field(text, max_len=max_len)
 
 
 def _mark_bot_stuck(bot_name, reason, *, rescue_attempted=False, failure_sig="auto_rescue_exhausted"):
@@ -2106,7 +2136,7 @@ def _mark_bot_stuck(bot_name, reason, *, rescue_attempted=False, failure_sig="au
         cmd.append("--rescue-attempted")
     rc, _, err = _run_bcb(cmd)
     if rc != 0:
-        report.setdefault("stuck_mark_errors", []).append({{"bot": bot_name, "rc": rc, "stderr": _redact_text(err)[:240]}})
+        report.setdefault("stuck_mark_errors", []).append({{"bot": bot_name, "rc": rc, "stderr": _clean_field(err, max_len=240)}})
 
 
 def _abort_sprint(reason):
@@ -2119,7 +2149,146 @@ def _abort_sprint(reason):
     ])
     report["abort_rc"] = rc
     if rc != 0:
-        report["abort_stderr"] = _redact_text(err)[:240]
+        report["abort_stderr"] = _clean_field(err, max_len=240)
+    if WORKTREE:
+        report["cleanup_hint"] = (
+            f"Inspect preserved worktree at {{WORKTREE}}, or run "
+            f"'bcb sprint clean --repo {{REPO}} --json' to remove aborted worktree & caches."
+        )
+
+
+_SEV_RANK = {{"critical": 0, "high": 1, "medium": 2, "low": 3}}
+
+
+def _redact_obj(obj):
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    if isinstance(obj, dict):
+        return {{_redact_text(str(k)): _redact_obj(v) for k, v in obj.items()}}
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    return obj
+
+
+_ANSI_CSI_RE = re.compile(r"(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]")
+
+
+def _clip_no_split_tag(text, cap):
+    if len(text) <= cap:
+        return text
+    out = text[:cap].rstrip()
+    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", out)
+    if m:
+        out = out[: m.start()].rstrip()
+    return out
+
+
+def _clip_utf8_bytes_no_split_tag(text, max_bytes):
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    encoded = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", encoded)
+    if m:
+        encoded = encoded[: m.start()].rstrip()
+    return encoded
+
+
+def _clean_field(raw, max_len=1200):
+    if not isinstance(raw, str):
+        raw = "" if raw is None else str(raw)
+    bounded = raw[: max(max_len * 4, 16384)]
+    bounded = _ANSI_CSI_RE.sub(" ", bounded)
+    cleaned = "".join(
+        " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\\u2028", "\\u2029")) else ch
+        for ch in bounded
+    )
+    return _clip_no_split_tag(_redact_text(" ".join(cleaned.split()).strip()), max_len)
+
+
+def _format_fix_findings(findings, max_chars=12000):
+    items = []
+    for raw in findings or []:
+        if not isinstance(raw, dict):
+            continue
+        raw_sev = raw.get("severity")
+        sev = raw_sev.strip().lower() if isinstance(raw_sev, str) and raw_sev.strip() else "medium"
+        if sev not in _SEV_RANK:
+            sev = "medium"
+        fpath = _clean_field(raw.get("file"), max_len=160)
+        detail = _clean_field(raw.get("detail"), max_len=4000)
+        fix_hint = _clean_field(raw.get("fix_hint"), max_len=2000)
+        items.append((sev, fpath, detail, fix_hint))
+    if not items:
+        return "(none)"
+    # Sort by severity FIRST so dedup always keeps the highest-severity occurrence.
+    items.sort(key=lambda t: (_SEV_RANK.get(t[0], 4), t[1].lower(), t[2].lower()))
+    deduped = []
+    seen = set()
+    for t in items:
+        key = (t[1].lower(), t[2].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(t)
+    total = len(deduped)
+    raw_lines = []
+    for idx, (sev, fpath, detail, fix_hint) in enumerate(deduped, 1):
+        prefix = f"[{{idx}}/{{total}}] [{{sev.upper()}}] {{fpath}}: "
+        hint_sfx = f" | Fix: {{fix_hint}}" if fix_hint else ""
+        raw_lines.append((prefix, detail, hint_sfx))
+    full_joined = "\\n".join(p + d + h for p, d, h in raw_lines)
+    if len(full_joined) <= max_chars:
+        return full_joined
+    # Allocate budget fairly using water-filling so short items return unused chars to long critical items.
+    sep_overhead = max(0, total - 1)
+    budget = max(total, max_chars - sep_overhead)
+    lengths = [len(p) + len(d) + len(h) for p, d, h in raw_lines]
+    caps = [0] * total
+    remaining_idxs = list(range(total))
+    rem_budget = budget
+    while remaining_idxs:
+        share = rem_budget // len(remaining_idxs)
+        fitted = [i for i in remaining_idxs if lengths[i] <= share]
+        if not fitted:
+            for i in remaining_idxs:
+                caps[i] = share
+            break
+        for i in fitted:
+            caps[i] = lengths[i]
+            rem_budget -= lengths[i]
+        remaining_idxs = [i for i in remaining_idxs if lengths[i] > share]
+    lines = []
+    for (prefix, detail, hint_sfx), cap in zip(raw_lines, caps):
+        if len(prefix) + len(detail) + len(hint_sfx) <= cap:
+            lines.append(prefix + detail + hint_sfx)
+            continue
+        if cap <= len(prefix):
+            lines.append(_clip_no_split_tag(prefix, max(1, cap)))
+            continue
+        avail = cap - len(prefix)
+        if hint_sfx and avail > 36:
+            h_body = hint_sfx[len(" | Fix: "):]
+            h_reserve = min(max(20, avail // 2), len(hint_sfx))
+            d_budget = max(1, avail - h_reserve)
+        else:
+            h_body = ""
+            d_budget = avail
+        if len(detail) <= d_budget:
+            d_txt = detail
+        elif d_budget <= 3:
+            d_txt = _clip_no_split_tag(detail, max(1, d_budget))
+        else:
+            d_txt = _clip_no_split_tag(detail, d_budget - 3) + "..."
+        rem = avail - len(d_txt)
+        h_txt = ""
+        if hint_sfx:
+            if len(hint_sfx) <= rem:
+                h_txt = hint_sfx
+            elif rem >= 20:
+                h_allow = max(1, rem - len(" | Fix: ") - 3)
+                h_txt = " | Fix: " + _clip_no_split_tag(h_body, h_allow) + ("..." if len(h_body) > h_allow else "")
+        lines.append((prefix + d_txt + h_txt)[:cap])
+    return "\\n".join(lines)[:max_chars]
 
 
 rescue_counts = {{}}
@@ -2177,13 +2346,22 @@ if wave1["phase"] == "BUILD" and PLAN.get("contract_freeze_enabled") and len(wav
         "contract": cf_res,
     }}
     if isinstance(cf_res, dict):
-        contract_block = (
-            "LOCKED WAVE 0.5 INTERFACE CONTRACT (FOLLOW STRICTLY — ZERO DUPLICATE OR SPLIT-BRAIN IMPLEMENTATIONS):\\n"
-            + _redact_text(json.dumps(cf_res, indent=2))[:2500]
-        )
+        cf_safe = _redact_obj(cf_res)
+        cf_header = "LOCKED WAVE 0.5 INTERFACE CONTRACT (FOLLOW STRICTLY — ZERO DUPLICATE OR SPLIT-BRAIN IMPLEMENTATIONS):\\n"
+        # Stay strictly <= 4096 UTF-8 bytes so bcb submit --contract-file never silently clips the tail.
+        max_cf_bytes = max(512, 4096 - len(cf_header.encode("utf-8")))
+        cf_pretty = json.dumps(cf_safe, indent=2)
+        if len(cf_pretty.encode("utf-8")) > max_cf_bytes:
+            cf_pretty = json.dumps(cf_safe, separators=(",", ":"))
+        if len(cf_pretty.encode("utf-8")) > max_cf_bytes:
+            cf_bullets = []
+            for ck, cv in cf_safe.items():
+                cf_bullets.append(f"- {{ck}}: {{_clip_no_split_tag(str(cv), 600)}}")
+            cf_pretty = "\\n".join(cf_bullets)
+        contract_block = cf_header + _clip_utf8_bytes_no_split_tag(cf_pretty, max_cf_bytes)
 
 
-async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_context=""):
+async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_context="", max_extra_chars=8500):
     bot_name = worker["bot"]
     if not AUTO_RESCUE_ENABLED or rescue_counts.get(bot_name, 0) >= MAX_AUTO_RESCUES_PER_BOT:
         return None
@@ -2192,8 +2370,9 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
     rescue_bot = str(rp.get("rescue_bot") or bot_name)
     wf_model = str(rp.get("workflow_model") or "pro")
     strategy = str(rp.get("strategy") or "effort_bump")
-    safe_reason = _redact_text(trigger_reason)[:240]
-    safe_diag = _redact_text(diagnostics)[:3000]
+    safe_reason = _clip_no_split_tag(_redact_text(trigger_reason), 240)
+    safe_diag = _clip_no_split_tag(_redact_text(diagnostics), 3000)
+    safe_extra = _clip_no_split_tag(_redact_text(extra_context), max_extra_chars) if extra_context else ""
     handoff_note = ""
     if rescue_bot != bot_name:
         handoff_note = (
@@ -2206,7 +2385,7 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
         + f"Previous attempt for `{{bot_name}}` failed: {{safe_reason}}\\n"
         + f"Exact failure diagnostics (redacted):\\n{{safe_diag}}\\n"
         + handoff_note
-        + (("\\n" + _redact_text(extra_context)[:1500]) if extra_context else "")
+        + (("\\n" + safe_extra) if safe_extra else "")
         + "\\nFix the root cause strictly inside your owned files, verify tests pass, and call `finish`."
     )
     phase(f"Auto-Rescue (1/1): {{bot_name}} -> {{rescue_bot}} [{{strategy}}]")
@@ -2235,6 +2414,16 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
             "fanout_error": _redact_text(rfan_err)[:240],
         }})
         return None
+    # Only re-stage the bot actually executing the rescue to `worktree`; on handoff keep `bot_name` settled idle.
+    stage_target = rescue_bot
+    _run_bcb([
+        "stage", stage_target, "worktree",
+        "--repo", REPO,
+        "--task-id", SPRINT_ID,
+        "--rescue-attempted",
+        "--note", _single_line_redacted(f"Auto-rescue (1/1): {{strategy}} for {{bot_name}} via {{rescue_bot}}", 120),
+        "--json",
+    ])
     eff_worker = worker
     if rescue_bot != bot_name:
         eff_worker = dict(worker)
@@ -2539,6 +2728,8 @@ if wave1["phase"] == "BUILD":
                         log(f"Audit Round {{round_idx}}: VERDICT CLEAN (0 critical/high/medium).")
                         break
 
+                    # Sort blocking findings by severity BEFORE capping at 25 so critical findings are never dropped.
+                    blocking.sort(key=lambda f: (_SEV_RANK.get(str((f or {{}}).get("severity") or "medium").strip().lower(), 4), str((f or {{}}).get("file") or "")))
                     log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); routing to owning builder(s).")
                     if round_idx >= MAX_AUDIT_LOOPS:
                         report["ok"] = False
@@ -2587,8 +2778,8 @@ if wave1["phase"] == "BUILD":
                             BUILD_RESULT_SCHEMA,
                             extra_prompt=(
                                 (contract_block + "\\n\\n" if contract_block else "")
-                                + "AUDIT FINDINGS TO FIX IN YOUR OWNED FILES:\\n"
-                                + json.dumps(pair[1], indent=2)[:4000]
+                                + "AUDIT FINDINGS TO FIX IN YOUR OWNED FILES (ALL BLOCKING ITEMS):\\n"
+                                + _format_fix_findings(pair[1], max_chars=12000)
                             ),
                         ),
                     )
@@ -2604,7 +2795,7 @@ if wave1["phase"] == "BUILD":
                             workers_by_bot[fb_name],
                             f"Fix Loop round {{round_idx}} builder failed",
                             f_diag,
-                            extra_context="AUDIT FINDINGS:\\n" + json.dumps(builder_fixes[fb_name][1], indent=2)[:2000],
+                            extra_context="AUDIT FINDINGS (ALL BLOCKING ITEMS):\\n" + _format_fix_findings(builder_fixes[fb_name][1], max_chars=8000),
                         )
                         if f_rescue is not None and isinstance(f_rescue.get("result"), dict) and f_rescue["result"].get("status") == "ok":
                             fix_runs[f_idx] = f_rescue
@@ -2668,7 +2859,7 @@ if wave1["phase"] == "BUILD":
                         "--repo", REPO,
                         "--worktree", WORKTREE,
                         "--keep-worktree-on-quarantine",
-                        "--summary", f"Concurrent sprint {{SPRINT_ID}}: {{PLAN['goal']}}",
+                        "--summary", f"Concurrent sprint {{SPRINT_ID}}: {{_clip_no_split_tag(PLAN['goal'], 180)}}",
                         "--json",
                     ]
                     if contract_file_path:

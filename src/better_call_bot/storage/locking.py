@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,16 @@ from typing import Any
 class LockError(OSError):
     """Base error for file locking and lease registry operations."""
 
+    def __init__(self, *args: Any, code: str = "lock_error") -> None:
+        super().__init__(*args)
+        self.code = code
+
 
 class LockTimeoutError(LockError):
     """Raised when an atomic file lock cannot be acquired within timeout."""
+
+    def __init__(self, *args: Any, code: str = "lock_timeout") -> None:
+        super().__init__(*args, code=code)
 
 
 class LeaseConflictError(LockError):
@@ -79,10 +87,24 @@ class AtomicFileLock:
             )
         try:
             if self.lock_path.parent.is_symlink():
-                raise LockError(f"Refusing to create lock inside symlinked directory '{self.lock_path.parent}'.")
+                raise LockError(
+                    f"Refusing to create lock inside symlinked directory '{self.lock_path.parent}'.",
+                    code="symlink_rejected",
+                )
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(self.lock_path, flags, 0o600)
+            try:
+                fd = os.open(self.lock_path, flags, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise LockError(
+                        f"Refusing to follow symlink lock file '{self.lock_path}'.",
+                        code="symlink_rejected",
+                    ) from exc
+                raise LockError(
+                    f"Failed to open lock file '{self.lock_path}': {exc}",
+                    code="lock_io_error",
+                ) from exc
             try:
                 if sys.platform == "win32":
                     self._acquire_windows(fd)
@@ -318,13 +340,13 @@ def get_process_start_time(pid: int) -> float | None:
 
 def is_pid_alive(pid: int, expected_start_time: float | None = None) -> bool:
     """Return True iff `pid` exists, is not a zombie/dead process, and matches `expected_start_time`."""
-    if pid <= 0:
+    if pid <= 0 or pid > 0x7FFFFFFF:
         return False
     if sys.platform == "win32":
         # Basic existence check via os.kill(pid, 0) on Windows Python 3.12+
         try:
             os.kill(pid, 0)
-        except OSError:
+        except (OSError, OverflowError):
             return False
     else:
         try:
@@ -334,7 +356,7 @@ def is_pid_alive(pid: int, expected_start_time: float | None = None) -> bool:
         except PermissionError:
             # Process exists but belongs to another user.
             pass
-        except OSError:
+        except (OSError, OverflowError):
             return False
 
     if sys.platform.startswith("linux"):
@@ -379,18 +401,26 @@ class LeaseRecord:
     def from_dict(cls, lease_id: str, payload: Mapping[str, Any]) -> LeaseRecord:
         raw_start = payload.get("process_start_time")
         raw_pid = payload["pid"]
-        if isinstance(raw_pid, bool):
-            raise ValueError("pid must be an integer, not bool")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
+            raise ValueError("pid must be an integer")
+        if abs(raw_pid) > 0x7FFFFFFF:
+            raise ValueError("pid out of 32-bit signed integer range")
         raw_acq = payload["acquired_at"]
-        if isinstance(raw_acq, bool):
-            raise ValueError("acquired_at must be a float, not bool")
-        acquired_at = float(raw_acq)
+        if isinstance(raw_acq, bool) or not isinstance(raw_acq, (int, float)):
+            raise ValueError("acquired_at must be a finite number")
+        try:
+            acquired_at = float(raw_acq)
+        except OverflowError as exc:
+            raise ValueError("acquired_at overflow") from exc
         if not math.isfinite(acquired_at):
             raise ValueError("acquired_at must be finite")
         if raw_start is not None:
-            if isinstance(raw_start, bool):
-                raise ValueError("process_start_time must be a float, not bool")
-            start_time: float | None = float(raw_start)
+            if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
+                raise ValueError("process_start_time must be a finite number")
+            try:
+                start_time: float | None = float(raw_start)
+            except OverflowError as exc:
+                raise ValueError("process_start_time overflow") from exc
             if not math.isfinite(start_time):
                 raise ValueError("process_start_time must be finite")
         else:
@@ -399,11 +429,48 @@ class LeaseRecord:
         meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
         return cls(
             lease_id=str(lease_id),
-            pid=int(raw_pid),
+            pid=raw_pid,
             process_start_time=start_time,
             acquired_at=acquired_at,
             metadata=meta,
         )
+
+
+def _read_regular_file_strict(path: Path, label: str) -> str:
+    """Read a UTF-8 regular file strictly without following symlinks or blocking on FIFOs/devices."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise LockError(f"Failed to stat {label} '{path}': {exc}", code="lease_state_corrupt") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise LockError(f"Refusing to follow symlink {label} '{path}'.", code="symlink_rejected")
+    if not stat.S_ISREG(st.st_mode):
+        raise LockError(f"Refusing to read non-regular {label} '{path}'.", code="lease_state_corrupt")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LockError(f"Refusing to follow symlink {label} '{path}'.", code="symlink_rejected") from exc
+        raise LockError(f"Failed to open {label} '{path}': {exc}", code="lease_state_corrupt") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise LockError(f"Refusing to read non-regular {label} '{path}'.", code="lease_state_corrupt")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    except OSError as exc:
+        raise LockError(f"Failed to read {label} '{path}': {exc}", code="lease_state_corrupt") from exc
+    finally:
+        os.close(fd)
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LockError(f"Invalid UTF-8 {label} '{path}': {exc}", code="lease_state_corrupt") from exc
 
 
 class ProcessLeaseRegistry:
@@ -539,6 +606,64 @@ class ProcessLeaseRegistry:
             if changed or not self.leases_path.exists():
                 atomic_write_json(self.leases_path, state)
         return reclaimed
+
+    def _load_strict_unlocked(self) -> list[LeaseRecord]:
+        """Read leases strictly (fail closed on symlink, non-regular, empty, or malformed JSON/records)."""
+        if self.leases_path.parent.is_symlink():
+            raise LockError(
+                f"Refusing to follow symlink lease directory '{self.leases_path.parent}'.",
+                code="symlink_rejected",
+            )
+        try:
+            os.lstat(self.leases_path)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise LockError(f"Failed to stat lease registry '{self.leases_path}': {exc}", code="lease_state_corrupt") from exc
+        raw = _read_regular_file_strict(self.leases_path, "lease registry")
+        if not raw.strip():
+            raise LockError(f"Corrupt empty lease registry '{self.leases_path}'.", code="lease_state_corrupt")
+
+        def _reject_const(tok: str) -> Any:
+            raise ValueError(f"Non-standard JSON constant: {tok}")
+
+        try:
+            data = json.loads(raw, parse_constant=_reject_const)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise LockError(f"Corrupt JSON lease registry '{self.leases_path}': {exc}", code="lease_state_corrupt") from exc
+        if not isinstance(data, dict):
+            raise LockError(
+                f"Corrupt lease registry '{self.leases_path}': root is not a JSON object.",
+                code="lease_state_corrupt",
+            )
+        leases = data.get("leases")
+        if not isinstance(leases, dict):
+            raise LockError(
+                f"Corrupt lease registry '{self.leases_path}': 'leases' is not a JSON object.",
+                code="lease_state_corrupt",
+            )
+        active: list[LeaseRecord] = []
+        for lid, payload in sorted(leases.items()):
+            if not isinstance(lid, str) or not isinstance(payload, Mapping):
+                raise LockError(
+                    f"Corrupt lease registry '{self.leases_path}': malformed entry for key {lid!r}.",
+                    code="lease_state_corrupt",
+                )
+            try:
+                active.append(LeaseRecord.from_dict(lid, payload))
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise LockError(
+                    f"Corrupt lease registry '{self.leases_path}': invalid record '{lid}': {exc}",
+                    code="lease_state_corrupt",
+                ) from exc
+        return active
+
+    def list_active_strict(self, *, acquire_lock: bool = True) -> list[LeaseRecord]:
+        """Return validated leases, failing closed on corruption; skips lock creation when `acquire_lock=False`."""
+        if acquire_lock:
+            with self._lock:
+                return self._load_strict_unlocked()
+        return self._load_strict_unlocked()
 
     def list_active(self) -> list[LeaseRecord]:
         """Return currently recorded leases without mutating disk state."""
