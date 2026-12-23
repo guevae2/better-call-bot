@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import shutil
 import socket
-import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -26,6 +25,7 @@ from better_call_bot.storage.locking import (
     LockError,
     ProcessLeaseRegistry,
     atomic_write_json,
+    read_regular_json_strict,
     run_noninteractive_subprocess,
 )
 
@@ -344,47 +344,14 @@ def _read_regular_json_strict(
     symlink_code: str = "symlink_rejected",
     corrupt_code: str,
 ) -> dict[str, Any] | None:
-    """Read a JSON object strictly from a regular non-symlink file; return None if absent."""
+    """Delegate strict regular-file JSON loading to `locking.read_regular_json_strict`."""
     try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' cannot be stat'd: {exc}", code=corrupt_code) from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is a symlink.", code=symlink_code)
-    if not stat.S_ISREG(st.st_mode):
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a regular file.", code=corrupt_code)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        import errno as _errno
-
-        if exc.errno == _errno.ELOOP:
-            raise WorktreeError(f"Refusing to clean while {label} '{path}' is a symlink.", code=symlink_code) from exc
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is unreadable: {exc}", code=corrupt_code) from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a regular file.", code=corrupt_code)
-        chunks: list[bytes] = []
-        while True:
-            buf = os.read(fd, 65536)
-            if not buf:
-                break
-            chunks.append(buf)
-        raw = b"".join(chunks).decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is unreadable or invalid UTF-8: {exc}", code=corrupt_code) from exc
-    finally:
-        os.close(fd)
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is corrupt JSON: {exc}", code=corrupt_code) from exc
-    if not isinstance(data, dict):
-        raise WorktreeError(f"Refusing to clean while {label} '{path}' is not a JSON object.", code=corrupt_code)
-    return data
+        return read_regular_json_strict(path, label, corrupt_code=corrupt_code)
+    except LockError as exc:
+        raise WorktreeError(
+            str(exc),
+            code=symlink_code if exc.code == "symlink_rejected" else corrupt_code,
+        ) from exc
 
 
 def _active_sprint_worktree_name(state_dir: Path, *, fail_closed: bool = False) -> str | None:
@@ -455,12 +422,24 @@ def _active_ledger_worktree_ids(state_dir: Path, *, fail_closed: bool = False) -
                     code="ledger_corrupt",
                 )
             continue
-        stage = str(b_rec.get("stage") or "").strip().lower()
-        status = str(b_rec.get("status") or "").strip().upper()
+        raw_stage = b_rec.get("stage")
+        raw_status = b_rec.get("status")
+        raw_tid = b_rec.get("active_task_id")
+        if fail_closed:
+            if (
+                (raw_stage is not None and not isinstance(raw_stage, str))
+                or (raw_status is not None and not isinstance(raw_status, str))
+                or (raw_tid is not None and not isinstance(raw_tid, str))
+            ):
+                raise WorktreeError(
+                    f"Refusing to clean while bot-ledger.json '{ledger_path}' has non-string ledger field.",
+                    code="ledger_corrupt",
+                )
+        stage = raw_stage.strip().lower() if isinstance(raw_stage, str) else ""
+        status = raw_status.strip().upper() if isinstance(raw_status, str) else ""
         if stage in _PROTECTED_LEDGER_STAGES or status == "STUCK":
-            tid = b_rec.get("active_task_id")
-            if isinstance(tid, str) and tid.strip():
-                protected.add(tid.strip())
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                protected.add(raw_tid.strip())
     return protected
 
 
@@ -482,7 +461,11 @@ def _read_live_lease_ids_strict(lease_registry: ProcessLeaseRegistry, *, acquire
     try:
         recs = lease_registry.list_active_strict(acquire_lock=acquire_lock)
     except LockError as exc:
-        code = exc.code if exc.code in ("symlink_rejected", "lease_state_corrupt") else "lease_state_corrupt"
+        code = (
+            exc.code
+            if exc.code in ("symlink_rejected", "lock_timeout", "lock_io_error", "lease_state_corrupt")
+            else "lease_state_corrupt"
+        )
         raise WorktreeError(str(exc), code=code) from exc
     return {
         rec.lease_id

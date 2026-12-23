@@ -382,7 +382,9 @@ def _sanitize_active_bots(raw: Any) -> list[dict[str, Any]]:
         dept = raw_dept if raw_dept in VALID_DEPARTMENT_SET else infer_department(bot_name)
         raw_phase = str(item.get("phase") or "INIT").strip().upper()
         phase = raw_phase if raw_phase in VALID_SPRINT_PHASES else "INIT"
-        raw_stage = str(item.get("stage") or PHASE_STAGE_MAP.get(phase, "scoring")).strip().lower()
+        raw_stage = str(item.get("stage") or "").strip().lower()
+        if raw_stage not in {"idle", "pulling_inbox", "worktree", "running_tests", "scoring", "ready", "stuck"}:
+            raw_stage = PHASE_STAGE_MAP.get(phase, "scoring")
         owns_raw = item.get("owns")
         owns: list[str] = []
         if isinstance(owns_raw, list):

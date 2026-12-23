@@ -1166,6 +1166,13 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
         slr_out = slr(slr_in, 140)
         assert secret_tok not in slr_out and "[REDACTED" in slr_out
     assert slr("a" * 10 + f" {secret_tok}", 15) == "a" * 10
+    # _redact_text normalizes ECMA-48 CSI + \x00 while preserving \n, and _clip_* return "" for <= 0
+    rt = rns["_redact_text"]
+    rt_out = rt(f"line1\nfoo\x1b[38:2::255:0:0m{secret_tok}\x00bar")
+    assert "\n" in rt_out and secret_tok not in rt_out and "\x00" not in rt_out and "\x1b" not in rt_out
+    assert "[REDACTED" in rt_out
+    assert ns["_clip_no_split_tag"]("hello", 0) == "" and ns["_clip_no_split_tag"]("hello", -1) == ""
+    assert ns["_clip_utf8_bytes_no_split_tag"]("hello", 0) == "" and ns["_clip_utf8_bytes_no_split_tag"]("hello", -1) == ""
 
     # sprint._sanitize_sprint_record sibling fields (history note/ts, active_bots started_at, started_at, updated_at)
     san_sib = sprint._sanitize_sprint_record({
@@ -1183,7 +1190,7 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
             "bot": "builder",
             "department": "build",
             "phase": "BUILD",
-            "stage": "worktree",
+            "stage": f"worktree\x1b[31m{secret_tok}",
             "started_at": f"x\x1b[38:2::255:0:0m{secret_tok}",
         }],
         "history": [{
@@ -1202,6 +1209,7 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
     assert "\x1b" not in san_sib["started_at"] and "\x1b" not in san_sib["history"][0]["ts"]
     assert san_sib["updated_at"] == "2026-01-01" and "AIzaSy" not in san_sib["updated_at"]
     assert "\x1b" not in san_sib["active_bots"][0]["started_at"] and "AIzaSy" not in san_sib["active_bots"][0]["started_at"]
+    assert san_sib["active_bots"][0]["stage"] == sprint.PHASE_STAGE_MAP["BUILD"]
     assert secret_tok not in san_sib["history"][0]["note"]
     assert "[REDACTED" in san_sib["history"][0]["note"]
     assert san_sib["history"][1]["note"] == "a" * 135
@@ -1608,6 +1616,27 @@ def test_cycle5_lock_symlink_overflow_and_stage_audit_warning(
         assert rc_ov == 1
         assert json.loads(capsys.readouterr().err)["error"] == "lease_state_corrupt"
     (bcb_dir / "leases.json").write_text('{"version": 1, "leases": {}}', encoding="utf-8")
+
+    # 2b. Shared read_regular_json_strict rejects NaN/Infinity in sprint.json & bot-ledger.json too
+    (bcb_dir / "sprint.json").write_text('{"status": "active", "audit_loop": NaN}', encoding="utf-8")
+    rc_snan = cli.main(["sprint", "clean", "--repo", str(repo), "--dry-run", "--json"])
+    assert rc_snan == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "sprint_state_corrupt"
+    (bcb_dir / "sprint.json").unlink()
+    (bcb_dir / "bot-ledger.json").write_text('{"bots": {}, "x": Infinity}', encoding="utf-8")
+    rc_lnan = cli.main(["sprint", "clean", "--repo", str(repo), "--dry-run", "--json"])
+    assert rc_lnan == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "ledger_corrupt"
+    (bcb_dir / "bot-ledger.json").unlink()
+    for bad_led in (
+        '{"bots": {"b": {"stage": ["worktree"], "active_task_id": "t1"}}}',
+        '{"bots": {"b": {"stage": "worktree", "active_task_id": 123}}}',
+    ):
+        (bcb_dir / "bot-ledger.json").write_text(bad_led, encoding="utf-8")
+        rc_blt = cli.main(["sprint", "clean", "--repo", str(repo), "--dry-run", "--json"])
+        assert rc_blt == 1
+        assert json.loads(capsys.readouterr().err)["error"] == "ledger_corrupt"
+    (bcb_dir / "bot-ledger.json").unlink()
 
     # 3. _cmd_stage --rescue-attempted returns ok=True with audit_warning if audit append fails
     from better_call_bot import actions as _actions

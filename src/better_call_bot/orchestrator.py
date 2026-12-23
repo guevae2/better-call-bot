@@ -1854,8 +1854,39 @@ CONTRACT_FREEZE_SCHEMA = {{
 }}
 
 
+_ANSI_CSI_RE = re.compile(r"(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]")
+
+
+def _clip_no_split_tag(text, cap):
+    if cap <= 0:
+        return ""
+    if len(text) <= cap:
+        return text
+    out = text[:cap].rstrip()
+    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", out)
+    if m:
+        out = out[: m.start()].rstrip()
+    return out
+
+
+def _clip_utf8_bytes_no_split_tag(text, max_bytes):
+    if max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    encoded = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", encoded)
+    if m:
+        encoded = encoded[: m.start()].rstrip()
+    return encoded
+
+
 def _redact_text(text):
-    out = str(text or "")
+    cleaned = _ANSI_CSI_RE.sub(" ", str(text or ""))
+    out = "".join(
+        " " if ((ord(ch) < 32 and ch != "\\n") or ord(ch) == 127 or ch in ("\\u2028", "\\u2029")) else ch
+        for ch in cleaned
+    )
     for pat in _SECRET_PATTERNS:
         out = pat.sub("[REDACTED]", out)
     return out
@@ -2170,29 +2201,6 @@ def _redact_obj(obj):
     return obj
 
 
-_ANSI_CSI_RE = re.compile(r"(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]")
-
-
-def _clip_no_split_tag(text, cap):
-    if len(text) <= cap:
-        return text
-    out = text[:cap].rstrip()
-    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", out)
-    if m:
-        out = out[: m.start()].rstrip()
-    return out
-
-
-def _clip_utf8_bytes_no_split_tag(text, max_bytes):
-    if len(text.encode("utf-8")) <= max_bytes:
-        return text
-    encoded = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
-    m = re.search(r"\\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?::[^\\]]*)?)?)?)?)?)?)?)?)?$", encoded)
-    if m:
-        encoded = encoded[: m.start()].rstrip()
-    return encoded
-
-
 def _clean_field(raw, max_len=1200):
     if not isinstance(raw, str):
         raw = "" if raw is None else str(raw)
@@ -2370,9 +2378,13 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
     rescue_bot = str(rp.get("rescue_bot") or bot_name)
     wf_model = str(rp.get("workflow_model") or "pro")
     strategy = str(rp.get("strategy") or "effort_bump")
-    safe_reason = _clip_no_split_tag(_redact_text(trigger_reason), 240)
-    safe_diag = _clip_no_split_tag(_redact_text(diagnostics), 3000)
-    safe_extra = _clip_no_split_tag(_redact_text(extra_context), max_extra_chars) if extra_context else ""
+    safe_reason = _clip_no_split_tag(_redact_text(str(trigger_reason or "")[:16384]), 240)
+    safe_diag = _clip_no_split_tag(_redact_text(str(diagnostics or "")[:32768]), 3000)
+    safe_extra = (
+        _clip_no_split_tag(_redact_text(str(extra_context)[: max(max_extra_chars * 4, 32768)]), max_extra_chars)
+        if extra_context
+        else ""
+    )
     handoff_note = ""
     if rescue_bot != bot_name:
         handoff_note = (
@@ -2411,7 +2423,7 @@ async def _attempt_auto_rescue(worker, trigger_reason, diagnostics, extra_contex
             "workflow_model": wf_model,
             "reason": safe_reason,
             "ok": False,
-            "fanout_error": _redact_text(rfan_err)[:240],
+            "fanout_error": _clean_field(rfan_err, max_len=240),
         }})
         return None
     # Only re-stage the bot actually executing the rescue to `worktree`; on handoff keep `bot_name` settled idle.
@@ -2481,7 +2493,7 @@ if wave1["phase"] != "BUILD" and (Path(WORKTREE) / ".git").exists():
     try:
         w1_ro_snap_before = _snapshot_worktree_hash(WORKTREE)
     except Exception as exc:
-        w1_ro_snap_error = _redact_text(str(exc))[:240]
+        w1_ro_snap_error = _clean_field(str(exc), max_len=240)
 if w1_ro_snap_error is not None:
     report["ok"] = False
     report["error"] = "readonly_snapshot_failed"
@@ -2673,7 +2685,7 @@ if wave1["phase"] == "BUILD":
                     except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                         report["ok"] = False
                         report["error"] = "watchdog_snapshot_failed"
-                        report["detail"] = _redact_text(str(exc))[:400]
+                        report["detail"] = _clean_field(str(exc), max_len=400)
                         _abort_sprint("Pre-audit worktree snapshot failed")
                         break
                     phase(f"Wave 2: Concurrent Audit (Round {{round_idx}})")
