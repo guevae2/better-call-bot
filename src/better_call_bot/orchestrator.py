@@ -3240,18 +3240,23 @@ if wave1["phase"] == "BUILD":
 
                     # Sort blocking findings by severity BEFORE capping at 25 so critical findings are never dropped.
                     blocking.sort(key=lambda f: (_SEV_RANK.get(str((f or {{}}).get("severity") or "medium").strip().lower(), 4), str((f or {{}}).get("file") or "")))
-                    log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); routing to owning builder(s).")
-                    if round_idx >= MAX_AUDIT_LOOPS:
-                        report["ok"] = False
-                        report["error"] = "max_audit_loops_exceeded"
-                        report["remaining_findings"] = _redact_obj(blocking[:25])
-                        _abort_sprint("Exceeded max_audit_loops during Wave 2 audit")
-                        break
-
                     audit_file = _write_handoff_file(
                         f"audit_round_{{round_idx}}_findings.json",
                         json.dumps(_redact_obj(blocking), indent=2),
                     )
+                    if audit_file:
+                        report.setdefault("audit_findings_files", []).append(audit_file)
+                    if round_idx >= MAX_AUDIT_LOOPS:
+                        log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); max_audit_loops ({{MAX_AUDIT_LOOPS}}) reached, aborting.")
+                        report["ok"] = False
+                        report["error"] = "max_audit_loops_exceeded"
+                        report["remaining_findings"] = _redact_obj(blocking[:25])
+                        if audit_file:
+                            report["final_audit_findings_file"] = audit_file
+                        _abort_sprint("Exceeded max_audit_loops during Wave 2 audit")
+                        break
+
+                    log(f"Audit Round {{round_idx}} found {{len(blocking)}} blocking finding(s); routing to owning builder(s).")
                     audit_ptr = f"Full uncut findings JSON: `{{audit_file}}`\\n" if audit_file else ""
 
                     builder_fixes = {{}}

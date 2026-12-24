@@ -546,3 +546,108 @@ def test_visual_check_containment_fail_open_and_wave2_hook(
         waves_executed=[{"wave": "fix", "runs": [{"result": {"files_modified": ["ui/index.html"]}}]}],
     )
     assert len(ns4["blocking"]) == 1 and ns4["blocking"][0]["file"] == "ui/index.html"  # type: ignore[index]
+
+
+def test_final_round_audit_findings_persisted_before_abort(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cli.main(["init", "--repo", str(repo)])
+    _write_bot(repo, "builder")
+
+    plan = orchestrator.plan_orchestration(
+        repo,
+        "Verify final-round persistence",
+        max_audit_loops=3,
+        explicit_bot_owns={"builder": ["index.html"]},
+    )
+    script = orchestrator.render_antigravity_workflow_script(plan)
+    tree = ast.parse(script)
+
+    # Locate the Wave 2 audit loop block and verify audit_file write precedes `if round_idx >= MAX_AUDIT_LOOPS:`.
+    loop_body: list[ast.stmt] | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "round_idx":
+            loop_body = node.body
+            break
+    assert loop_body is not None
+
+    write_idx: int | None = None
+    abort_if_idx: int | None = None
+    for idx, stmt in enumerate(loop_body):
+        if (
+            write_idx is None
+            and isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "audit_file" for t in stmt.targets)
+        ):
+            write_idx = idx
+        if (
+            abort_if_idx is None
+            and isinstance(stmt, ast.If)
+            and isinstance(stmt.test, ast.Compare)
+            and isinstance(stmt.test.left, ast.Name)
+            and stmt.test.left.id == "round_idx"
+        ):
+            abort_if_idx = idx
+    assert write_idx is not None and abort_if_idx is not None
+    assert write_idx < abort_if_idx, "audit_round_N_findings.json must be written strictly before max_audit_loops abort"
+
+    # Extract statements from `audit_file = ...` through the `if round_idx >= MAX_AUDIT_LOOPS:` block and execute it.
+    abort_block = loop_body[write_idx : abort_if_idx + 1]
+    events: list[tuple[str, object]] = []
+    out_dir = tmp_path / "runs"
+    out_dir.mkdir()
+    secret = "AIzaSyFinalRoundSecret1234567890abcdefghij"
+
+    def _fake_write_handoff_file(filename: str, content: str) -> str:
+        target = out_dir / filename
+        target.write_text(content, encoding="utf-8")
+        events.append(("write", filename))
+        return str(target)
+
+    def _fake_abort(reason: str) -> None:
+        events.append(("abort", reason))
+
+    def _fake_redact(obj: object) -> object:
+        if isinstance(obj, str):
+            return obj.replace(secret, "[REDACTED]")
+        if isinstance(obj, dict):
+            return {k: _fake_redact(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_fake_redact(v) for v in obj]
+        return obj
+
+    ns: dict[str, object] = {
+        "json": json,
+        "round_idx": 3,
+        "MAX_AUDIT_LOOPS": 3,
+        "blocking": [{"severity": "medium", "file": "src/scene.js", "detail": f"Leak test {secret}"}],
+        "report": {"ok": True},
+        "log": lambda msg: events.append(("log", msg)),
+        "_redact_obj": _fake_redact,
+        "_write_handoff_file": _fake_write_handoff_file,
+        "_abort_sprint": _fake_abort,
+    }
+    # Wrap inside a single-iteration loop so the `break` statement is valid Python.
+    mod = ast.Module(
+        body=[ast.For(target=ast.Name(id="_once", ctx=ast.Store()), iter=ast.List(elts=[ast.Constant(1)], ctx=ast.Load()), body=abort_block, orelse=[])],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, "<final_round_abort>", "exec"), ns)
+
+    assert events[0] == ("write", "audit_round_3_findings.json")
+    assert any(kind == "abort" for kind, _ in events)
+    assert events.index(("write", "audit_round_3_findings.json")) < next(i for i, (k, _) in enumerate(events) if k == "abort")
+
+    rep = ns["report"]
+    assert isinstance(rep, dict)
+    assert rep["ok"] is False
+    assert rep["error"] == "max_audit_loops_exceeded"
+    expected_path = str(out_dir / "audit_round_3_findings.json")
+    assert rep["final_audit_findings_file"] == expected_path
+    assert rep["audit_findings_files"] == [expected_path]
+    written = (out_dir / "audit_round_3_findings.json").read_text(encoding="utf-8")
+    assert secret not in written
+    assert "[REDACTED]" in written
+    parsed = json.loads(written)
+    assert len(parsed) == 1 and parsed[0]["file"] == "src/scene.js"
