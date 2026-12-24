@@ -2342,8 +2342,15 @@ def _normalize_finding_path(raw_path):
     s = str(raw_path or "").strip().replace("\\\\", "/")
     # Strip trailing :line or :line:col suffix
     s = re.sub(r":\\d+(?::\\d+)?$", "", s)
-    for prefix in (WORKTREE.replace("\\\\", "/").rstrip("/") + "/", REPO.replace("\\\\", "/").rstrip("/") + "/"):
-        if s.startswith(prefix):
+    wt_real = os.path.realpath(WORKTREE).replace("\\\\", "/").rstrip("/")
+    rp_real = os.path.realpath(REPO).replace("\\\\", "/").rstrip("/")
+    for prefix in (
+        WORKTREE.replace("\\\\", "/").rstrip("/") + "/",
+        wt_real + "/",
+        REPO.replace("\\\\", "/").rstrip("/") + "/",
+        rp_real + "/",
+    ):
+        if prefix != "/" and s.startswith(prefix):
             s = s[len(prefix):]
             break
     s = _strip_rel(s).lstrip("/")
@@ -2355,6 +2362,33 @@ def _normalize_finding_path(raw_path):
     if norm in ("", "."):
         return ""
     return norm.lower()
+
+
+def _dedup_file_key(raw_path):
+    s = str(raw_path or "").strip().replace("\\\\", "/")
+    wt_real = os.path.realpath(WORKTREE).replace("\\\\", "/").rstrip("/")
+    rp_real = os.path.realpath(REPO).replace("\\\\", "/").rstrip("/")
+    for prefix in (
+        WORKTREE.replace("\\\\", "/").rstrip("/") + "/",
+        wt_real + "/",
+        REPO.replace("\\\\", "/").rstrip("/") + "/",
+        rp_real + "/",
+    ):
+        if prefix != "/" and s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    s = _strip_rel(s).lstrip("/")
+    if not s:
+        return ""
+    if any(seg == ".." for seg in s.split("/")):
+        return s
+    m = re.match(r"^(.*?)(:\\d+(?::\\d+)?)$", s)
+    if m:
+        base_p, line_sfx = m.group(1), m.group(2)
+        norm = posixpath.normpath(base_p)
+        return "" if norm in ("", ".") else norm + line_sfx
+    norm = posixpath.normpath(s)
+    return "" if norm in ("", ".") else norm
 
 
 def _match_segments(path_segs, pat_segs):
@@ -2615,7 +2649,7 @@ def _clean_field(raw, max_len=1200):
     return _clip_no_split_tag(" ".join(cleaned.split()).strip(), max_len)
 
 
-def _format_fix_findings(findings, max_chars=12000):
+def _normalize_and_dedup_findings(findings):
     items = []
     for raw in findings or []:
         if not isinstance(raw, dict):
@@ -2624,26 +2658,72 @@ def _format_fix_findings(findings, max_chars=12000):
         sev = raw_sev.strip().lower() if isinstance(raw_sev, str) and raw_sev.strip() else "medium"
         if sev not in _SEV_RANK:
             sev = "medium"
-        fpath = _clean_field(raw.get("file"), max_len=160)
+        raw_file_pre = _clean_field(raw.get("file"), max_len=1024)
+        dedup_file = _dedup_file_key(raw_file_pre)
+        display_file = _clip_no_split_tag(dedup_file if dedup_file else raw_file_pre, 240)
         detail = _clean_field(raw.get("detail"), max_len=4000)
         fix_hint = _clean_field(raw.get("fix_hint"), max_len=2000)
-        items.append((sev, fpath, detail, fix_hint))
-    if not items:
-        return "(none)"
-    # Sort by severity FIRST so dedup always keeps the highest-severity occurrence.
-    items.sort(key=lambda t: (_SEV_RANK.get(t[0], 4), t[1].lower(), t[2].lower()))
+        auds = set()
+        single_aud = raw.get("auditor")
+        if isinstance(single_aud, str) and single_aud.strip():
+            ca = _clean_field(single_aud, max_len=64)
+            if ca:
+                auds.add(ca)
+        multi_aud = raw.get("auditors")
+        if isinstance(multi_aud, (list, tuple)):
+            for a in multi_aud[:64]:
+                if isinstance(a, str) and a.strip():
+                    ca = _clean_field(a, max_len=64)
+                    if ca:
+                        auds.add(ca)
+        items.append((sev, dedup_file, display_file, detail, fix_hint, auds))
+    items.sort(key=lambda t: (_SEV_RANK.get(t[0], 4), t[1], t[3].lower()))
     deduped = []
-    seen = set()
-    for t in items:
-        key = (t[1].lower(), t[2].lower())
-        if key in seen:
+    by_key = {{}}
+    aud_sets = {{}}
+    for sev, dedup_file, display_file, detail, fix_hint, auds in items:
+        key = (dedup_file, detail.lower())
+        existing = by_key.get(key)
+        if existing is not None:
+            if auds:
+                aud_sets[key].update(auds)
+            if fix_hint and not existing.get("fix_hint"):
+                existing["fix_hint"] = fix_hint
             continue
-        seen.add(key)
-        deduped.append(t)
+        entry = {{"severity": sev, "file": display_file, "detail": detail}}
+        if fix_hint:
+            entry["fix_hint"] = fix_hint
+        by_key[key] = entry
+        aud_sets[key] = set(auds)
+        deduped.append((key, entry))
+    out = []
+    for key, entry in deduped:
+        aset = aud_sets[key]
+        if aset:
+            entry["auditors"] = sorted(aset)
+        out.append(entry)
+    return out
+
+
+def _format_fix_findings(findings, max_chars=12000):
+    deduped = _normalize_and_dedup_findings(findings)
+    if not deduped:
+        return "(none)"
     total = len(deduped)
     raw_lines = []
-    for idx, (sev, fpath, detail, fix_hint) in enumerate(deduped, 1):
-        prefix = f"[{{idx}}/{{total}}] [{{sev.upper()}}] {{fpath}}: "
+    for idx, entry in enumerate(deduped, 1):
+        sev = entry["severity"]
+        fpath = _clean_field(entry.get("file"), max_len=240)
+        detail = entry.get("detail") or ""
+        fix_hint = entry.get("fix_hint") or ""
+        auds = entry.get("auditors") or []
+        if len(auds) >= 2:
+            shown = ", ".join(auds[:4])
+            more = f", +{{len(auds) - 4}} more" if len(auds) > 4 else ""
+            aud_tag = f" ({{len(auds)}} auditors: {{shown}}{{more}})"
+        else:
+            aud_tag = ""
+        prefix = f"[{{idx}}/{{total}}] [{{sev.upper()}}] {{fpath}}{{aud_tag}}: "
         hint_sfx = f" | Fix: {{fix_hint}}" if fix_hint else ""
         raw_lines.append((prefix, detail, hint_sfx))
     full_joined = "\\n".join(p + d + h for p, d, h in raw_lines)
@@ -2699,6 +2779,62 @@ def _format_fix_findings(findings, max_chars=12000):
                 h_txt = " | Fix: " + _clip_no_split_tag(h_body, h_allow) + ("..." if len(h_body) > h_allow else "")
         lines.append(_clip_no_split_tag(prefix + d_txt + h_txt, cap))
     return _clip_no_split_tag("\\n".join(lines), max_chars)
+
+
+def _merge_run_files(prev_run, rescue_run):
+    if not isinstance(rescue_run, dict):
+        return rescue_run
+    prev_res = prev_run.get("result") if isinstance(prev_run, dict) else None
+    resc_res = rescue_run.get("result")
+    if not isinstance(resc_res, dict):
+        return rescue_run
+    merged_files = []
+    seen_files = set()
+    for src in (prev_res, resc_res):
+        fm = src.get("files_modified") if isinstance(src, dict) else None
+        if isinstance(fm, list):
+            for mf in fm:
+                if isinstance(mf, str) and mf not in seen_files:
+                    seen_files.add(mf)
+                    merged_files.append(mf)
+    new_resc = dict(rescue_run)
+    new_resc["result"] = {{**resc_res, "files_modified": merged_files}}
+    return new_resc
+
+
+def _safe_rel_audit_paths(raw_paths, max_items=50):
+    # Fail closed (return []) if ANY changed file cannot be represented safely/completely in the delta prompt,
+    # so Wave 2 automatically falls back to a full audit instead of creating a silent blindspot.
+    if not isinstance(raw_paths, list):
+        return []
+    out = []
+    seen = set()
+    for raw_p in raw_paths:
+        if not isinstance(raw_p, str):
+            return []
+        if not raw_p or raw_p != raw_p.strip():
+            return []
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_p):
+            return []
+        if any(ch in raw_p for ch in ("`", ";", ",", "\\n", "\\r")):
+            return []
+        if any(ch.isspace() for ch in raw_p):
+            return []
+        cleaned = _strip_rel(raw_p.replace("\\\\", "/"))
+        if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            return []
+        norm = posixpath.normpath(cleaned)
+        if not norm or norm in (".", "..") or norm.startswith("/") or ".." in norm.split("/"):
+            return []
+        cnorm = _clean_field(norm, max_len=200)
+        if not cnorm or cnorm != norm:
+            return []
+        if cnorm not in seen:
+            seen.add(cnorm)
+            out.append(cnorm)
+            if len(out) > max_items:
+                return []
+    return out
 
 
 rescue_counts = {{}}
@@ -2937,7 +3073,7 @@ if wave1["phase"] == "BUILD":
             diag,
         )
         if rescue_run is not None and isinstance(rescue_run.get("result"), dict) and rescue_run["result"].get("status") == "ok":
-            w1_runs[idx] = rescue_run
+            w1_runs[idx] = _merge_run_files(w1_runs[idx], rescue_run)
         else:
             w1_failed.append(b_name)
             _mark_bot_stuck(
@@ -2988,7 +3124,8 @@ if wave1["phase"] == "BUILD":
             )
             re_bad = bad_paths
             if rescue_pb is not None and isinstance(rescue_pb.get("result"), dict) and rescue_pb["result"].get("status") == "ok":
-                runs[v_idx] = rescue_pb
+                report.setdefault("watchdog_rescue_runs", []).append(rescue_pb)
+                runs[v_idx] = _merge_run_files(runs[v_idx], rescue_pb)
                 re_violations = _find_per_builder_scope_violations([rescue_pb])
                 re_bad = re_violations[0][2] if re_violations else []
             if re_bad:
@@ -3026,6 +3163,7 @@ if wave1["phase"] == "BUILD":
                 extra_context=extra_ctx,
             )
             if rescue_wd is not None and isinstance(rescue_wd.get("result"), dict) and rescue_wd["result"].get("status") == "ok":
+                report.setdefault("watchdog_rescue_runs", []).append(rescue_wd)
                 post_pb = _find_per_builder_scope_violations([rescue_wd])
                 if post_pb:
                     bad_after = post_pb[0][2]
@@ -3043,6 +3181,10 @@ if wave1["phase"] == "BUILD":
                         "offending_paths": bad_after,
                         "allowed_patterns": list(culprit_w.get("owns") or []),
                     }}, ""
+                for r_idx, r_item in enumerate(runs):
+                    if (r_item.get("owner_bot") or r_item.get("bot")) == culprit_w["bot"]:
+                        runs[r_idx] = _merge_run_files(r_item, rescue_wd)
+                        break
                 rc_wd, wd_data, wd_err = _check_build_watchdog()
             if rc_wd != 0:
                 post_err_kind = str((wd_data or {{}}).get("error") or err_kind)
@@ -3074,6 +3216,9 @@ if wave1["phase"] == "BUILD":
             wave2 = WAVES[1] if len(WAVES) > 1 else None
             audit_clean = wave2 is None
             if wave2 is not None:
+                prev_audit_file = None
+                prev_fix_files = []
+                prev_finding_count = 0
                 for round_idx in range(1, MAX_AUDIT_LOOPS + 1):
                     audit_bots = [w["bot"] for w in wave2["workers"]]
                     rc_fan, _, fan_err = _run_bcb([
@@ -3098,11 +3243,48 @@ if wave1["phase"] == "BUILD":
                         report["detail"] = _clean_field(str(exc), max_len=400)
                         _abort_sprint("Pre-audit worktree snapshot failed")
                         break
+                    audit_extra_parts = []
+                    if contract_block:
+                        audit_extra_parts.append(contract_block)
+                    if round_idx > 1:
+                        reaudit_lines = [
+                            f"WAVE 2 RE-AUDIT CONTEXT (ROUND {{round_idx}} OF {{MAX_AUDIT_LOOPS}}):",
+                        ]
+                        if prev_audit_file and prev_fix_files:
+                            safe_prev_file = _clean_field(prev_audit_file, max_len=300).replace("`", "")
+                            shown_fixes = prev_fix_files[:25]
+                            more_fixes = f" (+{{len(prev_fix_files) - 25}} more)" if len(prev_fix_files) > 25 else ""
+                            reaudit_lines.append(
+                                f"- Prior Round {{round_idx - 1}} blocking findings ({{prev_finding_count}} item(s)): `{{safe_prev_file}}`"
+                            )
+                            reaudit_lines.append(
+                                f"- Worktree changed files (git-verified after Fix Loop Round {{round_idx - 1}}): {{', '.join(shown_fixes)}}{{more_fixes}}"
+                            )
+                            reaudit_lines.extend([
+                                f"- Verify every Round {{round_idx - 1}} blocking finding is completely fixed and check changed files + direct callers/tests for regressions.",
+                                "- Do NOT re-audit untouched files already cleared in earlier rounds unless impacted by the fix diff.",
+                            ])
+                        else:
+                            if prev_audit_file:
+                                safe_prev_file = _clean_field(prev_audit_file, max_len=300).replace("`", "")
+                                reaudit_lines.append(
+                                    f"- Prior Round {{round_idx - 1}} blocking findings ({{prev_finding_count}} item(s)): `{{safe_prev_file}}`"
+                                )
+                            reaudit_lines.append(
+                                "- Full diff/findings handoff context is incomplete; perform a full audit of the worktree changes and verify regressions."
+                            )
+                        if round_idx >= MAX_AUDIT_LOOPS:
+                            reaudit_lines.append(
+                                "- FINAL ROUND CONVERGENCE RULE: Report real functional, security, crash, contract, data-integrity, performance, or newly introduced UX/accessibility regressions as critical/high/medium; log only minor pre-existing cosmetic/polish nits as low (non-blocking)."
+                            )
+                        audit_extra_parts.append("\\n".join(reaudit_lines))
+                    audit_extra_prompt = "\\n\\n".join(audit_extra_parts)
+                    report["audit_rounds_run"] = round_idx
                     phase(f"Wave 2: Concurrent Audit (Round {{round_idx}})")
                     log(f"Launching {{len(audit_bots)}} concurrent auditor(s): {{audit_bots}}")
                     w2_runs = await parallel(
                         wave2["workers"],
-                        lambda w: _run_worker(w, AUDIT_RESULT_SCHEMA, extra_prompt=contract_block),
+                        lambda w: _run_worker(w, AUDIT_RESULT_SCHEMA, extra_prompt=audit_extra_prompt),
                     )
                     report["waves_executed"].append({{"wave": 2, "round": round_idx, "phase": "AUDIT", "runs": w2_runs}})
 
@@ -3126,23 +3308,39 @@ if wave1["phase"] == "BUILD":
                     blocking = []
                     unclean_auditors = []
                     for run in w2_runs:
+                        auditor_name = _clean_field(run.get("bot") or "", max_len=64)
                         res = run.get("result")
                         if not isinstance(res, dict):
-                            unclean_auditors.append(run["bot"])
-                            blocking.append({{"severity": "high", "file": "", "detail": f"Auditor {{run['bot']}} returned non-dict result."}})
+                            unclean_auditors.append(auditor_name)
+                            blocking.append({{"severity": "high", "file": "", "detail": f"Auditor {{auditor_name}} returned non-dict result.", "auditor": auditor_name}})
                             continue
-                        verdict = str(res.get("verdict") or "").upper()
-                        bot_findings = [
-                            f for f in (res.get("findings") or [])
-                            if isinstance(f, dict) and str(f.get("severity", "")).lower() in ("critical", "high", "medium")
-                        ]
+                        verdict = _clean_field(res.get("verdict") or "", max_len=24).upper()
+                        raw_findings = res.get("findings")
+                        iter_findings = raw_findings if isinstance(raw_findings, list) else []
+                        bot_findings = []
+                        for f in iter_findings:
+                            if not isinstance(f, dict):
+                                continue
+                            f_sev = str(f.get("severity") or "").strip().lower()
+                            if f_sev not in ("critical", "high", "medium"):
+                                continue
+                            clean_item = {{
+                                "severity": f_sev,
+                                "file": f.get("file"),
+                                "detail": f.get("detail"),
+                                "auditor": auditor_name,
+                            }}
+                            if f.get("fix_hint"):
+                                clean_item["fix_hint"] = f.get("fix_hint")
+                            bot_findings.append(clean_item)
                         blocking.extend(bot_findings)
                         if verdict != "CLEAN" and not bot_findings:
-                            unclean_auditors.append(run["bot"])
+                            unclean_auditors.append(auditor_name)
                             blocking.append({{
                                 "severity": "medium",
                                 "file": "",
-                                "detail": f"Auditor {{run['bot']}} reported verdict '{{verdict}}': {{_clean_field(res.get('summary') or '', max_len=240)}}",
+                                "detail": f"Auditor {{auditor_name}} reported verdict '{{verdict}}': {{_clean_field(res.get('summary') or '', max_len=240)}}",
+                                "auditor": auditor_name,
                             }})
 
                     # Decision 2A: Auto-run optional $0 local visual-check whenever .html/.htm files changed (or Visual QA enabled).
@@ -3153,6 +3351,8 @@ if wave1["phase"] == "BUILD":
                     for _we in (report.get("waves_executed") or []):
                         if isinstance(_we, dict) and _we.get("wave") == "fix" and isinstance(_we.get("runs"), list):
                             _prior_runs.extend(_we.get("runs") or [])
+                    if isinstance(report.get("watchdog_rescue_runs"), list):
+                        _prior_runs.extend(report.get("watchdog_rescue_runs") or [])
                     for _run in _prior_runs:
                         if not isinstance(_run, dict):
                             continue
@@ -3230,6 +3430,7 @@ if wave1["phase"] == "BUILD":
                                             "file": _ht,
                                             "detail": f"[visual-check {{_clean_field(_vi.get('viewport', ''), max_len=24)}} {{_clean_field(_vi.get('kind', ''), max_len=32)}}] {{_clean_field(_vi.get('detail') or '', max_len=240)}}",
                                             "fix_hint": "Fix overlapping/overflowing/clipped layout at desktop and mobile viewports.",
+                                            "auditor": "watchdog_visual_check",
                                         }})
                         report.setdefault("visual_checks", []).extend(vis_checks)
 
@@ -3238,8 +3439,8 @@ if wave1["phase"] == "BUILD":
                         log(f"Audit Round {{round_idx}}: VERDICT CLEAN (0 critical/high/medium).")
                         break
 
-                    # Sort blocking findings by severity BEFORE capping at 25 so critical findings are never dropped.
-                    blocking.sort(key=lambda f: (_SEV_RANK.get(str((f or {{}}).get("severity") or "medium").strip().lower(), 4), str((f or {{}}).get("file") or "")))
+                    # Deduplicate across concurrent auditors, preserve auditor consensus, and sort by severity BEFORE capping at 25.
+                    blocking = _normalize_and_dedup_findings(blocking)
                     audit_file = _write_handoff_file(
                         f"audit_round_{{round_idx}}_findings.json",
                         json.dumps(_redact_obj(blocking), indent=2),
@@ -3288,6 +3489,8 @@ if wave1["phase"] == "BUILD":
                         report["ok"] = False
                         report["error"] = "fix_fanout_failed"
                         report["fanout_stderr"] = fix_fan_err
+                        if audit_file:
+                            report["final_audit_findings_file"] = audit_file
                         _abort_sprint("Fix-loop fanout failed")
                         break
 
@@ -3320,7 +3523,7 @@ if wave1["phase"] == "BUILD":
                             extra_context=audit_ptr + "AUDIT FINDINGS (ALL BLOCKING ITEMS):\\n" + _format_fix_findings(builder_fixes[fb_name][1], max_chars=RESCUE_FINDINGS_MAX_CHARS),
                         )
                         if f_rescue is not None and isinstance(f_rescue.get("result"), dict) and f_rescue["result"].get("status") == "ok":
-                            fix_runs[f_idx] = f_rescue
+                            fix_runs[f_idx] = _merge_run_files(fix_runs[f_idx], f_rescue)
                         else:
                             blocked_fix.append(fb_name)
                             _mark_bot_stuck(
@@ -3333,6 +3536,8 @@ if wave1["phase"] == "BUILD":
                         report["ok"] = False
                         report["error"] = "auto_rescue_exhausted" if any(rescue_counts.get(b, 0) > 0 for b in blocked_fix) else "fix_builder_blocked"
                         report["blocked_bots"] = blocked_fix
+                        if audit_file:
+                            report["final_audit_findings_file"] = audit_file
                         _abort_sprint(f"Fix loop blocked: {{','.join(blocked_fix)}}")
                         break
 
@@ -3342,8 +3547,15 @@ if wave1["phase"] == "BUILD":
                         report["error"] = (wdf_data or {{}}).get("error") or "watchdog_check_failed"
                         report["watchdog_result"] = wdf_data
                         report["watchdog_stderr"] = wdf_err
+                        if audit_file:
+                            report["final_audit_findings_file"] = audit_file
                         _abort_sprint(f"Post-Fix round {{round_idx}} Watchdog check failed")
                         break
+
+                    prev_audit_file = audit_file
+                    prev_finding_count = len(blocking)
+                    raw_checked = wdf_data.get("checked_files") if isinstance(wdf_data, dict) else None
+                    prev_fix_files = _safe_rel_audit_paths(raw_checked, max_items=50) if isinstance(raw_checked, list) else []
 
             if audit_clean:
                 phase("Submit & Complete")

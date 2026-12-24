@@ -1051,9 +1051,9 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
         node for node in tree.body
         if isinstance(node, (ast.Import, ast.ImportFrom))
         or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("_SECRET_PATTERNS", "_SEV_RANK", "_ANSI_CSI_RE") for t in node.targets))
-        or (isinstance(node, ast.FunctionDef) and node.name in ("_redact_text", "_redact_obj", "_clip_no_split_tag", "_clip_utf8_bytes_no_split_tag", "_clean_field", "_format_fix_findings"))
+        or (isinstance(node, ast.FunctionDef) and node.name in ("_strip_rel", "_has_traversal_segment", "_normalize_finding_path", "_dedup_file_key", "_normalize_and_dedup_findings", "_redact_text", "_redact_obj", "_clip_no_split_tag", "_clip_utf8_bytes_no_split_tag", "_clean_field", "_format_fix_findings"))
     ]
-    ns: dict[str, object] = {}
+    ns: dict[str, object] = {"WORKTREE": str(repo), "REPO": str(repo)}
     mod = ast.Module(body=keep, type_ignores=[])
     ast.fix_missing_locations(mod)
     exec(compile(mod, "<rendered_fix_findings>", "exec"), ns)
@@ -1121,7 +1121,7 @@ def test_format_fix_findings_keeps_all_15_findings_sorted_and_redacted(tmp_path:
         node for node in tree.body
         if isinstance(node, (ast.Import, ast.ImportFrom))
         or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("MAX_AUTO_RESCUES_PER_BOT", "BUILD_RESULT_SCHEMA", "_SECRET_PATTERNS", "_SEV_RANK", "_ANSI_CSI_RE") for t in node.targets))
-        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("_redact_text", "_redact_obj", "_clip_no_split_tag", "_clean_field", "_single_line_redacted", "_format_fix_findings", "_run_worker", "_attempt_auto_rescue"))
+        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("_strip_rel", "_has_traversal_segment", "_normalize_finding_path", "_dedup_file_key", "_normalize_and_dedup_findings", "_redact_text", "_redact_obj", "_clip_no_split_tag", "_clip_utf8_bytes_no_split_tag", "_clean_field", "_single_line_redacted", "_format_fix_findings", "_run_worker", "_attempt_auto_rescue"))
     ]
     captured_prompts: list[str] = []
     stage_calls: list[list[str]] = []

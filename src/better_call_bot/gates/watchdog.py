@@ -789,6 +789,72 @@ def _has_playwright() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+def _find_system_chromium(*, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Locate an executable system Chrome/Chromium binary safely without PATH/CWD hijacking."""
+    excluded: list[Path] = []
+    for root in exclude_roots or ():
+        try:
+            excluded.append(Path(os.path.realpath(root)))
+        except OSError:
+            continue
+
+    def _is_excluded(target: Path) -> bool:
+        for ex in excluded:
+            try:
+                target.relative_to(ex)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    candidates: list[str] = []
+    if sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ])
+    elif sys.platform == "win32":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key) or ""
+            if base and os.path.isabs(base):
+                candidates.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
+                candidates.append(os.path.join(base, "Chromium", "Application", "chrome.exe"))
+
+    exe_names = (
+        ("google-chrome.exe", "chrome.exe", "chromium.exe")
+        if sys.platform == "win32"
+        else ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+    )
+    raw_path = os.environ.get("PATH") or ""
+    for raw_dir in raw_path.split(os.pathsep):
+        d = raw_dir.strip()
+        if not d or d == os.curdir or not os.path.isabs(d):
+            continue
+        try:
+            d_real = Path(os.path.realpath(d))
+            if not d_real.is_dir() or _is_excluded(d_real):
+                continue
+        except OSError:
+            continue
+        for name in exe_names:
+            candidates.append(os.path.join(d, name))
+
+    for cand in candidates:
+        try:
+            abs_cand = os.path.abspath(cand)
+            if _is_excluded(Path(abs_cand)):
+                continue
+            real = os.path.realpath(abs_cand)
+            if _is_excluded(Path(real)):
+                continue
+            if os.path.isfile(real) and os.access(real, os.X_OK):
+                # Preserve wrapper symlink path for Snap multicall binaries (argv[0] dispatch).
+                return abs_cand
+        except OSError:
+            continue
+    return None
+
+
 _VISUAL_AUDIT_JS = r"""
 () => {
   const issues = [];
@@ -954,19 +1020,48 @@ def _run_playwright_visual_probe(target_url: str, wt_real: Path, timeout_s: int)
             except Exception as launch_exc:
                 raw_launch_low = str(launch_exc).lower()
                 if (
-                    "executable doesn't exist" in raw_launch_low
-                    or "please run the following command to download" in raw_launch_low
-                    or "playwright install" in raw_launch_low
+                    isinstance(launch_exc, FileNotFoundError)
+                    or "executable doesn't exist" in raw_launch_low
+                    or (
+                        "please run the following command to download" in raw_launch_low
+                        and "install-deps" not in raw_launch_low
+                        and "missing dependencies" not in raw_launch_low
+                    )
                 ):
-                    return {
-                        "ok": True,
-                        "passed": True,
-                        "skipped": True,
-                        "reason": "headless_browser_unavailable",
-                        "viewports_checked": [],
-                        "issues": [],
-                    }
-                raise
+                    sys_chrome = _find_system_chromium(exclude_roots=(wt_real,))
+                    if not sys_chrome:
+                        return {
+                            "ok": True,
+                            "passed": True,
+                            "skipped": True,
+                            "reason": "headless_browser_unavailable",
+                            "viewports_checked": [],
+                            "issues": [],
+                        }
+                    retry_rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if retry_rem_ms < 500:
+                        raise TimeoutError(f"Visual check exceeded {timeout_s}s deadline before system Chrome fallback.")
+                    try:
+                        browser = p.chromium.launch(
+                            headless=True,
+                            executable_path=sys_chrome,
+                            args=["--disable-dev-shm-usage"],
+                            timeout=retry_rem_ms,
+                        )
+                    except Exception as fallback_exc:
+                        fb_low = str(fallback_exc).lower()
+                        if isinstance(fallback_exc, FileNotFoundError) or "executable doesn't exist" in fb_low:
+                            return {
+                                "ok": True,
+                                "passed": True,
+                                "skipped": True,
+                                "reason": "headless_browser_unavailable",
+                                "viewports_checked": [],
+                                "issues": [],
+                            }
+                        raise
+                else:
+                    raise
             try:
                 for vp_name, w, h in viewports:
                     rem_ms = int((deadline - time.monotonic()) * 1000)
@@ -979,50 +1074,59 @@ def _run_playwright_visual_probe(target_url: str, wt_real: Path, timeout_s: int)
                         })
                         break
                     context = browser.new_context(viewport={"width": w, "height": h})
-                    context.route("**/*", _handle_route)
-                    if hasattr(context, "route_web_socket"):
-                        context.route_web_socket("**/*", lambda ws: ws.close())
-                    page = context.new_page()
-                    context.on("page", lambda popup: popup.close() if popup is not page else None)
-                    page.set_default_timeout(rem_ms)
-                    page_errors: list[str] = []
-                    page.on("pageerror", lambda exc: page_errors.append(_safe_detail(exc, 200)))
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=rem_ms)
-                    vp_issues = page.evaluate(_VISUAL_AUDIT_JS) or []
-                    vp_list: list[dict[str, str]] = []
-                    for item in vp_issues:
-                        if not isinstance(item, dict):
-                            continue
-                        sev = str(item.get("severity") or "high").lower()
-                        kind = str(item.get("kind") or "overlap").lower()
-                        vp_list.append({
-                            "severity": sev if sev in allowed_severities else "high",
-                            "viewport": vp_name,
-                            "kind": kind if kind in allowed_kinds else "overlap",
-                            "detail": _safe_detail(item.get("detail") or "Visual layout issue detected.", 300),
-                        })
-                    for err in page_errors[:5]:
-                        vp_list.append({
-                            "severity": "high",
-                            "viewport": vp_name,
-                            "kind": "page_error",
-                            "detail": err,
-                        })
-                    issues.extend(vp_list[:12])
-                    checked.append(vp_name)
-                    context.close()
+                    try:
+                        context.route("**/*", _handle_route)
+                        if hasattr(context, "route_web_socket"):
+                            context.route_web_socket("**/*", lambda ws: ws.close())
+                        page = context.new_page()
+                        context.on("page", lambda popup: popup.close() if popup is not page else None)
+                        page.set_default_timeout(rem_ms)
+                        page_errors: list[str] = []
+                        page.on("pageerror", lambda exc: page_errors.append(_safe_detail(exc, 200)))
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=rem_ms)
+                        vp_issues = page.evaluate(_VISUAL_AUDIT_JS) or []
+                        vp_list: list[dict[str, str]] = []
+                        for item in vp_issues:
+                            if not isinstance(item, dict):
+                                continue
+                            sev = str(item.get("severity") or "high").lower()
+                            kind = str(item.get("kind") or "overlap").lower()
+                            vp_list.append({
+                                "severity": sev if sev in allowed_severities else "high",
+                                "viewport": vp_name,
+                                "kind": kind if kind in allowed_kinds else "overlap",
+                                "detail": _safe_detail(item.get("detail") or "Visual layout issue detected.", 300),
+                            })
+                        for err in page_errors[:5]:
+                            vp_list.append({
+                                "severity": "high",
+                                "viewport": vp_name,
+                                "kind": "page_error",
+                                "detail": err,
+                            })
+                        issues.extend(vp_list[:12])
+                        checked.append(vp_name)
+                    finally:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
     except Exception as exc:
         msg = _safe_detail(exc, 240)
         low = str(exc).lower()
+        is_timeout = isinstance(exc, TimeoutError) or "timeout" in low
         return {
             "ok": True,
             "passed": False,
             "skipped": False,
-            "reason": "timeout" if "timeout" in low else "runtime_error",
+            "reason": "timeout" if is_timeout else "runtime_error",
             "viewports_checked": checked,
-            "issues": [{"severity": "high", "viewport": "all", "kind": "timeout" if "timeout" in low else "runtime_error", "detail": msg}],
+            "issues": [{"severity": "high", "viewport": "all", "kind": "timeout" if is_timeout else "runtime_error", "detail": msg}],
         }
 
     return {
