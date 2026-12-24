@@ -3,7 +3,7 @@ name: security-auditor
 role: custom
 department: audit
 mode: semi
-enabled: true
+enabled: false
 version: 1.1.0
 model_tier: tier_3_deep
 model_name: gemini-4-hydrogen-high
