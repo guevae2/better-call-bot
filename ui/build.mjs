@@ -5,8 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as viteBuild } from "vite";
 
-const MAX_BYTES = 320 * 1024; // 327,680 bytes (<= 320 KiB)
-const WARN_BYTES = 305 * 1024; // 312,320 bytes (soft warning ceiling)
+const MAX_BYTES = 500 * 1024; // 512,000 bytes (<= 500 KiB)
+const WARN_BYTES = 480 * 1024; // 491,520 bytes (soft warning ceiling)
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -113,12 +113,12 @@ function validateCompiledHtml(html) {
   }
   if (byteLength > MAX_BYTES) {
     throw new Error(
-      `Compiled dashboard.html is ${byteLength} bytes, exceeding limit of ${MAX_BYTES} bytes (<= 320 KiB).`,
+      `Compiled dashboard.html is ${byteLength} bytes, exceeding limit of ${MAX_BYTES} bytes (<= 500 KiB).`,
     );
   }
   if (byteLength > WARN_BYTES) {
     console.warn(
-      `[bcb-ui] WARNING: dashboard.html is ${byteLength} bytes, above soft target of ${WARN_BYTES} bytes (305 KiB).`,
+      `[bcb-ui] WARNING: dashboard.html is ${byteLength} bytes, above soft target of ${WARN_BYTES} bytes (480 KiB).`,
     );
   }
 

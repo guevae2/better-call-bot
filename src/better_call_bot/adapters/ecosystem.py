@@ -508,6 +508,17 @@ class GoogleEcosystemAdapter:
         workspaces: list[dict[str, Any]] = []
 
         for target in targets:
+            if (target.repo_path / ".bcb").is_symlink() or (target.repo_path / ".bot-proposals").is_symlink():
+                exceptions.append(
+                    {
+                        "kind": "source_unavailable",
+                        "source": str(target.repo_path),
+                        "workspace_slug": target.slug,
+                        "repo_path": str(target.repo_path),
+                        "detail": "Invalid .bcb or .bot-proposals directory: symlink is forbidden.",
+                    }
+                )
+                continue
             try:
                 state = actions.get_dashboard_state(
                     repo_path=target.repo_path,

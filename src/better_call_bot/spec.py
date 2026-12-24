@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
+import math
 import os
 from pathlib import Path
+import posixpath
 import re
+import stat
 from typing import Any
 from urllib.parse import unquote, urlparse
 import yaml
 
-from better_call_bot.linter import LintError, normalize_line_breaks, validate_markdown_note
+from better_call_bot.linter import (
+    MAX_NOTE_BYTES,
+    LintError,
+    check_no_banned_prose,
+    check_no_secrets,
+    normalize_line_breaks,
+    validate_markdown_note,
+)
 
 BOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+MAX_MODEL_ID_LEN = 128
+MAX_WATCH_GLOB_LEN = 256
 
 VALID_ROLES = frozenset(
     {
@@ -26,6 +39,43 @@ VALID_ROLES = frozenset(
         "custom",
     }
 )
+VALID_DEPARTMENTS: tuple[str, ...] = ("command", "research", "build", "audit")
+VALID_DEPARTMENT_SET = frozenset(VALID_DEPARTMENTS)
+NEON_HIGH_BOT_NAMES = frozenset({"project-manager", "planner", "tester", "game-tester"})
+THINKING_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "mid", "high", "xhigh", "max")
+THINKING_EFFORT_BUDGETS: dict[str, int] = {
+    "off": 0,
+    "low": 2048,
+    "mid": 8192,
+    "high": 16384,
+    "xhigh": 32768,
+    "max": 65536,
+}
+MODEL_EFFORT_SUPPORT: dict[str, tuple[str, ...]] = {
+    "gemini-4-hydrogen": ("off", "low", "mid", "high", "xhigh"),
+    "gemini-4-neon": ("off", "low", "mid", "high", "xhigh"),
+    "gemini-4-carbon": ("off", "low", "mid", "high", "xhigh", "max"),
+    "gemini-4-argon": ("off", "low", "mid", "high"),
+}
+LEGACY_TIER_TO_EFFORT: dict[str, str] = {
+    "tier_1_local": "low",
+    "tier_2_balanced": "mid",
+    "tier_3_deep": "high",
+}
+DEFAULT_NEON_MODEL = "gemini-4-neon"
+DEFAULT_HYDROGEN_MODEL = "gemini-4-hydrogen"
+DEFAULT_THINKING_EFFORT = "high"
+ANTIGRAVITY_MODEL_PRESETS: tuple[tuple[str, str], ...] = (
+    ("gemini-4-hydrogen", "Fast & Everyday — Gemini 4 Hydrogen (Default)"),
+    ("gemini-4-neon", "Deep Planning & QA — Gemini 4 Neon"),
+    ("gemini-4-carbon", "Heavyweight / Complex — Gemini 4 Carbon"),
+    ("gemini-4-argon", "Ultra-Light — Gemini 4 Argon"),
+)
+ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+SPRINT_ID_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BOT_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_SKILLS_PER_BOT = 16
+VALID_EMBEDDING_DIMS = frozenset({256, 768, 1536, 3072})
 VALID_MODES = frozenset({"semi", "auto"})
 VALID_TIERS = frozenset({"tier_1_local", "tier_2_balanced", "tier_3_deep"})
 VALID_BACKENDS = frozenset({"local_http", "official_api", "ide"})
@@ -56,9 +106,9 @@ FORBIDDEN_NOTEBOOK_HOST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\.colab\.googleusercontent\.com\b", re.I),
     re.compile(r"kaggle\.com/+(?:kernels|code)\b", re.I),
     re.compile(r"lightning\.ai/+studio\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*ngrok(?:-free)?\.(?:io|app|dev|pro)\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*trycloudflare\.com\b", re.I),
-    re.compile(r"(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*cfargotunnel\.com\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])ngrok(?:-free)?\.(?:io|app|dev|pro)\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])trycloudflare\.com\b", re.I),
+    re.compile(r"(?:^|[^a-z0-9-])cfargotunnel\.com\b", re.I),
 )
 
 FORBIDDEN_OAUTH_SCRAPE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -120,15 +170,137 @@ class ResourceLimits:
 
 
 @dataclass(frozen=True)
+class DecisionIntelligenceConfig:
+    enabled: bool = False
+    model: str = "gemini-decision-1"
+    api_key_env: str = "BCB_GEMINI_API_KEY"
+    timeout_seconds: float = 8.0
+    visual_qa_enabled: bool = False
+
+
+@dataclass(frozen=True)
+class MemoryIntelligenceConfig:
+    enabled: bool = False
+    model: str = "gemini-embedding-2"
+    api_key_env: str = "BCB_GEMINI_API_KEY"
+    dimensions: int = 768
+    index_path: str | None = None
+
+
+@dataclass(frozen=True)
+class IntelligenceConfig:
+    decision: DecisionIntelligenceConfig = field(default_factory=DecisionIntelligenceConfig)
+    memory: MemoryIntelligenceConfig = field(default_factory=MemoryIntelligenceConfig)
+
+
+VALID_HANDOFF_MODES: tuple[str, ...] = ("compact", "balanced", "full_file")
+HANDOFF_ARTIFACT_MAX_BYTES = 524_288
+WATCHDOG_MIN_CHANGED_FILES = 1
+WATCHDOG_MAX_CHANGED_FILES = 500
+WATCHDOG_MIN_DIFF_LOC = 50
+WATCHDOG_MAX_DIFF_LOC = 50000
+HANDOFF_BOUNDS: dict[str, tuple[int, int]] = {
+    "goal_max_chars": (240, 16000),
+    "contract_max_bytes": (1024, 16384),
+    "findings_max_chars": (1500, 48000),
+    "rescue_extra_max_chars": (1500, 32000),
+    "artifact_max_bytes": (8192, 2_097_152),
+}
+
+HANDOFF_PRESETS: dict[str, dict[str, Any]] = {
+    "compact": {
+        "goal_max_chars": 1000,
+        "contract_max_bytes": 2048,
+        "findings_max_chars": 4000,
+        "rescue_findings_max_chars": 3000,
+        "rescue_extra_max_chars": 3500,
+        "write_files": False,
+    },
+    "balanced": {
+        "goal_max_chars": 4000,
+        "contract_max_bytes": 4096,
+        "findings_max_chars": 12000,
+        "rescue_findings_max_chars": 8000,
+        "rescue_extra_max_chars": 8500,
+        "write_files": False,
+    },
+    "full_file": {
+        "goal_max_chars": 16000,
+        "contract_max_bytes": 4096,
+        "findings_max_chars": 12000,
+        "rescue_findings_max_chars": 8000,
+        "rescue_extra_max_chars": 8500,
+        "write_files": True,
+    },
+}
+
+
+@dataclass(frozen=True)
+class HandoffConfig:
+    mode: str = "full_file"
+    goal_max_chars: int | None = None
+    contract_max_bytes: int | None = None
+    findings_max_chars: int | None = None
+    rescue_extra_max_chars: int | None = None
+    artifact_max_bytes: int = HANDOFF_ARTIFACT_MAX_BYTES
+
+
+def _validate_handoff_int(key: str, value: Any, *, allow_none: bool, path: Path | None = None) -> int | None:
+    if value is None and allow_none:
+        return None
+    lo, hi = HANDOFF_BOUNDS[key]
+    if isinstance(value, bool) or not isinstance(value, int) or not (lo <= value <= hi):
+        suffix = " or null" if allow_none else ""
+        raise BotSpecError(
+            f"config.handoff.{key} must be an integer in [{lo}, {hi}]{suffix}.",
+            line=1,
+            path=path,
+        )
+    return value
+
+
+def resolve_handoff_limits(cfg: HandoffConfig | None = None) -> dict[str, Any]:
+    """Resolve effective handoff envelope limits and file-backed mode from `HandoffConfig`."""
+    hc = cfg or HandoffConfig()
+    if not isinstance(hc.mode, str) or hc.mode not in HANDOFF_PRESETS:
+        raise BotSpecError(f"config.handoff.mode must be one of {list(VALID_HANDOFF_MODES)}.", line=1)
+    mode = hc.mode
+    base = dict(HANDOFF_PRESETS[mode])
+    base["mode"] = mode
+    for key in ("goal_max_chars", "contract_max_bytes", "findings_max_chars", "rescue_extra_max_chars"):
+        checked = _validate_handoff_int(key, getattr(hc, key), allow_none=True)
+        if checked is not None:
+            base[key] = checked
+    art_checked = _validate_handoff_int("artifact_max_bytes", hc.artifact_max_bytes, allow_none=False)
+    base["artifact_max_bytes"] = art_checked
+    return base
+
+
+@dataclass(frozen=True)
+class WatchdogConfig:
+    stage_stall_seconds: int = 900
+    max_changed_files_per_submit: int = 50
+    max_diff_loc_per_submit: int = 3000
+    alignment_min_confidence: float = 0.70
+    auto_rescue_enabled: bool = True
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     version: int = 1
     default_mode: str | None = None
+    default_model: str | None = None
+    default_thinking_effort: str | None = None
     worker_overrides: dict[str, str] = field(default_factory=dict)
     test_command: tuple[str, ...] = ("pytest", "-q")
     lint_command: tuple[str, ...] = ()
     min_oracle_score: float = 0.75
     borderline_critique_enabled: bool = False
     github_allow_member: bool = False
+    model_tier_map: dict[str, str] = field(default_factory=dict)
+    intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
+    watchdog: WatchdogConfig = field(default_factory=WatchdogConfig)
+    handoff: HandoffConfig = field(default_factory=HandoffConfig)
 
 
 @dataclass(frozen=True)
@@ -150,6 +322,188 @@ class BotSpec:
     instructions: str
     manifest_sha256: str
     source_path: Path
+    model_name: str | None = None
+    thinking_effort: str | None = None
+    department: str = "build"
+    department_explicit: bool = False
+    ephemeral: bool = False
+    ephemeral_sprint_id: str | None = None
+    skills: tuple[str, ...] = ()
+
+
+def infer_department(name: str, role: str = "custom") -> str:
+    """Deterministically infer a bot's department when omitted in legacy `.bots/*.md` manifests."""
+    clean_name = str(name or "").strip().lower()
+    clean_role = str(role or "custom").strip().lower()
+    tokens = set(clean_name.split("-"))
+    if clean_name in {"project-manager", "planner"} or "manager" in tokens:
+        return "command"
+    if clean_role == "project_researcher" or bool(tokens & {"research", "researcher", "scout"}):
+        return "research"
+    if bool(tokens & {"builder", "designer", "coder", "fixer"}):
+        return "build"
+    if clean_role == "security_hunter" or bool(
+        tokens & {"audit", "auditor", "test", "tester", "qa", "review", "reviewer", "security"}
+    ):
+        return "audit"
+    return "build"
+
+
+def default_model_for_bot(name: str, role: str = "custom") -> str:
+    """Return canonical delegated base model ID: Neon for PM/Planner/Tester, Hydrogen otherwise."""
+    clean_name = str(name or "").strip().lower()
+    if clean_name in NEON_HIGH_BOT_NAMES:
+        return DEFAULT_NEON_MODEL
+    return DEFAULT_HYDROGEN_MODEL
+
+
+def default_thinking_effort_for_bot(name: str, role: str = "custom") -> str:
+    """Return delegated default thinking effort level (`high`)."""
+    _ = name, role
+    return DEFAULT_THINKING_EFFORT
+
+
+def validate_thinking_effort(
+    raw: Any,
+    *,
+    field_name: str = "thinking_effort",
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate normalized 6-level thinking effort (`off..max`)."""
+    if not isinstance(raw, str):
+        raise BotSpecError(
+            f"Field '{field_name}' must be one of {list(THINKING_EFFORT_LEVELS)}.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip().lower()
+    if cleaned not in THINKING_EFFORT_LEVELS:
+        raise BotSpecError(
+            f"Field '{field_name}' must be one of {list(THINKING_EFFORT_LEVELS)} (got {raw!r}).",
+            line=line,
+            path=path,
+        )
+    return cleaned
+
+
+def split_legacy_model_effort(model_name: str | None) -> tuple[str | None, str | None]:
+    """Decompose legacy suffixed Gemini 4 IDs (e.g. `gemini-4-hydrogen-high`) into `(base_model, effort)`."""
+    if not isinstance(model_name, str) or not model_name.strip():
+        return (None, None)
+    cleaned = model_name.strip()
+    lower = cleaned.lower()
+    for base in MODEL_EFFORT_SUPPORT:
+        if lower == base:
+            return (base, None)
+        for effort in THINKING_EFFORT_LEVELS:
+            if lower == f"{base}-{effort}":
+                return (base, effort)
+    return (cleaned, None)
+
+
+def resolve_model_and_effort(
+    model_name: str | None,
+    thinking_effort: str | None = None,
+    *,
+    model_tier: str = "tier_2_balanced",
+) -> tuple[str | None, str, str, int, bool]:
+    """Resolve `(base_model, requested_effort, effective_effort, budget_tokens, clamped)` with model ceiling clamping."""
+    base_model, legacy_effort = split_legacy_model_effort(model_name)
+    if isinstance(thinking_effort, str) and thinking_effort.strip():
+        cand = thinking_effort.strip().lower()
+        requested_effort = cand if cand in THINKING_EFFORT_LEVELS else "mid"
+    elif legacy_effort is not None:
+        requested_effort = legacy_effort
+    else:
+        requested_effort = LEGACY_TIER_TO_EFFORT.get(model_tier, "mid")
+
+    clamped = False
+    effective_effort = requested_effort
+    if base_model in MODEL_EFFORT_SUPPORT:
+        supported = MODEL_EFFORT_SUPPORT[base_model]
+        if requested_effort not in supported:
+            clamped = True
+            req_idx = THINKING_EFFORT_LEVELS.index(requested_effort)
+            allowed_indices = [THINKING_EFFORT_LEVELS.index(lvl) for lvl in supported]
+            eligible = [idx for idx in allowed_indices if idx <= req_idx]
+            best_idx = max(eligible) if eligible else allowed_indices[0]
+            effective_effort = THINKING_EFFORT_LEVELS[best_idx]
+
+    budget_tokens = THINKING_EFFORT_BUDGETS[effective_effort]
+    return (base_model, requested_effort, effective_effort, budget_tokens, clamped)
+
+
+def resolve_effective_bot_config(
+    spec: BotSpec,
+    repo_config: RepoConfig | None = None,
+    *,
+    tier_override: str | None = None,
+) -> dict[str, Any]:
+    """Apply strict precedence (`Bot-Profile > Workspace 1. Defaults > model_tier_map/Role Fallback`) & ceiling clamping."""
+    effective_tier = tier_override if (tier_override in VALID_TIERS) else spec.model_tier
+    mapped_tier_model = (
+        repo_config.model_tier_map.get(effective_tier)
+        if repo_config is not None
+        else None
+    )
+    if spec.model_name:
+        raw_model: str | None = spec.model_name
+        model_source = "bot_profile"
+    elif repo_config is not None and repo_config.default_model:
+        raw_model = repo_config.default_model
+        model_source = "workspace_default"
+    elif mapped_tier_model:
+        raw_model = mapped_tier_model
+        model_source = "model_tier_map"
+    else:
+        raw_model = default_model_for_bot(spec.name, spec.role)
+        model_source = "role_fallback"
+
+    base_model, legacy_model_effort = split_legacy_model_effort(raw_model)
+
+    if spec.thinking_effort is not None:
+        raw_effort: str | None = spec.thinking_effort
+        effort_source = "bot_profile"
+    elif spec.model_name is not None and legacy_model_effort is not None:
+        raw_effort = legacy_model_effort
+        effort_source = "bot_profile"
+    elif repo_config is not None and repo_config.default_thinking_effort is not None:
+        raw_effort = repo_config.default_thinking_effort
+        effort_source = "workspace_default"
+    elif repo_config is not None and repo_config.default_model is not None and legacy_model_effort is not None and model_source == "workspace_default":
+        raw_effort = legacy_model_effort
+        effort_source = "workspace_default"
+    elif model_source == "model_tier_map" and legacy_model_effort is not None:
+        raw_effort = legacy_model_effort
+        effort_source = "model_tier_map"
+    elif model_source == "model_tier_map":
+        raw_effort = LEGACY_TIER_TO_EFFORT.get(effective_tier, "mid")
+        effort_source = "model_tier_map"
+    elif model_source == "role_fallback" and tier_override not in VALID_TIERS:
+        raw_effort = default_thinking_effort_for_bot(spec.name, spec.role)
+        effort_source = "role_fallback"
+    else:
+        raw_effort = LEGACY_TIER_TO_EFFORT.get(effective_tier, "mid")
+        effort_source = "role_fallback"
+
+    resolved_base, req_eff, eff_eff, budget_tokens, clamped = resolve_model_and_effort(
+        base_model,
+        raw_effort,
+        model_tier=effective_tier,
+    )
+    resolved_mode, mode_source = resolve_mode(spec.name, spec.mode, repo_config=repo_config)
+    return {
+        "model_name": resolved_base,
+        "model_source": model_source,
+        "requested_effort": req_eff,
+        "effective_effort": eff_eff,
+        "effort_source": effort_source,
+        "thinking_budget_tokens": budget_tokens,
+        "clamped": clamped,
+        "mode": resolved_mode,
+        "mode_source": mode_source,
+    }
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -208,12 +562,51 @@ def _is_strict_loopback_host(hostname: str) -> bool:
         return False
 
 
+_NON_CANONICAL_IPV4_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.I)
+_FORBIDDEN_ORACLE_SHELLS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh"}
+)
+
+
+def is_forbidden_oracle_shell(executable: str) -> bool:
+    """Return True if `executable` resolves to a forbidden Unix or Windows shell wrapper."""
+    base = Path(executable.replace("\\", "/")).name.lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return base in _FORBIDDEN_ORACLE_SHELLS
+MAX_REPO_CONFIG_BYTES = 256 * 1024
+
+
+def _normalize_idna_hostname(hostname: str) -> str:
+    raw = unquote(hostname).strip().strip("[]").rstrip(".")
+    if not raw:
+        return ""
+    try:
+        ipaddress.ip_address(raw)
+        return raw.lower()
+    except ValueError:
+        pass
+    try:
+        return raw.encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError:
+        return raw.rstrip(".").lower()
+
+
 def _is_non_public_ip_literal(hostname: str) -> bool:
-    host = hostname.strip().lower().strip("[]").rstrip(".")
+    host = _normalize_idna_hostname(hostname)
     if not host:
         return True
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
+    parts = host.split(".")
+    if 1 <= len(parts) <= 4 and all(_NON_CANONICAL_IPV4_LABEL_RE.match(p) for p in parts):
+        # Reject integer/hex/octal/shortened IPv4 literals (e.g. 2130706433, 0x7f000001, 127.1, 0177.0.0.1)
+        if len(parts) != 4 or any(
+            p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts
+        ):
+            return True
     try:
         return is_non_public_ip(host)
     except ValueError:
@@ -232,7 +625,16 @@ def _check_tos_and_oauth(
     line: int | None = None,
     path: str | Path | None = None,
 ) -> None:
-    for variant in _decode_variants(text):
+    variants = list(_decode_variants(text))
+    norm_variants: list[str] = []
+    for var in variants:
+        norm_variants.append(var)
+        # Collapse /./ and /../ segments to prevent dot-segment bypasses on host/path rules
+        if "/" in var:
+            collapsed = re.sub(r"/+", "/", posixpath.normpath(var))
+            if collapsed not in norm_variants:
+                norm_variants.append(collapsed)
+    for variant in norm_variants:
         for pattern in FORBIDDEN_NOTEBOOK_HOST_PATTERNS:
             if pattern.search(variant):
                 raise BotSpecError(
@@ -315,8 +717,20 @@ def validate_backend_config(
                 path=path,
             )
         if parsed.hostname:
-            norm_path = re.sub(r"/+", "/", unquote(parsed.path or ""))
-            _check_tos_and_oauth(f"{unquote(parsed.hostname)}{norm_path}", line=line, path=path)
+            raw_host = unquote(parsed.hostname)
+            try:
+                norm_host = raw_host.encode("idna").decode("ascii").rstrip(".").lower()
+            except UnicodeError as exc:
+                raise BotSpecError(
+                    f"llm_endpoint '{endpoint}' contains an invalid hostname: {exc}",
+                    line=line,
+                    path=path,
+                ) from exc
+            dec_path = unquote(unquote(parsed.path or "/"))
+            norm_path = re.sub(r"/+", "/", posixpath.normpath(dec_path if dec_path.startswith("/") else f"/{dec_path}"))
+            _check_tos_and_oauth(f"{norm_host}{norm_path}", line=line, path=path)
+            if parsed.query or parsed.params:
+                _check_tos_and_oauth(f"{norm_host}{norm_path}?{unquote(parsed.params)};{unquote(parsed.query)}", line=line, path=path)
 
         if llm_backend == "local_http":
             if parsed.scheme != "http" or not parsed.hostname or not _is_strict_loopback_host(parsed.hostname):
@@ -341,9 +755,37 @@ def validate_backend_config(
             )
 
 
-def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = None) -> RepoConfig:
+def _validate_oracle_command(cmd: Any, field_name: str, p: Path, *, allow_empty: bool) -> list[str]:
+    if not isinstance(cmd, list) or (not allow_empty and not cmd) or not all(isinstance(x, str) and x for x in cmd):
+        req = "a list" if allow_empty else "a non-empty list"
+        raise BotSpecError(f"config.oracle.{field_name} must be {req} of strings.", line=1, path=p)
+    for tok in cmd:
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in tok):
+            raise BotSpecError(
+                f"config.oracle.{field_name} must not contain control characters or newlines.",
+                line=1,
+                path=p,
+            )
+    if cmd:
+        if is_forbidden_oracle_shell(cmd[0]):
+            raise BotSpecError(
+                f"config.oracle.{field_name} must not invoke shell wrapper '{cmd[0]}'.",
+                line=1,
+                path=p,
+            )
+    return list(cmd)
+
+
+def load_repo_config(
+    config_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    index_repo_root: str | Path | None = None,
+) -> RepoConfig:
     """Load optional `.bcb/config.yaml` repository configuration."""
     p = Path(config_path)
+    if p.is_symlink() or p.parent.is_symlink():
+        raise BotSpecError(f"Repo config path '{p}' (or parent dir) must not be a symlink.", line=1, path=p)
     if repo_root is not None:
         root_real = Path(os.path.realpath(repo_root))
         p_real = Path(os.path.realpath(p))
@@ -353,7 +795,26 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
             raise BotSpecError(f"Repo config path '{p}' escapes '{root_real}'.", line=1, path=p) from exc
     if not p.exists():
         return RepoConfig()
-    raw = normalize_line_breaks(p.read_text(encoding="utf-8"))
+    if not p.is_file():
+        raise BotSpecError(f"Repo config path '{p}' must be a regular file.", line=1, path=p)
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise BotSpecError(f"Unable to read repo config '{p}': {exc}", line=1, path=p) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BotSpecError(f"Repo config path '{p}' must be a regular file.", line=1, path=p)
+        if st.st_size > MAX_REPO_CONFIG_BYTES:
+            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
+        raw_bytes = os.read(fd, MAX_REPO_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_REPO_CONFIG_BYTES:
+            raise BotSpecError(f"Repo config '{p}' exceeds {MAX_REPO_CONFIG_BYTES} bytes.", line=1, path=p)
+        raw = normalize_line_breaks(raw_bytes.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise BotSpecError(f"Unable to read repo config '{p}': {exc}", line=1, path=p) from exc
+    finally:
+        os.close(fd)
     try:
         loaded = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
@@ -367,6 +828,32 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
     default_mode = data.get("default_mode")
     if default_mode is not None and (not isinstance(default_mode, str) or default_mode not in VALID_MODES):
         raise BotSpecError(f"config.default_mode must be 'semi' or 'auto' (got {default_mode!r}).", line=1, path=p)
+
+    raw_default_model = data.get("default_model")
+    default_model: str | None = None
+    if raw_default_model is not None:
+        if isinstance(raw_default_model, str) and not raw_default_model.strip():
+            default_model = None
+        else:
+            default_model = validate_model_id(
+                raw_default_model,
+                field_name="config.default_model",
+                line=1,
+                path=p,
+            )
+
+    raw_default_effort = data.get("default_thinking_effort")
+    default_thinking_effort: str | None = None
+    if raw_default_effort is not None:
+        if isinstance(raw_default_effort, str) and not raw_default_effort.strip():
+            default_thinking_effort = None
+        else:
+            default_thinking_effort = validate_thinking_effort(
+                raw_default_effort,
+                field_name="config.default_thinking_effort",
+                line=1,
+                path=p,
+            )
 
     raw_overrides = data.get("worker_overrides")
     if raw_overrides is None:
@@ -384,12 +871,12 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
         oracle_cfg = {}
     if not isinstance(oracle_cfg, dict):
         raise BotSpecError("config.oracle must be a mapping.", line=1, path=p)
-    test_cmd = oracle_cfg.get("test_command", ["pytest", "-q"])
-    lint_cmd = oracle_cfg.get("lint_command", [])
-    if not isinstance(test_cmd, list) or not test_cmd or not all(isinstance(x, str) and x for x in test_cmd):
-        raise BotSpecError("config.oracle.test_command must be a non-empty list of strings.", line=1, path=p)
-    if not isinstance(lint_cmd, list) or not all(isinstance(x, str) and x for x in lint_cmd):
-        raise BotSpecError("config.oracle.lint_command must be a list of strings.", line=1, path=p)
+    test_cmd = _validate_oracle_command(
+        oracle_cfg.get("test_command", ["pytest", "-q"]), "test_command", p, allow_empty=False
+    )
+    lint_cmd = _validate_oracle_command(
+        oracle_cfg.get("lint_command", []), "lint_command", p, allow_empty=True
+    )
 
     judge_cfg = data.get("judge")
     if judge_cfg is None:
@@ -407,16 +894,486 @@ def load_repo_config(config_path: str | Path, *, repo_root: str | Path | None = 
     if type(raw_allow_member) is not bool:
         raise BotSpecError("config.github_allow_member must be a boolean.", line=1, path=p)
 
+    raw_tier_map = data.get("model_tier_map")
+    tier_map: dict[str, str] = {}
+    if raw_tier_map is not None:
+        if not isinstance(raw_tier_map, dict):
+            raise BotSpecError("config.model_tier_map must be a mapping.", line=1, path=p)
+        for k, v in raw_tier_map.items():
+            if not isinstance(k, str) or k not in VALID_TIERS:
+                raise BotSpecError(
+                    f"config.model_tier_map key {k!r} must be one of {sorted(VALID_TIERS)}.",
+                    line=1,
+                    path=p,
+                )
+            if v is None:
+                continue
+            tier_map[k] = validate_model_id(
+                v,
+                field_name=f"config.model_tier_map.{k}",
+                line=1,
+                path=p,
+            )
+
+    raw_intel = data.get("intelligence")
+    decision_cfg = DecisionIntelligenceConfig()
+    memory_cfg = MemoryIntelligenceConfig()
+    if raw_intel is not None:
+        if not isinstance(raw_intel, dict):
+            raise BotSpecError("config.intelligence must be a mapping.", line=1, path=p)
+        raw_dec = raw_intel.get("decision")
+        if raw_dec is not None:
+            if not isinstance(raw_dec, dict):
+                raise BotSpecError("config.intelligence.decision must be a mapping.", line=1, path=p)
+            d_enabled = raw_dec.get("enabled", False)
+            if type(d_enabled) is not bool:
+                raise BotSpecError("config.intelligence.decision.enabled must be a boolean.", line=1, path=p)
+            d_model = validate_model_id(
+                raw_dec.get("model", "gemini-decision-1"),
+                field_name="config.intelligence.decision.model",
+                line=1,
+                path=p,
+            )
+            d_env = raw_dec.get("api_key_env", "BCB_GEMINI_API_KEY")
+            if not isinstance(d_env, str) or not ENV_VAR_NAME_RE.match(d_env.strip()):
+                raise BotSpecError(
+                    "config.intelligence.decision.api_key_env must be an uppercase env-var name (never a raw key).",
+                    line=1,
+                    path=p,
+                )
+            d_timeout = raw_dec.get("timeout_seconds", 8.0)
+            if isinstance(d_timeout, bool) or not isinstance(d_timeout, (int, float)) or not (2.0 <= float(d_timeout) <= 20.0):
+                raise BotSpecError("config.intelligence.decision.timeout_seconds must be in [2.0, 20.0].", line=1, path=p)
+            d_visual = raw_dec.get("visual_qa_enabled", False)
+            if type(d_visual) is not bool:
+                raise BotSpecError("config.intelligence.decision.visual_qa_enabled must be a boolean.", line=1, path=p)
+            decision_cfg = DecisionIntelligenceConfig(
+                enabled=d_enabled,
+                model=d_model,
+                api_key_env=d_env.strip(),
+                timeout_seconds=float(d_timeout),
+                visual_qa_enabled=d_visual,
+            )
+
+        raw_mem = raw_intel.get("memory")
+        if raw_mem is not None:
+            if not isinstance(raw_mem, dict):
+                raise BotSpecError("config.intelligence.memory must be a mapping.", line=1, path=p)
+            m_enabled = raw_mem.get("enabled", False)
+            if type(m_enabled) is not bool:
+                raise BotSpecError("config.intelligence.memory.enabled must be a boolean.", line=1, path=p)
+            m_model = validate_model_id(
+                raw_mem.get("model", "gemini-embedding-2"),
+                field_name="config.intelligence.memory.model",
+                line=1,
+                path=p,
+            )
+            m_env = raw_mem.get("api_key_env", "BCB_GEMINI_API_KEY")
+            if not isinstance(m_env, str) or not ENV_VAR_NAME_RE.match(m_env.strip()):
+                raise BotSpecError(
+                    "config.intelligence.memory.api_key_env must be an uppercase env-var name (never a raw key).",
+                    line=1,
+                    path=p,
+                )
+            m_dims = raw_mem.get("dimensions", 768)
+            if isinstance(m_dims, bool) or not isinstance(m_dims, int) or m_dims not in VALID_EMBEDDING_DIMS:
+                raise BotSpecError(
+                    f"config.intelligence.memory.dimensions must be one of {sorted(VALID_EMBEDDING_DIMS)}.",
+                    line=1,
+                    path=p,
+                )
+            m_index_raw = raw_mem.get("index_path")
+            m_index: str | None = None
+            if m_index_raw is not None:
+                if not isinstance(m_index_raw, str) or not m_index_raw.strip() or any(
+                    ord(ch) < 32 or ch in "\x7f\u2028\u2029" for ch in m_index_raw
+                ):
+                    raise BotSpecError("config.intelligence.memory.index_path must be a clean path string.", line=1, path=p)
+                raw_clean = m_index_raw.strip()
+                if ".." in Path(raw_clean).parts:
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must not contain '..' path traversal.",
+                        line=1,
+                        path=p,
+                    )
+                idx_root = index_repo_root if index_repo_root is not None else repo_root
+                cand_p = Path(raw_clean).expanduser()
+                if cand_p.suffix.lower() not in (".sqlite", ".db"):
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must use a '.sqlite' or '.db' file extension.",
+                        line=1,
+                        path=p,
+                    )
+                if cand_p.is_symlink():
+                    raise BotSpecError(
+                        "config.intelligence.memory.index_path must not be a symlink.",
+                        line=1,
+                        path=p,
+                    )
+                if not cand_p.is_absolute():
+                    if idx_root is None:
+                        raise BotSpecError(
+                            "Relative config.intelligence.memory.index_path requires repo_root containment.",
+                            line=1,
+                            path=p,
+                        )
+                    allowed_base = (Path(idx_root).resolve() / ".bcb").resolve()
+                    cand_resolved = (Path(idx_root).resolve() / cand_p).resolve()
+                    if cand_resolved == allowed_base or allowed_base not in cand_resolved.parents:
+                        raise BotSpecError(
+                            "Relative config.intelligence.memory.index_path must be a file strictly inside '.bcb/'.",
+                            line=1,
+                            path=p,
+                        )
+                    m_index = str(cand_resolved)
+                else:
+                    # Strictly confine absolute config index_path to <repo>/.bcb/ or ~/.config/better-call-bot/
+                    cand_abs = Path(os.path.abspath(cand_p))
+                    cur = cand_abs
+                    while cur.parent != cur:
+                        if cur.is_symlink() and not (str(cur) in {"/tmp", "/var", "/etc", "/home"}):
+                            raise BotSpecError(
+                                "config.intelligence.memory.index_path must not traverse symlinks.",
+                                line=1,
+                                path=p,
+                            )
+                        cur = cur.parent
+                    cand_resolved = cand_p.resolve()
+                    allowed_bases = [(Path.home() / ".config" / "better-call-bot").resolve()]
+                    if idx_root is not None:
+                        allowed_bases.append((Path(idx_root).resolve() / ".bcb").resolve())
+                    if not any(
+                        cand_resolved != base and base in cand_resolved.parents for base in allowed_bases
+                    ):
+                        raise BotSpecError(
+                            "Absolute config.intelligence.memory.index_path must be a file inside ~/.config/better-call-bot/ or .bcb/.",
+                            line=1,
+                            path=p,
+                        )
+                    m_index = str(cand_resolved)
+            memory_cfg = MemoryIntelligenceConfig(
+                enabled=m_enabled,
+                model=m_model,
+                api_key_env=m_env.strip(),
+                dimensions=m_dims,
+                index_path=m_index,
+            )
+
+    raw_watchdog = data.get("watchdog")
+    watchdog_cfg = WatchdogConfig()
+    if raw_watchdog is not None:
+        if not isinstance(raw_watchdog, dict):
+            raise BotSpecError("config.watchdog must be a mapping.", line=1, path=p)
+        allowed_w_keys = {
+            "stage_stall_seconds",
+            "max_changed_files_per_submit",
+            "max_diff_loc_per_submit",
+            "alignment_min_confidence",
+            "auto_rescue_enabled",
+        }
+        extra_w = sorted(set(raw_watchdog.keys()) - allowed_w_keys)
+        if extra_w:
+            raise BotSpecError(f"Unknown keys under config.watchdog: {', '.join(extra_w)}.", line=1, path=p)
+        w_stall = raw_watchdog.get("stage_stall_seconds", 900)
+        if isinstance(w_stall, bool) or not isinstance(w_stall, int) or not (60 <= w_stall <= 86400):
+            raise BotSpecError("config.watchdog.stage_stall_seconds must be an integer in [60, 86400].", line=1, path=p)
+        w_max_files = raw_watchdog.get("max_changed_files_per_submit", 50)
+        if (
+            isinstance(w_max_files, bool)
+            or not isinstance(w_max_files, int)
+            or not (WATCHDOG_MIN_CHANGED_FILES <= w_max_files <= WATCHDOG_MAX_CHANGED_FILES)
+        ):
+            raise BotSpecError(
+                f"config.watchdog.max_changed_files_per_submit must be an integer in [{WATCHDOG_MIN_CHANGED_FILES}, {WATCHDOG_MAX_CHANGED_FILES}].",
+                line=1,
+                path=p,
+            )
+        w_max_loc = raw_watchdog.get("max_diff_loc_per_submit", 3000)
+        if (
+            isinstance(w_max_loc, bool)
+            or not isinstance(w_max_loc, int)
+            or not (WATCHDOG_MIN_DIFF_LOC <= w_max_loc <= WATCHDOG_MAX_DIFF_LOC)
+        ):
+            raise BotSpecError(
+                f"config.watchdog.max_diff_loc_per_submit must be an integer in [{WATCHDOG_MIN_DIFF_LOC}, {WATCHDOG_MAX_DIFF_LOC}].",
+                line=1,
+                path=p,
+            )
+        w_align_conf = raw_watchdog.get("alignment_min_confidence", 0.70)
+        if (
+            isinstance(w_align_conf, bool)
+            or not isinstance(w_align_conf, (int, float))
+            or not math.isfinite(float(w_align_conf))
+            or not (0.50 <= float(w_align_conf) <= 0.99)
+        ):
+            raise BotSpecError(
+                "config.watchdog.alignment_min_confidence must be a finite number in [0.50, 0.99].",
+                line=1,
+                path=p,
+            )
+        w_auto_rescue = raw_watchdog.get("auto_rescue_enabled", True)
+        if type(w_auto_rescue) is not bool:
+            raise BotSpecError("config.watchdog.auto_rescue_enabled must be a boolean.", line=1, path=p)
+        watchdog_cfg = WatchdogConfig(
+            stage_stall_seconds=w_stall,
+            max_changed_files_per_submit=w_max_files,
+            max_diff_loc_per_submit=w_max_loc,
+            alignment_min_confidence=float(w_align_conf),
+            auto_rescue_enabled=w_auto_rescue,
+        )
+
+    raw_handoff = data.get("handoff")
+    handoff_cfg = HandoffConfig()
+    if raw_handoff is not None:
+        if not isinstance(raw_handoff, dict):
+            raise BotSpecError("config.handoff must be a mapping.", line=1, path=p)
+        allowed_h_keys = {
+            "mode",
+            "goal_max_chars",
+            "contract_max_bytes",
+            "findings_max_chars",
+            "rescue_extra_max_chars",
+            "artifact_max_bytes",
+        }
+        extra_h = sorted(set(raw_handoff.keys()) - allowed_h_keys)
+        if extra_h:
+            raise BotSpecError(f"Unknown keys under config.handoff: {', '.join(extra_h)}.", line=1, path=p)
+        h_mode_raw = raw_handoff.get("mode", "full_file")
+        if not isinstance(h_mode_raw, str) or h_mode_raw.strip().lower() not in VALID_HANDOFF_MODES:
+            raise BotSpecError(
+                f"config.handoff.mode must be one of {list(VALID_HANDOFF_MODES)}.",
+                line=1,
+                path=p,
+            )
+        h_mode = h_mode_raw.strip().lower()
+
+        def _opt_bound_int(key: str, lo: int, hi: int) -> int | None:
+            v = raw_handoff.get(key)
+            if v is None:
+                return None
+            if isinstance(v, bool) or not isinstance(v, int) or not (lo <= v <= hi):
+                raise BotSpecError(
+                    f"config.handoff.{key} must be an integer in [{lo}, {hi}] or null.",
+                    line=1,
+                    path=p,
+                )
+            return v
+
+        h_art_raw = raw_handoff.get("artifact_max_bytes", HANDOFF_ARTIFACT_MAX_BYTES)
+        if isinstance(h_art_raw, bool) or not isinstance(h_art_raw, int) or not (8192 <= h_art_raw <= 2_097_152):
+            raise BotSpecError(
+                "config.handoff.artifact_max_bytes must be an integer in [8192, 2097152].",
+                line=1,
+                path=p,
+            )
+        handoff_cfg = HandoffConfig(
+            mode=h_mode,
+            goal_max_chars=_opt_bound_int("goal_max_chars", 240, 16000),
+            contract_max_bytes=_opt_bound_int("contract_max_bytes", 1024, 16384),
+            findings_max_chars=_opt_bound_int("findings_max_chars", 1500, 48000),
+            rescue_extra_max_chars=_opt_bound_int("rescue_extra_max_chars", 1500, 32000),
+            artifact_max_bytes=h_art_raw,
+        )
+
     return RepoConfig(
         version=version,
         default_mode=default_mode,
+        default_model=default_model,
+        default_thinking_effort=default_thinking_effort,
         worker_overrides=overrides,
         test_command=tuple(test_cmd),
         lint_command=tuple(lint_cmd),
         min_oracle_score=float(min_score),
         borderline_critique_enabled=critique,
         github_allow_member=raw_allow_member,
+        model_tier_map=tier_map,
+        intelligence=IntelligenceConfig(decision=decision_cfg, memory=memory_cfg),
+        watchdog=watchdog_cfg,
+        handoff=handoff_cfg,
     )
+
+
+def validate_model_id(
+    raw: Any,
+    *,
+    field_name: str = "model_name",
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate a concrete LLM model identifier without allowing secrets, URLs, or whitespace."""
+    if not isinstance(raw, str):
+        raise BotSpecError(f"Field '{field_name}' must be a string.", line=line, path=path)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in raw):
+        raise BotSpecError(
+            f"Field '{field_name}' must not contain control or newline characters.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_MODEL_ID_LEN:
+        raise BotSpecError(
+            f"Field '{field_name}' must be 1..{MAX_MODEL_ID_LEN} characters.",
+            line=line,
+            path=path,
+        )
+    if any(ch.isspace() for ch in cleaned) or ".." in cleaned or "://" in cleaned:
+        raise BotSpecError(
+            f"Field '{field_name}' contains forbidden whitespace, '..', or URL scheme.",
+            line=line,
+            path=path,
+        )
+    if not MODEL_ID_RE.match(cleaned):
+        raise BotSpecError(
+            f"Field '{field_name}' has invalid characters (expected ^[A-Za-z0-9][A-Za-z0-9._:/@-]{{0,127}}$).",
+            line=line,
+            path=path,
+        )
+    try:
+        check_no_secrets(cleaned, field_name=field_name)
+    except LintError as exc:
+        raise BotSpecError(str(exc), line=line, path=path) from exc
+    _check_tos_and_oauth(cleaned, line=line, path=path)
+    return cleaned
+
+
+def resolve_model_id(
+    spec: BotSpec,
+    repo_config: RepoConfig | None = None,
+    *,
+    tier_override: str | None = None,
+) -> str:
+    """Resolve base HTTP model ID: `spec.model_name` -> `repo_config.default_model` -> `model_tier_map` -> `tier`."""
+    effective_tier = tier_override if (tier_override in VALID_TIERS) else spec.model_tier
+    if spec.model_name:
+        base, _ = split_legacy_model_effort(spec.model_name)
+        return base
+    if repo_config is not None:
+        if repo_config.default_model:
+            base, _ = split_legacy_model_effort(repo_config.default_model)
+            return base
+        mapped = repo_config.model_tier_map.get(effective_tier)
+        if mapped:
+            base, _ = split_legacy_model_effort(mapped)
+            return base
+    return effective_tier
+
+
+def validate_watch_glob(
+    raw: Any,
+    *,
+    line: int | None = 1,
+    path: Path | None = None,
+) -> str:
+    """Validate a repo-relative `trigger.watch_globs` pattern."""
+    if not isinstance(raw, str):
+        raise BotSpecError("trigger.watch_globs entries must be strings.", line=line, path=path)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029" for ch in raw):
+        raise BotSpecError(
+            "trigger.watch_globs entries must not contain control characters.",
+            line=line,
+            path=path,
+        )
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_WATCH_GLOB_LEN:
+        raise BotSpecError(
+            f"trigger.watch_globs entries must be 1..{MAX_WATCH_GLOB_LEN} characters.",
+            line=line,
+            path=path,
+        )
+    if "\\" in cleaned or cleaned.startswith("/"):
+        raise BotSpecError(
+            f"trigger.watch_globs pattern '{cleaned}' must be repo-relative POSIX (no leading '/' or '\\').",
+            line=line,
+            path=path,
+        )
+    parts = [p for p in cleaned.split("/") if p]
+    if ".." in parts or "." in parts:
+        raise BotSpecError(
+            f"trigger.watch_globs pattern '{cleaned}' must not contain '.' or '..' segments.",
+            line=line,
+            path=path,
+        )
+    return cleaned
+
+
+def _glob_segment_match(seg: str, pat: str) -> bool:
+    """Linear-time two-pointer glob match for a single POSIX path segment (`*` and `?`)."""
+    si = pi = 0
+    star_pi = -1
+    star_si = 0
+    slen, plen = len(seg), len(pat)
+    while si < slen:
+        if pi < plen and (pat[pi] == "?" or pat[pi] == seg[si]):
+            si += 1
+            pi += 1
+        elif pi < plen and pat[pi] == "*":
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+        else:
+            return False
+    while pi < plen and pat[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+def match_watch_glob(rel_path: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a `watch_globs` pattern with `**` support."""
+    if not isinstance(rel_path, str) or not isinstance(pattern, str):
+        return False
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    pat = pattern.strip()
+    if not norm or not pat or ".." in norm.split("/"):
+        return False
+    if pat.endswith("/"):
+        pat = pat + "**"
+    while pat.startswith("./"):
+        pat = pat[2:]
+    p_parts = [p for p in norm.split("/") if p]
+    g_parts = [g for g in pat.split("/") if g]
+    if not p_parts or not g_parts:
+        return False
+
+    m, n = len(p_parts), len(g_parts)
+    dp = [[False] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = True
+    for j in range(1, n + 1):
+        if g_parts[j - 1] == "**":
+            dp[0][j] = dp[0][j - 1]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            g_seg = g_parts[j - 1]
+            if g_seg == "**":
+                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]
+            elif dp[i - 1][j - 1] and _glob_segment_match(p_parts[i - 1], g_seg):
+                dp[i][j] = True
+    return dp[m][n]
+
+
+def match_watch_globs(rel_paths: Sequence[str], patterns: Sequence[str]) -> list[str]:
+    """Return sorted unique normalized paths from `rel_paths` matching any pattern in `patterns`."""
+    if not patterns:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw in rel_paths:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.replace("\\", "/").strip().lstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in seen:
+            continue
+        if any(match_watch_glob(norm, pat) for pat in patterns):
+            seen.add(norm)
+            matched.append(norm)
+    return sorted(matched)
 
 
 def resolve_mode(
@@ -513,7 +1470,7 @@ def _require_number(val: Any, name: str, line: int | None, path: Path) -> float:
 
 
 def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
-    """Load and validate `<bots_dir>/<name>.md` with `realpath` containment and ToS checks."""
+    """Load and validate `<bots_dir>/<name>.md` with symlink/containment, size, and ToS checks."""
     bots_root = Path(os.path.realpath(bots_dir))
     raw_path = Path(path)
     resolved_path = Path(os.path.realpath(raw_path))
@@ -525,18 +1482,55 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
             line=1,
             path=raw_path,
         ) from exc
+    if raw_path.is_symlink():
+        raise BotSpecError(f"Bot spec path '{raw_path}' must not be a symlink.", line=1, path=raw_path)
     if not rel.parts or rel.name == "":
         raise BotSpecError("Bot spec path cannot be the bots directory itself.", line=1, path=raw_path)
-    if not resolved_path.is_file():
-        raise BotSpecError(f"Bot spec file not found: {resolved_path}", line=1, path=raw_path)
+    try:
+        st = os.lstat(resolved_path)
+    except OSError as exc:
+        raise BotSpecError(f"Bot spec file not found: {resolved_path}", line=1, path=raw_path) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise BotSpecError(f"Bot spec path '{raw_path}' must be a regular file.", line=1, path=raw_path)
+    if st.st_size > MAX_NOTE_BYTES:
+        raise BotSpecError(
+            f"Bot spec exceeds max byte limit ({st.st_size} > {MAX_NOTE_BYTES} bytes).",
+            line=1,
+            path=raw_path,
+        )
 
-    raw_text = resolved_path.read_text(encoding="utf-8")
+    try:
+        fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise BotSpecError(f"Bot spec file not readable: {resolved_path}", line=1, path=resolved_path) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise BotSpecError(f"Bot spec path '{raw_path}' must be a regular file.", line=1, path=raw_path)
+        if fst.st_size > MAX_NOTE_BYTES:
+            raise BotSpecError(
+                f"Bot spec exceeds max byte limit ({fst.st_size} > {MAX_NOTE_BYTES} bytes).",
+                line=1,
+                path=raw_path,
+            )
+        raw_bytes = os.read(fd, MAX_NOTE_BYTES + 1)
+        if len(raw_bytes) > MAX_NOTE_BYTES:
+            raise BotSpecError(
+                f"Bot spec exceeds max byte limit (> {MAX_NOTE_BYTES} bytes).",
+                line=1,
+                path=raw_path,
+            )
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BotSpecError(f"Bot spec file is not valid UTF-8: {resolved_path}", line=1, path=resolved_path) from exc
+    finally:
+        os.close(fd)
     normalized = normalize_line_breaks(raw_text)
     manifest_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
     _check_tos_and_oauth(normalized, line=1, path=resolved_path)
     try:
-        validate_markdown_note(normalized, check_banned_prose=True, field_name="bot spec")
+        validate_markdown_note(normalized, check_banned_prose=False, field_name="bot spec")
     except LintError as exc:
         raise BotSpecError(str(exc), line=1, path=resolved_path) from exc
 
@@ -557,6 +1551,57 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
     def line_of(key: str, default: int = fm_start_line) -> int:
         return key_lines.get(key, default)
 
+    raw_model_name = data.get("model_name")
+    model_name: str | None = None
+    if raw_model_name is not None:
+        model_name = validate_model_id(
+            raw_model_name,
+            field_name="model_name",
+            line=line_of("model_name"),
+            path=resolved_path,
+        )
+
+    # Check banned vendor/model prose everywhere EXCEPT the structured `model_name` frontmatter value.
+    try:
+        if model_name is None:
+            check_no_banned_prose(normalized, field_name="bot spec")
+        else:
+            masked_fm = fm_text
+            try:
+                root_node = yaml.compose(fm_text)
+                if isinstance(root_node, yaml.MappingNode):
+                    spans: list[tuple[int, int]] = []
+                    for k_node, v_node in root_node.value:
+                        if getattr(k_node, "value", None) == "model_name":
+                            s_idx = getattr(getattr(v_node, "start_mark", None), "index", None)
+                            e_idx = getattr(getattr(v_node, "end_mark", None), "index", None)
+                            if isinstance(s_idx, int) and isinstance(e_idx, int) and 0 <= s_idx <= e_idx <= len(fm_text):
+                                spans.append((s_idx, e_idx))
+                    for s_idx, e_idx in sorted(spans, reverse=True):
+                        span_text = masked_fm[s_idx:e_idx]
+                        first_nl = span_text.find("\n")
+                        if first_nl != -1:
+                            head_line = span_text[:first_nl]
+                            hash_pos = head_line.find("#")
+                            comment_tail = head_line[hash_pos:] if hash_pos != -1 else ""
+                            trailing_nl = "\n" if span_text.endswith("\n") else ""
+                            replacement = f" model_id {comment_tail}\n{trailing_nl}" if comment_tail else f" model_id{trailing_nl}"
+                        else:
+                            replacement = " model_id"
+                        masked_fm = f"{masked_fm[:s_idx]}{replacement}{masked_fm[e_idx:]}"
+            except yaml.YAMLError:
+                pass
+            check_no_banned_prose(f"{masked_fm}\n{body}", field_name="bot spec")
+            for k, v in data.items():
+                if k == "model_name":
+                    continue
+                if isinstance(v, str):
+                    check_no_banned_prose(v, field_name=f"bot spec ({k})")
+                elif isinstance(v, (list, dict)):
+                    check_no_banned_prose(yaml.safe_dump(v, sort_keys=False), field_name=f"bot spec ({k})")
+    except LintError as exc:
+        raise BotSpecError(str(exc), line=1, path=resolved_path) from exc
+
     name = data.get("name")
     if not isinstance(name, str) or not BOT_NAME_RE.match(name):
         raise BotSpecError(
@@ -572,6 +1617,18 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
             line=line_of("role"),
             path=resolved_path,
         )
+
+    raw_department = data.get("department")
+    explicit_department: str | None = None
+    if raw_department is not None:
+        if not isinstance(raw_department, str) or raw_department.strip().lower() not in VALID_DEPARTMENT_SET:
+            raise BotSpecError(
+                f"Field 'department' must be one of {list(VALID_DEPARTMENTS)}.",
+                line=line_of("department"),
+                path=resolved_path,
+            )
+        explicit_department = raw_department.strip().lower()
+    department = explicit_department or infer_department(name, role)
 
     mode = data.get("mode")
     if not isinstance(mode, str) or mode not in VALID_MODES:
@@ -614,6 +1671,82 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         line=line_of("llm_endpoint", line_of("llm_backend")),
     )
 
+    raw_thinking_effort = data.get("thinking_effort")
+    thinking_effort: str | None = None
+    if raw_thinking_effort is not None and not (
+        isinstance(raw_thinking_effort, str) and not raw_thinking_effort.strip()
+    ):
+        thinking_effort = validate_thinking_effort(
+            raw_thinking_effort,
+            field_name="thinking_effort",
+            line=line_of("thinking_effort"),
+            path=resolved_path,
+        )
+
+    raw_ephemeral = data.get("ephemeral", False)
+    if type(raw_ephemeral) is not bool:
+        raise BotSpecError(
+            "Field 'ephemeral' must be a boolean.",
+            line=line_of("ephemeral"),
+            path=resolved_path,
+        )
+    ephemeral = raw_ephemeral
+
+    raw_sprint_id = data.get("ephemeral_sprint_id")
+    ephemeral_sprint_id: str | None = None
+    if raw_sprint_id is not None:
+        if not isinstance(raw_sprint_id, str) or not raw_sprint_id.strip():
+            raise BotSpecError(
+                "Field 'ephemeral_sprint_id' must be a non-empty sprint ID string when provided.",
+                line=line_of("ephemeral_sprint_id"),
+                path=resolved_path,
+            )
+        cleaned_sid = raw_sprint_id.strip()
+        if not SPRINT_ID_SPEC_RE.match(cleaned_sid):
+            raise BotSpecError(
+                "Field 'ephemeral_sprint_id' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.",
+                line=line_of("ephemeral_sprint_id"),
+                path=resolved_path,
+            )
+        ephemeral_sprint_id = cleaned_sid
+
+    raw_skills = data.get("skills")
+    if raw_skills is None:
+        raw_skills = []
+    if not isinstance(raw_skills, list):
+        raise BotSpecError(
+            "Field 'skills' must be a list of skill name strings.",
+            line=line_of("skills"),
+            path=resolved_path,
+        )
+    cleaned_skills: list[str] = []
+    for s_idx, s_val in enumerate(raw_skills):
+        s_line = line_of(f"skills[{s_idx}]", line_of("skills"))
+        if not isinstance(s_val, str):
+            raise BotSpecError("Field 'skills' entries must be strings.", line=s_line, path=resolved_path)
+        clean_s = s_val.strip()
+        if (
+            not clean_s
+            or ".." in clean_s
+            or "/" in clean_s
+            or "\\" in clean_s
+            or not BOT_SKILL_NAME_RE.match(clean_s)
+        ):
+            raise BotSpecError(
+                f"Field 'skills' entry '{clean_s}' must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$.",
+                line=s_line,
+                path=resolved_path,
+            )
+        if clean_s not in cleaned_skills:
+            cleaned_skills.append(clean_s)
+    if len(cleaned_skills) > MAX_SKILLS_PER_BOT:
+        raise BotSpecError(
+            f"Field 'skills' exceeds maximum of {MAX_SKILLS_PER_BOT} entries.",
+            line=line_of("skills"),
+            path=resolved_path,
+        )
+    skills_tuple = tuple(cleaned_skills)
+
     # Trigger config
     raw_trigger = data.get("trigger")
     if raw_trigger is None:
@@ -642,23 +1775,50 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
     raw_globs = raw_trigger.get("watch_globs")
     if raw_globs is None:
         raw_globs = []
-    if not isinstance(raw_globs, list) or not all(isinstance(g, str) and g.strip() for g in raw_globs):
+    if not isinstance(raw_globs, list):
         raise BotSpecError(
             "trigger.watch_globs must be a list of non-empty glob strings.",
             line=line_of("trigger.watch_globs", line_of("trigger")),
             path=resolved_path,
         )
-    cron_val = raw_trigger.get("cron")
-    if cron_val is not None and not isinstance(cron_val, str):
-        raise BotSpecError(
-            "trigger.cron must be a string when specified.",
-            line=line_of("trigger.cron", line_of("trigger")),
+    cleaned_globs = [
+        validate_watch_glob(
+            g,
+            line=line_of("trigger.watch_globs", line_of("trigger")),
             path=resolved_path,
         )
+        for g in raw_globs
+    ]
+    if t_type == "event" and not cleaned_globs:
+        raise BotSpecError(
+            "trigger.watch_globs must be non-empty when trigger.type is 'event'.",
+            line=line_of("trigger.watch_globs", line_of("trigger")),
+            path=resolved_path,
+        )
+    cron_val = raw_trigger.get("cron")
+    cleaned_cron: str | None = None
+    if cron_val is not None:
+        if not isinstance(cron_val, str) or not cron_val.strip():
+            raise BotSpecError(
+                "trigger.cron must be a non-empty string when specified.",
+                line=line_of("trigger.cron", line_of("trigger")),
+                path=resolved_path,
+            )
+        cleaned_cron = cron_val.strip()
+        from better_call_bot.scheduler import validate_cron_expression
+
+        try:
+            validate_cron_expression(cleaned_cron)
+        except ValueError as exc:
+            raise BotSpecError(
+                str(exc),
+                line=line_of("trigger.cron", line_of("trigger")),
+                path=resolved_path,
+            ) from exc
     trigger_cfg = TriggerConfig(
         type=t_type,
-        cron=cron_val,
-        watch_globs=tuple(raw_globs),
+        cron=cleaned_cron,
+        watch_globs=tuple(cleaned_globs),
         cooldown_seconds=cooldown,
     )
 
@@ -691,7 +1851,17 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
                 line=t_line,
                 path=resolved_path,
             )
+        if tool in WORKTREE_WRITE_TOOLS and explicit_department in ("research", "audit"):
+            raise BotSpecError(
+                f"Tool '{tool}' is forbidden in department '{explicit_department}' (read-only department).",
+                line=t_line,
+                path=resolved_path,
+            )
         cleaned_tools.append(tool)
+
+    # Legacy auto-mode code-editing bots (e.g. security-hunter without explicit department) belong to build department.
+    if explicit_department is None and "write_worktree_file" in cleaned_tools and department in ("research", "audit"):
+        department = "build"
 
     raw_forbidden_paths = data.get("forbidden_paths")
     if raw_forbidden_paths is None:
@@ -886,4 +2056,41 @@ def load_bot_spec(path: str | Path, bots_dir: str | Path) -> BotSpec:
         instructions=body,
         manifest_sha256=manifest_sha256,
         source_path=resolved_path,
+        model_name=model_name,
+        thinking_effort=thinking_effort,
+        department=department,
+        department_explicit=explicit_department is not None,
+        ephemeral=ephemeral,
+        ephemeral_sprint_id=ephemeral_sprint_id,
+        skills=skills_tuple,
     )
+
+
+def detect_default_test_command(repo_root: str | Path) -> list[str]:
+    """Detect the default shell-free oracle test command (`pytest` vs `node --test`) for a repo."""
+    root = Path(repo_root)
+    if not root.is_dir() or root.is_symlink():
+        return ["pytest", "-q"]
+
+    python_markers = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py")
+    if any((root / name).exists() and not (root / name).is_symlink() for name in python_markers):
+        return ["pytest", "-q"]
+
+    for test_dir_name in ("tests", "test"):
+        test_dir = root / test_dir_name
+        if test_dir.is_dir() and not test_dir.is_symlink():
+            if any(p.is_file() and not p.is_symlink() for p in test_dir.glob("*.py")):
+                return ["pytest", "-q"]
+
+    pkg_path = root / "package.json"
+    if pkg_path.is_file() and not pkg_path.is_symlink():
+        return ["node", "--test"]
+
+    for test_dir_name in ("tests", "test", "__tests__"):
+        test_dir = root / test_dir_name
+        if test_dir.is_dir() and not test_dir.is_symlink():
+            for ext in ("*.mjs", "*.js", "*.cjs"):
+                if any(p.is_file() and not p.is_symlink() for p in test_dir.glob(ext)):
+                    return ["node", "--test"]
+
+    return ["pytest", "-q"]

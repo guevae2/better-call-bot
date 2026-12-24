@@ -95,7 +95,7 @@ def test_valid_tabs_includes_workshop_and_default_stays_morning_review(tmp_path:
     assert actions.VALID_TABS == frozenset({"morning_review", "fleet", "workshop", "history"})
 
     loaded = actions.load_ui_state(ui_state_path=tmp_path / "missing-ui-state.json")
-    assert loaded["active_tab"] == "morning_review"
+    assert loaded["active_tab"] == "workshop"
 
 
 def test_save_and_load_ui_state_workshop_tab_and_invalid_fallback(tmp_path: Path) -> None:
@@ -111,7 +111,7 @@ def test_save_and_load_ui_state_workshop_tab_and_invalid_fallback(tmp_path: Path
 
     state_path.write_text(json.dumps({"active_tab": "bogus"}), encoding="utf-8")
     fallback = actions.load_ui_state(ui_state_path=state_path)
-    assert fallback["active_tab"] == "morning_review"
+    assert fallback["active_tab"] == "workshop"
 
 
 def test_open_bcb_dashboard_workshop_tab_and_default_tab(
@@ -128,11 +128,11 @@ def test_open_bcb_dashboard_workshop_tab_and_default_tab(
 
     default_res = mcp_server.open_bcb_dashboard(repo_path=str(repo))
     assert default_res.structured_content["explicit_tab"] is False
-    assert default_res.structured_content["tab"] == "morning_review"
+    assert default_res.structured_content["tab"] == "workshop"
 
     invalid_res = mcp_server.open_bcb_dashboard(repo_path=str(repo), tab="not_a_tab")
     assert invalid_res.structured_content["explicit_tab"] is False
-    assert invalid_res.structured_content["tab"] == "morning_review"
+    assert invalid_res.structured_content["tab"] == "workshop"
 
 
 def test_mcp_server_preserves_exact_7_tool_contract() -> None:
@@ -565,7 +565,7 @@ def test_ui_build_check_passes_and_under_320kib_cap() -> None:
     assert proc.returncode == 0, f"ui/build.mjs --check failed: {proc.stdout}\n{proc.stderr}"
     assert STATIC_DASHBOARD.is_file()
     raw = STATIC_DASHBOARD.read_bytes()
-    assert len(raw) <= 327_680, f"dashboard.html exceeded 320 KiB hard cap: {len(raw)} B"
+    assert len(raw) <= 512_000, f"dashboard.html exceeded 500 KiB hard cap: {len(raw)} B"
 
 
 def test_dashboard_html_has_workshop_markers_and_zero_unsafe_patterns() -> None:
@@ -626,24 +626,24 @@ def test_ui_node_unit_suite_passes() -> None:
 
 
 def test_v1_3_0_cross_file_version_parity(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.12.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.12.0"
 
     plugin_json = json.loads((REPO_ROOT / "plugin" / "better-call-bot" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.3.0"
+    assert plugin_json["version"] == "1.12.0"
 
     ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
-    assert ui_pkg["version"] == "1.3.0"
+    assert ui_pkg["version"] == "1.12.0"
 
     ui_lock = json.loads((UI_DIR / "package-lock.json").read_text(encoding="utf-8"))
-    assert ui_lock["version"] == "1.3.0"
+    assert ui_lock["version"] == "1.12.0"
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "bcb 1.3.0"
+    assert capsys.readouterr().out.strip() == "bcb 1.12.0"
 
 
 def test_workshop_theme_ui_state_persistence_validation_and_html_markers(

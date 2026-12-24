@@ -1,14 +1,24 @@
 import {
+  CORRIDOR_WAYPOINT,
   FLOOR_MAX,
+  FLOOR_ZONE_RUGS,
   GRID_SIZE,
   LOGICAL_H,
   LOGICAL_W,
+  OFFICE_WALLS,
   STATIONS,
+  TILE_H,
+  TILE_W,
+  getPropDrawCoords,
+  getStationDef,
   gridToScreen,
+  podForDepartment,
 } from "./geometry.ts";
+import type { BotHomeDesk, FloorZoneRug, OfficeWallSegment } from "./geometry.ts";
 import type { SpriteCache } from "./sprites.ts";
 import type {
   BotVisualProfile,
+  FloorFilterMode,
   HitTarget,
   StationDef,
   ThemeMode,
@@ -19,7 +29,7 @@ import type {
 export interface RenderPassItem {
   pass: 1 | 2 | 3;
   depth: number;
-  kind: "floor" | "prop" | "worker" | "bubble";
+  kind: "floor" | "prop" | "worker" | "bubble" | "wall" | "home_desk";
   id: string;
   prop?: StationDef;
   worker?: WorkshopWorkerState;
@@ -34,7 +44,12 @@ export interface RenderFrameState {
   selectedTarget: HitTarget | null;
   hoveredTarget: HitTarget | null;
   omitBubbles?: boolean;
+  spotlightEnabled?: boolean;
+  floorFilter?: FloorFilterMode;
 }
+
+export const SPOTLIGHT_IDLE_ALPHA = 0.58;
+export const BACK_WALL_HEIGHT_HD = 52;
 
 export const HD_SCALE = 3;
 export const HD_W = LOGICAL_W * HD_SCALE; // 960
@@ -93,10 +108,46 @@ export function compareRenderItems(a: RenderPassItem, b: RenderPassItem): number
   if (Math.abs(a.depth - b.depth) > 1e-6) return a.depth - b.depth;
   if (a.kind !== b.kind) {
     const rank = (k: RenderPassItem["kind"]) =>
-      k === "floor" ? 0 : k === "prop" ? 1 : k === "worker" ? 2 : 3;
+      k === "floor" ? 0 : k === "home_desk" || k === "prop" || k === "wall" ? 1 : k === "worker" ? 2 : 3;
     return rank(a.kind) - rank(b.kind);
   }
   return a.id.localeCompare(b.id);
+}
+
+export interface OfficeWallSlice extends OfficeWallSegment {
+  capStart?: boolean;
+  capEnd?: boolean;
+}
+
+export function subdivideOfficeWall(seg: OfficeWallSegment, maxLen = 0.20): OfficeWallSlice[] {
+  const dx = seg.x2 - seg.x1;
+  const dy = seg.y2 - seg.y1;
+  const len = Math.hypot(dx, dy);
+  const count = Math.max(1, Math.ceil(len / maxLen));
+  const out: OfficeWallSlice[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const t0 = i / count;
+    const t1 = (i + 1) / count;
+    out.push({
+      x1: seg.x1 + dx * t0,
+      y1: seg.y1 + dy * t0,
+      x2: seg.x1 + dx * t1,
+      y2: seg.y1 + dy * t1,
+      capStart: i === 0,
+      capEnd: i === count - 1,
+    });
+  }
+  return out;
+}
+
+export function computeOfficeWallDepth(wallSeg: OfficeWallSegment): number {
+  const mx = (wallSeg.x1 + wallSeg.x2) * 0.5;
+  const my = (wallSeg.y1 + wallSeg.y2) * 0.5;
+  return mx + my;
+}
+
+export function computeHomeDeskDepth(desk: BotHomeDesk): number {
+  return desk.gx + desk.gy - 0.06;
 }
 
 export function buildRenderPassItems(
@@ -105,11 +156,17 @@ export function buildRenderPassItems(
 ): RenderPassItem[] {
   const items: RenderPassItem[] = [{ pass: 1, depth: 0, kind: "floor", id: "room-floor" }];
   for (const st of stations) {
-    const dx = st.clickable ? Math.max(0.5, st.gx - 0.35) : st.gx;
-    const dy = st.clickable ? Math.max(0.5, st.gy - 0.35) : st.gy;
-    items.push({ pass: 2, depth: dx + dy, kind: "prop", id: st.id, prop: st });
+    const dc = getPropDrawCoords(st);
+    items.push({ pass: 2, depth: dc.gx + dc.gy, kind: "prop", id: st.id, prop: st });
   }
   for (const w of workers) {
+    items.push({
+      pass: 2,
+      depth: w.homeDeskGx + w.homeDeskGy - 0.06,
+      kind: "home_desk",
+      id: `home_desk:${w.id}`,
+      worker: w,
+    });
     items.push({ pass: 2, depth: w.x + w.y, kind: "worker", id: w.id, worker: w });
     if (w.bubbleText) {
       items.push({ pass: 3, depth: w.x + w.y, kind: "bubble", id: `bubble:${w.id}`, worker: w });
@@ -263,7 +320,10 @@ function drawThemeEnvironment(
   const rightC = hdPt(GRID_SIZE, 0);
   const leftC = hdPt(0, GRID_SIZE);
   const frontC = hdPt(GRID_SIZE, GRID_SIZE);
-  const hubPt = hdPt(3.0, 3.0, 0.5);
+  const hubPt = hdPt(CORRIDOR_WAYPOINT[0], CORRIDOR_WAYPOINT[1], 0.5);
+  const tileHw = (TILE_W / 2) * HD_SCALE;
+  const tileHh = (TILE_H / 2) * HD_SCALE;
+  const wallH = BACK_WALL_HEIGHT_HD;
 
   // 1. Theme Backdrop
   const bg = ctx.createLinearGradient(0, 0, 0, HD_H);
@@ -396,11 +456,11 @@ function drawThemeEnvironment(
   if (wTheme === "skyship") {
     ctx.strokeStyle = day ? "rgba(253, 224, 175, 0.52)" : "rgba(234, 179, 8, 0.44)";
     ctx.lineWidth = 1.5;
-    for (const [rx, ry, dx] of [[leftC.sx, leftC.sy - 96, 26], [backC.sx, backC.sy - 96, 0], [rightC.sx, rightC.sy - 96, -26]] as const) {
+    for (const [rx, ry, dx] of [[leftC.sx, leftC.sy - wallH, 26], [backC.sx, backC.sy - wallH, 0], [rightC.sx, rightC.sy - wallH, -26]] as const) {
       ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx + dx, 0); ctx.stroke();
     }
-    quad(ctx, leftC, frontC, { sx: frontC.sx, sy: frontC.sy + 28 }, { sx: leftC.sx, sy: leftC.sy + 28 }, "#6e3f25", "#29140a", 1.2);
-    quad(ctx, frontC, rightC, { sx: rightC.sx, sy: rightC.sy + 28 }, { sx: frontC.sx, sy: frontC.sy + 28 }, "#4d2a1b", "#29140a", 1.2);
+    quad(ctx, leftC, frontC, { sx: frontC.sx, sy: frontC.sy + 26 }, { sx: leftC.sx, sy: leftC.sy + 26 }, "#6e3f25", "#29140a", 1.2);
+    quad(ctx, frontC, rightC, { sx: rightC.sx, sy: rightC.sy + 26 }, { sx: frontC.sx, sy: frontC.sy + 26 }, "#4d2a1b", "#29140a", 1.2);
     ctx.strokeStyle = alarmBlink ? "#f43f5e" : "#eab308";
     ctx.lineWidth = 2.8;
     ctx.beginPath();
@@ -409,8 +469,8 @@ function drawThemeEnvironment(
     ctx.lineTo(rightC.sx, rightC.sy + 12);
     ctx.stroke();
 
-    // Carved Bowsprit + Glowing Lantern at Front Prow (7,7)
-    const bowTip = { sx: frontC.sx - 26, sy: frontC.sy + 22 };
+    // Carved Bowsprit + Glowing Lantern at Front Prow (8,8)
+    const bowTip = { sx: frontC.sx - 26, sy: frontC.sy + 20 };
     ctx.fillStyle = "#6e3f25";
     ctx.strokeStyle = "#1c120d";
     ctx.lineWidth = 1.5;
@@ -428,8 +488,9 @@ function drawThemeEnvironment(
     ctx.fill();
 
     // Cantilevered Side Brass Rotor Nacelles w/ Spinning Propellers
-    const lRoot = hdPt(3.5, 7.0, -13), lOut = hdPt(3.5, 7.5, -13);
-    const rRoot = hdPt(7.0, 3.5, -13), rOut = hdPt(7.5, 3.5, -13);
+    const halfGrid = GRID_SIZE * 0.5;
+    const lRoot = hdPt(halfGrid, GRID_SIZE, -13), lOut = hdPt(halfGrid, GRID_SIZE + 0.45, -13);
+    const rRoot = hdPt(GRID_SIZE, halfGrid, -13), rOut = hdPt(GRID_SIZE + 0.45, halfGrid, -13);
     const spin = Math.max(4, Math.abs(Math.sin(phase * 3.8)) * 20);
     ctx.strokeStyle = "#b45309";
     ctx.lineWidth = 3.5;
@@ -445,14 +506,15 @@ function drawThemeEnvironment(
       ctx.beginPath(); ctx.ellipse(pt.sx, pt.sy - 7, spin, 3.6, ang, 0, Math.PI * 2); ctx.fill();
     }
   } else if (wTheme === "island") {
-    // Carved Cove inside tile (6,6): dry land stops at (6,7) -> (6,6) -> (7,6)
-    const p67 = hdPt(6, 7), p66 = hdPt(6, 6), p76 = hdPt(7, 6);
-    const ch = 24;
-    quad(ctx, leftC, p67, { sx: p67.sx, sy: p67.sy + ch }, { sx: leftC.sx, sy: leftC.sy + ch }, "#b87a4b", "#5c3419", 1);
-    quad(ctx, p67, p66, { sx: p66.sx, sy: p66.sy + ch }, { sx: p67.sx, sy: p67.sy + ch }, "#8d5833", "#5c3419", 1);
-    quad(ctx, p66, p76, { sx: p76.sx, sy: p76.sy + ch }, { sx: p66.sx, sy: p66.sy + ch }, "#a66d42", "#5c3419", 1);
-    quad(ctx, p76, rightC, { sx: rightC.sx, sy: rightC.sy + ch }, { sx: p76.sx, sy: p76.sy + ch }, "#8d5833", "#5c3419", 1);
-    const w00 = hdPt(6, 6, -11), w10 = hdPt(7, 6, -11), w11 = hdPt(7, 7, -11), w01 = hdPt(6, 7, -11);
+    // Carved Cove inside tile (7,7): dry land stops at (7,8) -> (7,7) -> (8,7)
+    const cMax = GRID_SIZE - 1;
+    const pC7 = hdPt(cMax, GRID_SIZE), pCC = hdPt(cMax, cMax), p7C = hdPt(GRID_SIZE, cMax);
+    const ch = 22;
+    quad(ctx, leftC, pC7, { sx: pC7.sx, sy: pC7.sy + ch }, { sx: leftC.sx, sy: leftC.sy + ch }, "#b87a4b", "#5c3419", 1);
+    quad(ctx, pC7, pCC, { sx: pCC.sx, sy: pCC.sy + ch }, { sx: pC7.sx, sy: pC7.sy + ch }, "#8d5833", "#5c3419", 1);
+    quad(ctx, pCC, p7C, { sx: p7C.sx, sy: p7C.sy + ch }, { sx: pCC.sx, sy: pCC.sy + ch }, "#a66d42", "#5c3419", 1);
+    quad(ctx, p7C, rightC, { sx: rightC.sx, sy: rightC.sy + ch }, { sx: p7C.sx, sy: p7C.sy + ch }, "#8d5833", "#5c3419", 1);
+    const w00 = hdPt(cMax, cMax, -10), w10 = hdPt(GRID_SIZE, cMax, -10), w11 = hdPt(GRID_SIZE, GRID_SIZE, -10), w01 = hdPt(cMax, GRID_SIZE, -10);
     quad(ctx, w00, w10, w11, w01, day ? "rgba(56,189,248,0.72)" : "rgba(14,116,144,0.78)", "rgba(186,230,253,0.65)", 1.4);
   } else if (wTheme === "cyber") {
     for (const cp of [leftC, frontC, rightC]) {
@@ -477,19 +539,18 @@ function drawThemeEnvironment(
     ctx.beginPath(); ctx.moveTo(leftC.sx, leftC.sy + 10); ctx.lineTo(frontC.sx, frontC.sy + 10); ctx.lineTo(rightC.sx, rightC.sy + 10); ctx.stroke();
   }
 
-  // 4. Cutaway Back Walls + Windows / Telemetry
-  const wallH = wTheme === "island" ? 56 : 94;
+  // 4. Outer Cutaway Back Walls (52px HD, x=0 & y=0 only — 0 interior walls)
   if (wTheme === "island") {
     quad(ctx, { sx: backC.sx, sy: backC.sy - wallH }, { sx: leftC.sx, sy: leftC.sy - wallH }, leftC, backC, day ? "#faf3e0" : "#222b3d", "#8d5833", 1.2);
     quad(ctx, { sx: backC.sx, sy: backC.sy - wallH }, { sx: rightC.sx, sy: rightC.sy - wallH }, rightC, backC, day ? "#efe4c8" : "#1b2333", "#8d5833", 1.2);
-    ctx.strokeStyle = "#d95d39"; ctx.lineWidth = 4.5; ctx.lineCap = "round";
+    ctx.strokeStyle = "#d95d39"; ctx.lineWidth = 4; ctx.lineCap = "round";
     ctx.beginPath(); ctx.moveTo(leftC.sx, leftC.sy - wallH); ctx.lineTo(backC.sx, backC.sy - wallH); ctx.lineTo(rightC.sx, rightC.sy - wallH); ctx.stroke();
-    for (const gyW of [1.4, 3.1, 4.8]) {
-      quad(ctx, hdPt(0, gyW, 40), hdPt(0, gyW + 0.9, 40), hdPt(0, gyW + 0.9, 12), hdPt(0, gyW, 12), day ? "#38bdf8" : "#0b2747", "#8d5833", 1.4);
+    for (const gyW of [1.4, 3.6, 5.8]) {
+      quad(ctx, hdPt(0, gyW, 38), hdPt(0, gyW + 0.95, 38), hdPt(0, gyW + 0.95, 12), hdPt(0, gyW, 12), day ? "#38bdf8" : "#0b2747", "#8d5833", 1.4);
     }
-    for (const [vx, vy, fl] of [[0.1, 1.2, true], [0.1, 4.4, true], [1.4, 0.1, false], [4.8, 0.1, true]] as const) {
-      const vp = hdPt(vx, vy, 52);
-      drawVines(ctx, vp.sx, vp.sy, 4, phase * 0.25 + vx + vy, day, fl);
+    for (const [vx, vy, fl] of [[0.1, 1.2, true], [0.1, 5.2, true], [1.6, 0.1, false], [5.4, 0.1, true]] as const) {
+      const vp = hdPt(vx, vy, 48);
+      drawVines(ctx, vp.sx, vp.sy, 3, phase * 0.25 + vx + vy, day, fl);
     }
   } else {
     const lwCol = wTheme === "skyship" ? (day ? "#4d2a1b" : "#2a1914") : (wTheme === "cyber" ? (day ? "#dbe4ef" : "#0f172a") : (day ? "#f1f5f9" : "#131a29"));
@@ -498,74 +559,75 @@ function drawThemeEnvironment(
     quad(ctx, { sx: backC.sx, sy: backC.sy - wallH }, { sx: leftC.sx, sy: leftC.sy - wallH }, leftC, backC, lwCol, wStroke, 1);
     quad(ctx, { sx: backC.sx, sy: backC.sy - wallH }, { sx: rightC.sx, sy: rightC.sy - wallH }, rightC, backC, rwCol, wStroke, 1);
     ctx.strokeStyle = wTheme === "skyship" ? "#eab308" : (wTheme === "cyber" ? "#38bdf8" : (day ? "#64748b" : "#475569"));
-    ctx.lineWidth = 3.6; ctx.lineCap = "round";
+    ctx.lineWidth = 3.2; ctx.lineCap = "round";
     ctx.beginPath(); ctx.moveTo(leftC.sx, leftC.sy - wallH); ctx.lineTo(backC.sx, backC.sy - wallH); ctx.lineTo(rightC.sx, rightC.sy - wallH); ctx.stroke();
 
     if (wTheme === "skyship") {
-      for (const wPos of [1.2, 3.8]) {
-        quad(ctx, hdPt(0, wPos, 78), hdPt(0, wPos + 1.6, 78), hdPt(0, wPos + 1.6, 24), hdPt(0, wPos, 24), day ? "#f6b26b" : "#1b2447", "#eab308", 2);
-        quad(ctx, hdPt(wPos, 0, 78), hdPt(wPos + 1.6, 0, 78), hdPt(wPos + 1.6, 0, 24), hdPt(wPos, 0, 24), day ? "#f6b26b" : "#1b2447", "#eab308", 2);
+      for (const wPos of [1.2, 4.4]) {
+        quad(ctx, hdPt(0, wPos, 43), hdPt(0, wPos + 1.8, 43), hdPt(0, wPos + 1.8, 14), hdPt(0, wPos, 14), day ? "#f6b26b" : "#1b2447", "#eab308", 1.8);
+        quad(ctx, hdPt(wPos, 0, 43), hdPt(wPos + 1.8, 0, 43), hdPt(wPos + 1.8, 0, 14), hdPt(wPos, 0, 14), day ? "#f6b26b" : "#1b2447", "#eab308", 1.8);
       }
-      for (const [lx, ly] of [[2.0, 0.45], [4.6, 0.45], [0.45, 3.4]] as const) {
-        const cPt = hdPt(lx, ly, 84), lPt = hdPt(lx, ly, 62);
-        ctx.strokeStyle = "#b45309"; ctx.lineWidth = 1.3;
+      for (const [lx, ly] of [[2.2, 0.45], [5.4, 0.45], [0.45, 3.8]] as const) {
+        const cPt = hdPt(lx, ly, 48), lPt = hdPt(lx, ly, 35);
+        ctx.strokeStyle = "#b45309"; ctx.lineWidth = 1.2;
         ctx.beginPath(); ctx.moveTo(cPt.sx, cPt.sy); ctx.lineTo(lPt.sx, lPt.sy); ctx.stroke();
-        ctx.fillStyle = "#fef08a"; ctx.beginPath(); ctx.arc(lPt.sx, lPt.sy + 3, 4, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#fef08a"; ctx.beginPath(); ctx.arc(lPt.sx, lPt.sy + 3, 3.5, 0, Math.PI * 2); ctx.fill();
       }
-      drawVines(ctx, hdPt(0.1, 1.0, 82).sx, hdPt(0.1, 1.0, 82).sy, 4, phase * 0.25, day);
+      drawVines(ctx, hdPt(0.1, 1.0, 46).sx, hdPt(0.1, 1.0, 46).sy, 3, phase * 0.25, day);
     } else if (wTheme === "cyber") {
-      const lwA0 = hdPt(0, 1.1, 24), lwA1 = hdPt(0, 5.4, 24), lwB1 = hdPt(0, 5.4, 78), lwB0 = hdPt(0, 1.1, 78);
-      quad(ctx, lwB0, lwB1, lwA1, lwA0, "#050b16", "#38bdf8", 1.6);
-      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.5; ctx.beginPath();
+      const lwA0 = hdPt(0, 1.2, 12), lwA1 = hdPt(0, 6.4, 12), lwB1 = hdPt(0, 6.4, 44), lwB0 = hdPt(0, 1.2, 44);
+      quad(ctx, lwB0, lwB1, lwA1, lwA0, "#050b16", "#38bdf8", 1.5);
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4; ctx.beginPath();
       for (let i = 0; i <= 18; i++) {
-        const t = i / 18, px = lwA0.sx + (lwA1.sx - lwA0.sx) * t, py = lwA0.sy + (lwA1.sy - lwA0.sy) * t - 26 + Math.sin(t * 9 + phase * 1.1) * 9;
+        const t = i / 18, px = lwA0.sx + (lwA1.sx - lwA0.sx) * t, py = lwA0.sy + (lwA1.sy - lwA0.sy) * t - 16 + Math.sin(t * 9 + phase * 1.1) * 6;
         if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
       }
       ctx.stroke();
 
-      const rwA0 = hdPt(1.2, 0, 24), rwA1 = hdPt(5.5, 0, 24), rwB1 = hdPt(5.5, 0, 78), rwB0 = hdPt(1.2, 0, 78);
-      quad(ctx, rwB0, rwB1, rwA1, rwA0, "#050b16", "#34d399", 1.6);
+      const rwA0 = hdPt(1.2, 0, 12), rwA1 = hdPt(6.4, 0, 12), rwB1 = hdPt(6.4, 0, 44), rwB0 = hdPt(1.2, 0, 44);
+      quad(ctx, rwB0, rwB1, rwA1, rwA0, "#050b16", "#34d399", 1.5);
       for (let b = 0; b < 6; b++) {
         const u = 0.14 + b * 0.14;
-        const bx = rwA0.sx + (rwA1.sx - rwA0.sx) * u, by = rwA0.sy + (rwA1.sy - rwA0.sy) * u - 7;
-        ctx.strokeStyle = b % 2 === 0 ? "#34d399" : "#38bdf8"; ctx.lineWidth = 3.8;
-        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx, by - (12 + Math.abs(Math.sin(phase * 0.7 + b)) * 20)); ctx.stroke();
+        const bx = rwA0.sx + (rwA1.sx - rwA0.sx) * u, by = rwA0.sy + (rwA1.sy - rwA0.sy) * u - 5;
+        ctx.strokeStyle = b % 2 === 0 ? "#34d399" : "#38bdf8"; ctx.lineWidth = 3.4;
+        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx, by - (8 + Math.abs(Math.sin(phase * 0.7 + b)) * 13)); ctx.stroke();
       }
-      const gL = hdPt(0.9, 0.3, 84), gR = hdPt(6.1, 0.3, 84);
-      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 3.5;
+      const gL = hdPt(1.0, 0.3, 47), gR = hdPt(7.0, 0.3, 47);
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.moveTo(gL.sx, gL.sy); ctx.lineTo(gR.sx, gR.sy); ctx.stroke();
       const trU = Math.sin(phase * 0.18) * 0.5 + 0.5;
-      const trPt = hdPt(1.3 + trU * 4.4, 0.3, 82);
-      rrect(ctx, trPt.sx - 9, trPt.sy - 5, 18, 10, 2.5);
-      ctx.fillStyle = "#1e293b"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.3; ctx.stroke();
+      const trPt = hdPt(1.4 + trU * 5.2, 0.3, 45);
+      rrect(ctx, trPt.sx - 8, trPt.sy - 4.5, 16, 9, 2.5);
+      ctx.fillStyle = "#1e293b"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.2; ctx.stroke();
     } else {
-      quad(ctx, hdPt(0, 1.0, 82), hdPt(0, 5.5, 82), hdPt(0, 5.5, 20), hdPt(0, 1.0, 20), day ? "#bae6fd" : "#101935", day ? "#334155" : "#090d16", 2.2);
-      for (const m of [2.2, 3.4, 4.6]) {
-        const mt = hdPt(0, m, 82), mb = hdPt(0, m, 20);
+      quad(ctx, hdPt(0, 1.0, 45), hdPt(0, 6.6, 45), hdPt(0, 6.6, 12), hdPt(0, 1.0, 12), day ? "#bae6fd" : "#101935", day ? "#334155" : "#090d16", 2);
+      for (const m of [2.4, 3.8, 5.2]) {
+        const mt = hdPt(0, m, 45), mb = hdPt(0, m, 12);
         ctx.beginPath(); ctx.moveTo(mt.sx, mt.sy); ctx.lineTo(mb.sx, mb.sy); ctx.stroke();
       }
-      quad(ctx, hdPt(1.1, 0, 82), hdPt(5.7, 0, 82), hdPt(5.7, 0, 48), hdPt(1.1, 0, 48), day ? "#bae6fd" : "#101935", day ? "#334155" : "#090d16", 2.2);
-      for (let s = 1.2; s <= 5.2; s += 0.28) {
-        const sb = hdPt(s, 0, 8), stp = hdPt(s, 0, 40);
-        ctx.strokeStyle = day ? "rgba(139,90,60,0.52)" : "rgba(180,118,78,0.30)"; ctx.lineWidth = 1.8;
+      quad(ctx, hdPt(1.1, 0, 45), hdPt(6.7, 0, 45), hdPt(6.7, 0, 26), hdPt(1.1, 0, 26), day ? "#bae6fd" : "#101935", day ? "#334155" : "#090d16", 2);
+      for (let s = 1.2; s <= 6.4; s += 0.32) {
+        const sb = hdPt(s, 0, 6), stp = hdPt(s, 0, 22);
+        ctx.strokeStyle = day ? "rgba(139,90,60,0.52)" : "rgba(180,118,78,0.30)"; ctx.lineWidth = 1.6;
         ctx.beginPath(); ctx.moveTo(sb.sx, sb.sy); ctx.lineTo(stp.sx, stp.sy); ctx.stroke();
       }
-      for (const [lgx, lgy] of [[2.0, 0.5], [4.5, 0.5], [0.5, 3.2]] as const) {
-        const cp = hdPt(lgx, lgy, 84), lp = hdPt(lgx, lgy, 62);
-        ctx.strokeStyle = "#64748b"; ctx.lineWidth = 1.2;
+      for (const [lgx, lgy] of [[2.2, 0.45], [5.4, 0.45], [0.45, 3.8]] as const) {
+        const cp = hdPt(lgx, lgy, 48), lp = hdPt(lgx, lgy, 36);
+        ctx.strokeStyle = "#64748b"; ctx.lineWidth = 1.1;
         ctx.beginPath(); ctx.moveTo(cp.sx, cp.sy); ctx.lineTo(lp.sx, lp.sy); ctx.stroke();
-        rrect(ctx, lp.sx - 6, lp.sy - 3, 12, 5, 2); ctx.fillStyle = "#1e293b"; ctx.fill();
-        ctx.fillStyle = day ? "#fef08a" : "#fbbf24"; ctx.fillRect(lp.sx - 4, lp.sy + 2, 8, 2);
+        rrect(ctx, lp.sx - 5, lp.sy - 2.5, 10, 4.5, 2); ctx.fillStyle = "#1e293b"; ctx.fill();
+        ctx.fillStyle = day ? "#fef08a" : "#fbbf24"; ctx.fillRect(lp.sx - 3.5, lp.sy + 2, 7, 1.8);
       }
-      drawVines(ctx, hdPt(0.1, 1.3, 81).sx, hdPt(0.1, 1.3, 81).sy, 5, phase * 0.25, day);
-      drawVines(ctx, hdPt(0.1, 4.3, 81).sx, hdPt(0.1, 4.3, 81).sy, 4, phase * 0.25 + 1.2, day);
+      drawVines(ctx, hdPt(0.1, 1.4, 46).sx, hdPt(0.1, 1.4, 46).sy, 3, phase * 0.25, day);
+      drawVines(ctx, hdPt(0.1, 5.1, 46).sx, hdPt(0.1, 5.1, 46).sy, 3, phase * 0.25 + 1.2, day);
     }
   }
 
-  // 5. 7x7 Floor Grid Tiles & Theme Hub Pathways
+  // 5. 8x8 Floor Grid Tiles & 4 Recessed Floor Zone Rugs
+  const coveTile = GRID_SIZE - 1;
   for (let gx = 0; gx < GRID_SIZE; gx++) {
     for (let gy = 0; gy < GRID_SIZE; gy++) {
-      if (wTheme === "island" && gx === 6 && gy === 6) continue;
+      if (wTheme === "island" && gx === coveTile && gy === coveTile) continue;
       const p = hdPt(gx + 0.5, gy + 0.5, 0);
       const isRim = gx === 0 || gy === 0 || gx === GRID_SIZE - 1 || gy === GRID_SIZE - 1;
       const alt = (gx + gy) % 2 === 0;
@@ -575,7 +637,7 @@ function drawThemeEnvironment(
         fill = alt ? "#9c623d" : "#875332";
         stroke = "#683c24";
       } else if (wTheme === "island") {
-        const coveRim = (gx === 5 && gy === 6) || (gx === 6 && gy === 5);
+        const coveRim = (gx === coveTile - 1 && gy === coveTile) || (gx === coveTile && gy === coveTile - 1);
         if (isRim || coveRim) {
           fill = day ? (alt ? "#f2dfb3" : "#e8d29e") : (alt ? "#6e5d43" : "#5e4f38");
           stroke = day ? "#d4bc84" : "#4a3d2b";
@@ -592,82 +654,127 @@ function drawThemeEnvironment(
           : (day ? (alt ? "#efe6d8" : "#e7dccb") : (alt ? "#1d2434" : "#19202e"));
         stroke = day ? "#cbd5e1" : "#222c40";
       }
-      diamond(ctx, p.sx, p.sy, 54, 27, fill, stroke, 0.85);
+      diamond(ctx, p.sx, p.sy, tileHw, tileHh, fill, stroke, 0.85);
     }
+  }
+
+  // 4 Colored Recessed Floor Zone Rugs (Pipeline, Command & Research, Build Pod, Audit Pod)
+  const rugPalette = (rug: FloorZoneRug): { fill: string; inner: string; stroke: string } => {
+    const tints: Record<FloorZoneRug["tint"], { dark: [string, string, string]; light: [string, string, string] }> = {
+      cyan: {
+        dark: ["rgba(14, 165, 233, 0.12)", "rgba(56, 189, 248, 0.08)", "rgba(56, 189, 248, 0.36)"],
+        light: ["rgba(2, 132, 199, 0.10)", "rgba(14, 165, 233, 0.06)", "rgba(2, 132, 199, 0.34)"],
+      },
+      violet: {
+        dark: ["rgba(139, 92, 246, 0.13)", "rgba(167, 139, 250, 0.08)", "rgba(167, 139, 250, 0.38)"],
+        light: ["rgba(124, 58, 237, 0.10)", "rgba(139, 92, 246, 0.06)", "rgba(124, 58, 237, 0.34)"],
+      },
+      amber: {
+        dark: ["rgba(245, 158, 11, 0.13)", "rgba(251, 191, 36, 0.08)", "rgba(251, 191, 36, 0.38)"],
+        light: ["rgba(217, 119, 6, 0.11)", "rgba(245, 158, 11, 0.06)", "rgba(217, 119, 6, 0.36)"],
+      },
+      emerald: {
+        dark: ["rgba(16, 185, 129, 0.13)", "rgba(52, 211, 153, 0.08)", "rgba(52, 211, 153, 0.38)"],
+        light: ["rgba(5, 150, 105, 0.10)", "rgba(16, 185, 129, 0.06)", "rgba(5, 150, 105, 0.34)"],
+      },
+    };
+    const [fill, inner, stroke] = day ? tints[rug.tint].light : tints[rug.tint].dark;
+    return { fill, inner, stroke };
+  };
+  for (const rug of FLOOR_ZONE_RUGS) {
+    const pal = rugPalette(rug);
+    quad(
+      ctx,
+      hdPt(rug.x1, rug.y1, 0.4),
+      hdPt(rug.x2, rug.y1, 0.4),
+      hdPt(rug.x2, rug.y2, 0.4),
+      hdPt(rug.x1, rug.y2, 0.4),
+      pal.fill,
+      pal.stroke,
+      1.3,
+    );
+    const pad = 0.14;
+    quad(
+      ctx,
+      hdPt(rug.x1 + pad, rug.y1 + pad, 0.4),
+      hdPt(rug.x2 - pad, rug.y1 + pad, 0.4),
+      hdPt(rug.x2 - pad, rug.y2 - pad, 0.4),
+      hdPt(rug.x1 + pad, rug.y2 - pad, 0.4),
+      pal.inner,
+      null,
+    );
   }
 
   // Routing Paths / Inlays / Cove Pier + Boat
   if (wTheme === "skyship") {
-    diamond(ctx, hubPt.sx, hubPt.sy, 52, 26, "rgba(234,179,8,0.14)", "#eab308", 1.5);
-    diamond(ctx, hubPt.sx, hubPt.sy, 24, 12, "rgba(234,179,8,0.22)", "#fef08a", 1.2);
+    diamond(ctx, hubPt.sx, hubPt.sy, 44, 22, "rgba(234,179,8,0.14)", "#eab308", 1.5);
+    diamond(ctx, hubPt.sx, hubPt.sy, 20, 10, "rgba(234,179,8,0.22)", "#fef08a", 1.2);
     ctx.strokeStyle = "rgba(234,179,8,0.34)"; ctx.lineWidth = 1.4;
     for (const st of STATIONS) {
-      if (!st.clickable) continue;
       const sp = hdPt(st.gx, st.gy, 0.5);
       ctx.beginPath(); ctx.moveTo(hubPt.sx, hubPt.sy); ctx.lineTo(sp.sx, sp.sy); ctx.stroke();
     }
   } else if (wTheme === "island") {
-    ctx.strokeStyle = day ? "#ebdcb9" : "#78664b"; ctx.lineWidth = 15; ctx.lineCap = "round";
+    ctx.strokeStyle = day ? "#ebdcb9" : "#78664b"; ctx.lineWidth = 13; ctx.lineCap = "round";
     for (const st of STATIONS) {
       const sp = hdPt(st.gx, st.gy, 0.5);
       ctx.beginPath(); ctx.moveTo(hubPt.sx, hubPt.sy); ctx.lineTo(sp.sx, sp.sy); ctx.stroke();
     }
-    diamond(ctx, hubPt.sx, hubPt.sy, 44, 22, day ? "#ebdcb9" : "#78664b", "#c4a873", 1.4);
+    diamond(ctx, hubPt.sx, hubPt.sy, 38, 19, day ? "#ebdcb9" : "#78664b", "#c4a873", 1.4);
 
-    // Wooden Cove Mini-Pier on Submerged Pilings + Bobbing Emerald Sailboat in (6,6) Cove!
-    const pA = hdPt(5.82, 6.28, 0), pB = hdPt(6.58, 6.28, 0);
-    for (const gp of [6.12, 6.5]) {
-      const pt = hdPt(gp, 6.28, 0), pb = hdPt(gp, 6.28, -11);
-      ctx.strokeStyle = "#451a03"; ctx.lineWidth = 3.2;
+    // Wooden Cove Mini-Pier on Submerged Pilings + Bobbing Emerald Sailboat in (7,7) Cove
+    const pA = hdPt(6.82, 7.28, 0), pB = hdPt(7.58, 7.28, 0);
+    for (const gp of [7.12, 7.5]) {
+      const pt = hdPt(gp, 7.28, 0), pb = hdPt(gp, 7.28, -10);
+      ctx.strokeStyle = "#451a03"; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.moveTo(pt.sx, pt.sy); ctx.lineTo(pb.sx, pb.sy); ctx.stroke();
     }
-    ctx.strokeStyle = "#5c3419"; ctx.lineWidth = 12; ctx.lineCap = "butt";
+    ctx.strokeStyle = "#5c3419"; ctx.lineWidth = 11; ctx.lineCap = "butt";
     ctx.beginPath(); ctx.moveTo(pA.sx, pA.sy); ctx.lineTo(pB.sx, pB.sy); ctx.stroke();
-    ctx.strokeStyle = "#a16207"; ctx.lineWidth = 8.5;
+    ctx.strokeStyle = "#a16207"; ctx.lineWidth = 8;
     ctx.beginPath(); ctx.moveTo(pA.sx, pA.sy); ctx.lineTo(pB.sx, pB.sy); ctx.stroke();
 
-    const boat = hdPt(6.5, 6.68, -9 + Math.sin(phase * 0.7) * 2.5);
+    const boat = hdPt(7.5, 7.68, -8 + Math.sin(phase * 0.7) * 2.2);
     ctx.fillStyle = "rgba(255,255,255,0.45)";
-    ctx.beginPath(); ctx.ellipse(boat.sx, boat.sy + 5.5, 16, 5, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#faf3e0"; ctx.strokeStyle = "#3d281c"; ctx.lineWidth = 1.3;
-    ctx.beginPath(); ctx.moveTo(boat.sx - 14, boat.sy); ctx.lineTo(boat.sx + 14, boat.sy); ctx.lineTo(boat.sx + 8, boat.sy + 6.5); ctx.lineTo(boat.sx - 8, boat.sy + 6.5); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(boat.sx, boat.sy + 5, 15, 4.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#faf3e0"; ctx.strokeStyle = "#3d281c"; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(boat.sx - 13, boat.sy); ctx.lineTo(boat.sx + 13, boat.sy); ctx.lineTo(boat.sx + 7.5, boat.sy + 6); ctx.lineTo(boat.sx - 7.5, boat.sy + 6); ctx.closePath(); ctx.fill(); ctx.stroke();
     ctx.fillStyle = "#10b981";
-    ctx.beginPath(); ctx.moveTo(boat.sx - 1, boat.sy - 2); ctx.lineTo(boat.sx - 1, boat.sy - 23); ctx.lineTo(boat.sx + 12, boat.sy - 5); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(boat.sx - 1, boat.sy - 2); ctx.lineTo(boat.sx - 1, boat.sy - 21); ctx.lineTo(boat.sx + 11, boat.sy - 5); ctx.closePath(); ctx.fill(); ctx.stroke();
   } else if (wTheme === "cyber") {
-    ctx.strokeStyle = "rgba(34,211,238,0.34)"; ctx.lineWidth = 3; ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(34,211,238,0.34)"; ctx.lineWidth = 2.6; ctx.lineCap = "round";
     for (const st of STATIONS) {
-      const mid = hdPt(st.gx, 3.0, 0.5), end = hdPt(st.gx, st.gy, 0.5);
+      const mid = hdPt(st.gx, CORRIDOR_WAYPOINT[1], 0.5), end = hdPt(st.gx, st.gy, 0.5);
       ctx.beginPath(); ctx.moveTo(hubPt.sx, hubPt.sy); ctx.lineTo(mid.sx, mid.sy); ctx.lineTo(end.sx, end.sy); ctx.stroke();
       const pkU = (phase * 0.22 + st.gx * 0.19) % 1;
       const pk = pkU < 0.5
         ? { sx: hubPt.sx + (mid.sx - hubPt.sx) * pkU * 2, sy: hubPt.sy + (mid.sy - hubPt.sy) * pkU * 2 }
         : { sx: mid.sx + (end.sx - mid.sx) * (pkU - 0.5) * 2, sy: mid.sy + (end.sy - mid.sy) * (pkU - 0.5) * 2 };
-      ctx.fillStyle = "#38bdf8"; ctx.beginPath(); ctx.arc(pk.sx, pk.sy, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#38bdf8"; ctx.beginPath(); ctx.arc(pk.sx, pk.sy, 2.2, 0, Math.PI * 2); ctx.fill();
     }
-    diamond(ctx, hubPt.sx, hubPt.sy, 52, 26, "rgba(14,165,233,0.14)", "#38bdf8", 1.4);
-    diamond(ctx, hubPt.sx, hubPt.sy, 26, 13, "rgba(52,211,153,0.16)", "#34d399", 1.2);
+    diamond(ctx, hubPt.sx, hubPt.sy, 44, 22, "rgba(14,165,233,0.14)", "#38bdf8", 1.4);
+    diamond(ctx, hubPt.sx, hubPt.sy, 22, 11, "rgba(52,211,153,0.16)", "#34d399", 1.2);
   } else {
     ctx.save(); ctx.setLineDash([4, 5]);
-    ctx.strokeStyle = day ? "rgba(2,132,199,0.22)" : "rgba(56,189,248,0.18)"; ctx.lineWidth = 1.4;
+    ctx.strokeStyle = day ? "rgba(2,132,199,0.22)" : "rgba(56,189,248,0.18)"; ctx.lineWidth = 1.3;
     for (const st of STATIONS) {
-      if (!st.clickable) continue;
       const sp = hdPt(st.gx, st.gy, 0.5);
       ctx.beginPath(); ctx.moveTo(hubPt.sx, hubPt.sy); ctx.lineTo(sp.sx, sp.sy); ctx.stroke();
     }
     ctx.restore();
-    diamond(ctx, hubPt.sx, hubPt.sy, 52, 26, day ? "rgba(203,213,225,0.52)" : "rgba(30,41,59,0.72)", day ? "#94a3b8" : "#334155", 1.2);
-    diamond(ctx, hubPt.sx, hubPt.sy, 28, 14, day ? "rgba(2,132,199,0.10)" : "rgba(56,189,248,0.14)", day ? "#0284c7" : "#38bdf8", 1);
+    diamond(ctx, hubPt.sx, hubPt.sy, 44, 22, day ? "rgba(203,213,225,0.52)" : "rgba(30,41,59,0.72)", day ? "#94a3b8" : "#334155", 1.2);
+    diamond(ctx, hubPt.sx, hubPt.sy, 24, 12, day ? "rgba(2,132,199,0.10)" : "rgba(56,189,248,0.14)", day ? "#0284c7" : "#38bdf8", 1);
   }
 
   // Wall AO Crease & Stuck Quarantine Glow
   ctx.strokeStyle = day ? "rgba(15,23,42,0.13)" : "rgba(0,0,0,0.50)"; ctx.lineWidth = 4;
   ctx.beginPath(); ctx.moveTo(leftC.sx, leftC.sy); ctx.lineTo(backC.sx, backC.sy); ctx.lineTo(rightC.sx, rightC.sy); ctx.stroke();
   if (alarmBlink) {
-    const alarmSt = STATIONS[6];
+    const alarmSt = getStationDef("stuck_alarm");
     const ap = hdPt(alarmSt.gx, alarmSt.gy);
-    const rad = ctx.createRadialGradient(ap.sx, ap.sy, 4, ap.sx, ap.sy, 112);
-    rad.addColorStop(0, "rgba(244, 63, 94, 0.42)"); rad.addColorStop(1, "rgba(244, 63, 94, 0)");
-    ctx.fillStyle = rad; ctx.fillRect(ap.sx - 114, ap.sy - 68, 228, 136);
+    const rad = ctx.createRadialGradient(ap.sx, ap.sy, 4, ap.sx, ap.sy, 108);
+    rad.addColorStop(0, "rgba(244, 63, 94, 0.44)"); rad.addColorStop(1, "rgba(244, 63, 94, 0)");
+    ctx.fillStyle = rad; ctx.fillRect(ap.sx - 110, ap.sy - 64, 220, 128);
   }
 }
 
@@ -711,12 +818,27 @@ function drawStation(
 ): void {
   const mat = hdPt(st.gx, st.gy, 0);
   if (st.clickable) {
-    const strokeCol = isSelected ? "#38bdf8" : isHovered ? "#f59e0b" : wTheme === "island" ? "rgba(180,148,95,0.45)" : "rgba(148,163,184,0.22)";
-    diamond(ctx, mat.sx, mat.sy, 46, 23, isSelected ? "rgba(56,189,248,0.14)" : null, strokeCol, isSelected || isHovered ? 2 : 1);
+    const isAlarm = st.id === "stuck_alarm";
+    const strokeCol = isSelected
+      ? "#38bdf8"
+      : isHovered
+        ? "#f59e0b"
+        : isAlarm && stuckActive
+          ? "rgba(244,63,94,0.68)"
+          : wTheme === "island"
+            ? "rgba(180,148,95,0.45)"
+            : "rgba(148,163,184,0.22)";
+    const fillCol = isSelected
+      ? "rgba(56,189,248,0.14)"
+      : isAlarm && stuckActive
+        ? "rgba(244,63,94,0.12)"
+        : null;
+    diamond(ctx, mat.sx, mat.sy, isAlarm ? 36 : 42, isAlarm ? 18 : 21, fillCol, strokeCol, isSelected || isHovered || (isAlarm && stuckActive) ? 2 : 1);
   }
 
-  const px = st.clickable ? Math.max(0.5, st.gx - 0.35) : st.gx;
-  const py = st.clickable ? Math.max(0.5, st.gy - 0.35) : st.gy;
+  const drawCoords = getPropDrawCoords(st);
+  const px = drawCoords.gx;
+  const py = drawCoords.gy;
   const { sx: x, sy: y } = hdPt(px, py, 0);
   const phase = tick * 0.22;
 
@@ -757,10 +879,7 @@ function drawStation(
         }
         return;
       case "waiting_couch":
-        prism(ctx, px - 0.08, py + 0.08, 0.82, 0.54, 9, "#ebdcb9", "#c4a873", "#a89060", "#5c3419");
-        ctx.fillStyle = "#78350f"; ctx.fillRect(x - 1.8, y - 32, 3.6, 23);
-        ctx.fillStyle = "#e11d48"; ctx.beginPath(); ctx.arc(x, y - 28, 19, Math.PI, 0); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = "#fff1f2"; ctx.beginPath(); ctx.moveTo(x, y - 47); ctx.lineTo(x - 6, y - 28); ctx.lineTo(x + 6, y - 28); ctx.closePath(); ctx.fill();
+        prism(ctx, px, py, 0.88, 0.72, 2, day ? "#e7dccb" : "#1c273b", day ? "#cbb99e" : "#141d2e", day ? "#b8a386" : "#0e1524", day ? "#94a3b8" : "#2dd4bf");
         return;
       case "stuck_alarm": {
         prism(ctx, px, py, 0.58, 0.58, 8, "#cbd5e1", "#94a3b8", "#64748b", "#475569");
@@ -841,13 +960,10 @@ function drawStation(
       return;
     }
     case "waiting_couch": {
-      const c = isCyb ? ["#1e293b", "#0f172a", "#070b14"] : ["#e07a5f", "#c45b43", "#8f3d2d"];
-      prism(ctx, px - 0.1, py + 0.1, 0.86, 0.54, 10, c[0], c[1], c[2], isCyb ? "#38bdf8" : null);
-      prism(ctx, px - 0.25, py + 0.02, 0.22, 0.54, 18, c[0], c[1], c[2]);
-      prism(ctx, px + 0.46, py - 0.14, 0.40, 0.40, 16, "#f8fafc", "#cbd5e1", "#64748b");
-      const bt = hdPt(px + 0.46, py - 0.14, 16);
-      rrect(ctx, bt.sx - 6, bt.sy - 11, 12, 10, 2); ctx.fillStyle = "#e2e8f0"; ctx.fill();
-      ctx.fillStyle = "#334155"; ctx.fillRect(bt.sx - 4, bt.sy - 5, 8, 3.5);
+      const topC = isSky ? "#7c4c30" : isCyb ? "#132036" : (day ? "#dfd4c3" : "#1a2234");
+      const sideL = isSky ? "#5c3419" : isCyb ? "#0c1628" : (day ? "#c4b6a2" : "#121827");
+      const sideR = isSky ? "#422411" : isCyb ? "#080f1d" : (day ? "#ab9b85" : "#0c111d");
+      prism(ctx, px, py, 0.90, 0.74, 2, topC, sideL, sideR, isCyb ? "rgba(56,189,248,0.35)" : null);
       return;
     }
     case "stuck_alarm": {
@@ -943,6 +1059,19 @@ function drawWorkerUnit(
   const bob = walking ? Math.abs(Math.sin(w.walkProgress * Math.PI * 6)) * 4.5 : (w.walkFrame ? 1.4 : 0);
   const blink = (tick + w.id.length * 7) % 38 === 37;
 
+  // Pulsing red halo for STUCK bots stationed at Alert
+  if (isStuck) {
+    const pulse = 0.55 + 0.35 * Math.sin(tick * 0.55);
+    const halo = ctx.createRadialGradient(cx, footY - 12, 3, cx, footY - 12, 26);
+    halo.addColorStop(0, `rgba(244, 63, 94, ${(0.42 * pulse).toFixed(2)})`);
+    halo.addColorStop(1, "rgba(244, 63, 94, 0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, footY - 12, 26, 0, Math.PI * 2);
+    ctx.fill();
+    diamond(ctx, cx, footY, 21, 10, "rgba(244, 63, 94, 0.16)", "#f43f5e", 1.8);
+  }
+
   if (wTheme === "cyber") {
     const hover = Math.sin(tick * 0.45 + w.id.length) * 2.2 + bob * 0.5;
     const y = footY - 8 - hover;
@@ -1026,6 +1155,169 @@ function drawWorkerUnit(
   drawWorkerProp(ctx, w.station, isStuck, cx, y - 14, w.facingLeft);
 }
 
+function strokeEdge(
+  ctx: CanvasRenderingContext2D,
+  a: { sx: number; sy: number },
+  b: { sx: number; sy: number },
+  col: string,
+  lw = 0.85,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(a.sx, a.sy);
+  ctx.lineTo(b.sx, b.sy);
+  ctx.strokeStyle = col;
+  ctx.lineWidth = lw;
+  ctx.stroke();
+}
+
+function drawWallSliceBox(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  wx: number,
+  wy: number,
+  z0: number,
+  h: number,
+  isX: boolean,
+  showStart: boolean,
+  showEnd: boolean,
+  topCol: string,
+  leftCol: string,
+  rightCol: string,
+  edgeStroke: string | null,
+): void {
+  const p00 = hdPt(cx - wx * 0.5, gyMin(cy, wy), z0);
+  const p10 = hdPt(cx + wx * 0.5, gyMin(cy, wy), z0);
+  const p11 = hdPt(cx + wx * 0.5, cy + wy * 0.5, z0);
+  const p01 = hdPt(cx - wx * 0.5, cy + wy * 0.5, z0);
+  const t00 = { sx: p00.sx, sy: p00.sy - h };
+  const t10 = { sx: p10.sx, sy: p10.sy - h };
+  const t11 = { sx: p11.sx, sy: p11.sy - h };
+  const t01 = { sx: p01.sx, sy: p01.sy - h };
+
+  if (isX) {
+    if (showEnd) quad(ctx, t01, t11, p11, p01, leftCol, null);
+    quad(ctx, t11, t10, p10, p11, rightCol, null);
+  } else {
+    quad(ctx, t01, t11, p11, p01, leftCol, null);
+    if (showEnd) quad(ctx, t11, t10, p10, p11, rightCol, null);
+  }
+  quad(ctx, t00, t10, t11, t01, topCol, null);
+
+  if (edgeStroke) {
+    if (isX) {
+      strokeEdge(ctx, t00, t01, edgeStroke);
+      strokeEdge(ctx, t10, t11, edgeStroke);
+      if (showStart) strokeEdge(ctx, t00, t10, edgeStroke);
+      if (showEnd) strokeEdge(ctx, t01, t11, edgeStroke);
+    } else {
+      strokeEdge(ctx, t00, t10, edgeStroke);
+      strokeEdge(ctx, t01, t11, edgeStroke);
+      if (showStart) strokeEdge(ctx, t00, t01, edgeStroke);
+      if (showEnd) strokeEdge(ctx, t10, t11, edgeStroke);
+    }
+  }
+}
+
+function gyMin(cy: number, wy: number): number {
+  return cy - wy * 0.5;
+}
+
+function drawOfficeWallSegment(
+  ctx: CanvasRenderingContext2D,
+  wTheme: WorkshopThemeId,
+  day: boolean,
+  seg: OfficeWallSlice,
+): void {
+  const cx = (seg.x1 + seg.x2) * 0.5;
+  const cy = (seg.y1 + seg.y2) * 0.5;
+  const isX = Math.abs(seg.x2 - seg.x1) < 0.01;
+  const segLen = Math.max(0.08, isX ? Math.abs(seg.y2 - seg.y1) : Math.abs(seg.x2 - seg.x1));
+  const showStart = seg.capStart ?? true;
+  const showEnd = seg.capEnd ?? true;
+  const solidPad = showEnd ? 0 : 0.008;
+  const padCx = isX ? cx : cx + solidPad * 0.5;
+  const padCy = isX ? cy + solidPad * 0.5 : cy;
+  const wx = isX ? 0.07 : segLen + solidPad;
+  const wy = isX ? segLen + solidPad : 0.07;
+  const gwx = isX ? 0.07 * 0.72 : segLen;
+  const gwy = isX ? segLen : 0.07 * 0.72;
+
+  const isSky = wTheme === "skyship";
+  const isIsl = wTheme === "island";
+  const isCyb = wTheme === "cyber";
+  const curbTop = isSky ? "#a16207" : isIsl ? (day ? "#d6b88d" : "#6e553b") : isCyb ? "#1e293b" : (day ? "#cbd5e1" : "#334155");
+  const curbL = isSky ? "#78350f" : isIsl ? (day ? "#b59164" : "#523d28") : isCyb ? "#0f172a" : (day ? "#94a3b8" : "#1e293b");
+  const curbR = isSky ? "#5c270a" : isIsl ? (day ? "#9c794e" : "#3f2e1d") : isCyb ? "#070b14" : (day ? "#64748b" : "#0f172a");
+  const glassTop = isSky ? "rgba(254,240,138,0.24)" : isIsl ? "rgba(186,230,253,0.24)" : isCyb ? "rgba(56,189,248,0.24)" : (day ? "rgba(148,163,184,0.28)" : "rgba(125,211,252,0.20)");
+  const glassSide = isSky ? "rgba(234,179,8,0.18)" : isIsl ? "rgba(125,211,252,0.18)" : isCyb ? "rgba(14,165,233,0.18)" : (day ? "rgba(100,116,139,0.20)" : "rgba(56,189,248,0.14)");
+  const glassStroke = isSky ? "rgba(234,179,8,0.55)" : isIsl ? "rgba(125,211,252,0.45)" : isCyb ? "rgba(34,211,238,0.55)" : (day ? "rgba(100,116,139,0.45)" : "rgba(148,163,184,0.42)");
+
+  // Low sill + flush frosted cutaway glass (no internal septa/seams) + longitudinal top rail
+  drawWallSliceBox(ctx, padCx, padCy, wx, wy, 0, 9, isX, showStart, showEnd, curbTop, curbL, curbR, isCyb ? "#38bdf8" : null);
+  drawWallSliceBox(ctx, cx, cy, gwx, gwy, 9, 15, isX, showStart, showEnd, glassTop, glassSide, glassSide, null);
+  drawWallSliceBox(ctx, padCx, padCy, wx, wy, 24, 3, isX, showStart, showEnd, curbTop, curbL, curbR, glassStroke);
+}
+
+function drawBotHomeDesk(
+  ctx: CanvasRenderingContext2D,
+  wTheme: WorkshopThemeId,
+  day: boolean,
+  desk: BotHomeDesk,
+  occupied: boolean,
+  tick: number,
+): void {
+  const dx = desk.gx - 0.14;
+  const dy = desk.gy - 0.14;
+  const isSky = wTheme === "skyship";
+  const isIsl = wTheme === "island";
+  const isCyb = wTheme === "cyber";
+  const dTop = isSky ? "#b46d3d" : isIsl ? (day ? "#e0c29a" : "#7c5838") : isCyb ? "#1e293b" : (day ? "#e2e8f0" : "#475569");
+  const dL = isSky ? "#7c4222" : isIsl ? (day ? "#bd9b6c" : "#5c3f26") : isCyb ? "#0f172a" : (day ? "#cbd5e1" : "#334155");
+  const dR = isSky ? "#592c14" : isIsl ? (day ? "#9c7a4e" : "#452e1b") : isCyb ? "#090f1c" : (day ? "#94a3b8" : "#1e293b");
+  const stroke = isCyb ? "rgba(56,189,248,0.5)" : isSky ? "#eab308" : null;
+
+  prism(ctx, dx, dy, 0.44, 0.30, 10, dTop, dL, dR, stroke, 0);
+  const topPt = hdPt(dx - 0.04, dy - 0.05, 10);
+  ctx.fillStyle = "#1e293b";
+  ctx.fillRect(topPt.sx - 1.5, topPt.sy - 3, 3, 3);
+  rrect(ctx, topPt.sx - 8, topPt.sy - 12, 16, 9.5, 2);
+  ctx.fillStyle = "#080c16";
+  ctx.fill();
+  ctx.strokeStyle = occupied ? "#34d399" : (isCyb ? "#38bdf8" : "#475569");
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  if (occupied) {
+    const glow = (tick + desk.slot) % 6 < 3 ? "#34d399" : "#10b981";
+    ctx.fillStyle = glow;
+    ctx.fillRect(topPt.sx - 5.5, topPt.sy - 9.5, 11, 4.5);
+  } else {
+    ctx.fillStyle = "rgba(148, 163, 184, 0.25)";
+    ctx.fillRect(topPt.sx - 5.5, topPt.sy - 9.5, 11, 4.5);
+    ctx.fillStyle = "#f59e0b";
+    ctx.fillRect(topPt.sx + 3.5, topPt.sy - 6, 2, 1.5);
+  }
+}
+
+export function isWorkerDimmedBySpotlight(
+  w: WorkshopWorkerState,
+  state: Pick<RenderFrameState, "spotlightEnabled" | "selectedTarget" | "hoveredTarget">,
+): boolean {
+  if (!(state.spotlightEnabled ?? true)) return false;
+  const statusUpper = (w.status || "").toUpperCase();
+  const isStuck =
+    w.stage === "stuck" ||
+    statusUpper === "STUCK" ||
+    statusUpper === "ERROR" ||
+    Boolean(w.blockedReason);
+  if (isStuck) return false;
+  if (w.station !== "waiting_couch" || w.walkProgress < 1) return false;
+  if (state.selectedTarget?.kind === "worker" && state.selectedTarget.workerId === w.id) return false;
+  if (state.hoveredTarget?.kind === "worker" && state.hoveredTarget.workerId === w.id) return false;
+  return true;
+}
+
 export function renderWorkshopFrame(
   ctx: CanvasRenderingContext2D,
   state: RenderFrameState,
@@ -1033,32 +1325,85 @@ export function renderWorkshopFrame(
 ): void {
   const wTheme: WorkshopThemeId = state.workshopTheme ?? "studio";
   const day = state.theme === "light";
-  const stuckActive = state.stuckCount > 0 || state.workers.some((w) => w.stage === "stuck" || w.status.toUpperCase() === "STUCK" || Boolean(w.blockedReason));
+  const stuckActive =
+    state.stuckCount > 0 ||
+    state.workers.some(
+      (w) =>
+        w.stage === "stuck" ||
+        w.status.toUpperCase() === "STUCK" ||
+        w.status.toUpperCase() === "ERROR" ||
+        Boolean(w.blockedReason),
+    );
 
   const testingNow = state.workers.some((w) => w.station === "test_rig");
   const readyNow = state.workers.some((w) => w.station === "ready_shelf");
 
   drawThemeEnvironment(ctx, wTheme, day, state.idleTick, stuckActive);
 
-  // Corner decor slots keep clear of workers ([0.45, 6.25]) and island cove ([6..7, 6..7])
-  const queue: Array<{ kind: "decor" | "prop" | "worker"; depth: number; gx?: number; gy?: number; st?: StationDef; w?: WorkshopWorkerState }> = [
-    { kind: "decor", depth: 0.7 + 6.4, gx: 0.7, gy: 6.4 },
-    { kind: "decor", depth: wTheme === "island" ? 6.4 + 0.7 : 6.4 + 6.4, gx: 6.4, gy: wTheme === "island" ? 0.7 : 6.4 },
+  // Corner decor slots keep clear of workers, pods, and island cove ([7..8, 7..8])
+  const queue: Array<{
+    kind: "decor" | "prop" | "worker" | "wall" | "home_desk";
+    depth: number;
+    gx?: number;
+    gy?: number;
+    st?: StationDef;
+    w?: WorkshopWorkerState;
+    wallSeg?: OfficeWallSlice;
+    desk?: BotHomeDesk;
+    occupied?: boolean;
+    dimmed?: boolean;
+  }> = [
+    { kind: "decor", depth: 0.55 + 7.40, gx: 0.55, gy: 7.40 },
+    { kind: "decor", depth: 7.40 + 0.55, gx: 7.40, gy: 0.55 },
   ];
 
+  for (const wallSeg of OFFICE_WALLS) {
+    for (const slice of subdivideOfficeWall(wallSeg)) {
+      queue.push({ kind: "wall", depth: computeOfficeWallDepth(slice), wallSeg: slice });
+    }
+  }
+
+  // Dynamic home desks: enqueue ONLY desks belonging to currently visible workers (0 orphan desks).
+  for (const w of state.workers) {
+    const desk: BotHomeDesk = {
+      slot: w.slotIndex,
+      pod: podForDepartment(w.department),
+      gx: w.homeDeskGx,
+      gy: w.homeDeskGy,
+      label: w.name,
+    };
+    const occupied =
+      w.station === "waiting_couch" &&
+      w.walkProgress >= 1 &&
+      Math.hypot(w.x - w.homeDeskGx, w.y - w.homeDeskGy) < 0.25;
+    const dimmed = isWorkerDimmedBySpotlight(w, state);
+    queue.push({ kind: "home_desk", depth: computeHomeDeskDepth(desk), desk, occupied, dimmed });
+  }
+
   for (const st of STATIONS) {
-    const dx = st.clickable ? Math.max(0.5, st.gx - 0.35) : st.gx;
-    const dy = st.clickable ? Math.max(0.5, st.gy - 0.35) : st.gy;
-    queue.push({ kind: "prop", depth: dx + dy, st });
+    const dc = getPropDrawCoords(st);
+    queue.push({ kind: "prop", depth: dc.gx + dc.gy, st });
   }
   for (const w of state.workers) {
-    queue.push({ kind: "worker", depth: w.x + w.y + 0.06, w });
+    const dimmed = isWorkerDimmedBySpotlight(w, state);
+    queue.push({ kind: "worker", depth: w.x + w.y, w, dimmed });
   }
   queue.sort((a, b) => a.depth - b.depth);
 
   for (const item of queue) {
     if (item.kind === "decor" && item.gx !== undefined && item.gy !== undefined) {
       drawCornerDecor(ctx, wTheme, item.gx, item.gy, day, state.idleTick);
+    } else if (item.kind === "wall" && item.wallSeg) {
+      drawOfficeWallSegment(ctx, wTheme, day, item.wallSeg);
+    } else if (item.kind === "home_desk" && item.desk) {
+      if (item.dimmed) {
+        ctx.save();
+        ctx.globalAlpha = SPOTLIGHT_IDLE_ALPHA;
+        drawBotHomeDesk(ctx, wTheme, day, item.desk, Boolean(item.occupied), state.idleTick);
+        ctx.restore();
+      } else {
+        drawBotHomeDesk(ctx, wTheme, day, item.desk, Boolean(item.occupied), state.idleTick);
+      }
     } else if (item.kind === "prop" && item.st) {
       const sel = state.selectedTarget?.kind === "station" && state.selectedTarget.station === item.st.id;
       const hov = state.hoveredTarget?.kind === "station" && state.hoveredTarget.station === item.st.id;
@@ -1066,7 +1411,14 @@ export function renderWorkshopFrame(
     } else if (item.kind === "worker" && item.w) {
       const sel = state.selectedTarget?.kind === "worker" && state.selectedTarget.workerId === item.w.id;
       const hov = state.hoveredTarget?.kind === "worker" && state.hoveredTarget.workerId === item.w.id;
-      drawWorkerUnit(ctx, wTheme, item.w, state.idleTick, sel, hov);
+      if (item.dimmed) {
+        ctx.save();
+        ctx.globalAlpha = SPOTLIGHT_IDLE_ALPHA;
+        drawWorkerUnit(ctx, wTheme, item.w, state.idleTick, sel, hov);
+        ctx.restore();
+      } else {
+        drawWorkerUnit(ctx, wTheme, item.w, state.idleTick, sel, hov);
+      }
     }
   }
 

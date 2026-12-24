@@ -39,6 +39,135 @@ PROTECTED_BASENAMES: frozenset[str] = frozenset(
         "yarn.lock",
     }
 )
+GENERATED_BUNDLE_SUFFIXES: tuple[str, ...] = (
+    ".bundle.js",
+    ".bundle.mjs",
+    ".bundle.cjs",
+    ".min.js",
+    ".min.css",
+    ".js.map",
+    ".css.map",
+)
+
+
+_PROTECTED_BASENAMES_LOWER: frozenset[str] = frozenset(name.lower() for name in PROTECTED_BASENAMES)
+
+
+def is_generated_bundle_path(rel_path: str | None) -> bool:
+    """Return True for compiled/minified bundle outputs excluded from `S_blast` size penalties."""
+    if not isinstance(rel_path, str):
+        return False
+    norm = rel_path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+    if any(norm.startswith(prefix) or f"/{prefix}" in norm for prefix in PROTECTED_PATH_PREFIXES):
+        return False
+    name_lower = PurePosixPath(norm).name.lower()
+    if name_lower in _PROTECTED_BASENAMES_LOWER:
+        return False
+    return any(name_lower.endswith(sfx) and len(name_lower) > len(sfx) for sfx in GENERATED_BUNDLE_SUFFIXES)
+
+
+def _unescape_git_c_quoted(raw: str) -> str:
+    """Decode git C-quoted path escapes (octal UTF-8 bytes & backslash escapes)."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if "0" <= nxt <= "7":
+                oct_digits = nxt
+                j = i + 2
+                while j < min(n, i + 4) and "0" <= raw[j] <= "7":
+                    oct_digits += raw[j]
+                    j += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+                i = j
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _extract_diff_header_path(header_line: str, prefix: str) -> str | None:
+    raw = header_line[4:].split("\t", 1)[0].strip()
+    if not raw or raw == "/dev/null":
+        return None
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        raw = _unescape_git_c_quoted(raw[1:-1])
+    if raw.startswith(prefix):
+        raw = raw[len(prefix) :]
+    return raw.strip() or None
+
+
+def count_effective_patch_loc(patch_text: str) -> int:
+    """Count added/removed diff LOC excluding compiled/minified bundle files (falls back to raw LOC if bundle-only)."""
+    if not patch_text:
+        return 0
+    lines = patch_text.splitlines()
+    has_hunk_markers = any(ln.startswith("@@ ") for ln in lines)
+    in_hunk = not has_hunk_markers
+    rem_old = 0
+    rem_new = 0
+    current_path: str | None = None
+    pending_old_path: str | None = None
+    raw_loc = 0
+    effective_loc = 0
+
+    for line in lines:
+        if has_hunk_markers and in_hunk and rem_old <= 0 and rem_new <= 0:
+            in_hunk = False
+        if line.startswith("diff --git "):
+            in_hunk = False
+            rem_old = rem_new = 0
+            current_path = None
+            pending_old_path = None
+            continue
+        if line.startswith("--- ") and not in_hunk:
+            pending_old_path = _extract_diff_header_path(line, "a/")
+            continue
+        if line.startswith("+++ ") and not in_hunk:
+            new_p = _extract_diff_header_path(line, "b/")
+            current_path = new_p or pending_old_path
+            continue
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match is not None:
+            in_hunk = True
+            rem_old = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            rem_new = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            continue
+        if line == "-- " and (not in_hunk or (rem_old <= 0 and rem_new <= 0)):
+            in_hunk = False
+            continue
+        if not in_hunk:
+            continue
+        if not has_hunk_markers and (line.startswith("@@ ") or _DIFF_HEADER_RE.match(line)):
+            continue
+        if line.startswith(" "):
+            rem_old = max(0, rem_old - 1)
+            rem_new = max(0, rem_new - 1)
+            continue
+        if line.startswith("+"):
+            rem_new = max(0, rem_new - 1)
+            raw_loc += 1
+            if not is_generated_bundle_path(current_path):
+                effective_loc += 1
+        elif line.startswith("-"):
+            rem_old = max(0, rem_old - 1)
+            raw_loc += 1
+            if not is_generated_bundle_path(current_path):
+                effective_loc += 1
+
+    return effective_loc if effective_loc > 0 else raw_loc
 
 ROLE_CRITICALITY: dict[str, int] = {
     "security_hunter": 0,
@@ -286,7 +415,8 @@ def compute_s_blast(
 ) -> float:
     """Compute normalized blast radius penalty `S_blast` in `0.0..1.0`."""
     blast = max(0.0, min(1.0, float(outside_module_ast_ratio)))
-    if len(files_touched) > 4:
+    effective_files = [p for p in files_touched if not is_generated_bundle_path(p)]
+    if len(effective_files) > 4:
         blast += 0.25
     if _touches_protected_path(files_touched):
         blast += 0.30
@@ -301,6 +431,7 @@ def score_proposal(
     role: str,
     s_test: int,
     patch_text: str,
+    is_digest: bool = False,
     blast_radius_loc: int = 0,
     files_touched: Sequence[str] = (),
     outside_module_ast_ratio: float = 0.0,
@@ -333,9 +464,15 @@ def score_proposal(
         files_touched=files_tuple,
         recent_blame_deleted=recent_blame_deleted,
     )
-    s_diff = compute_s_diff(patch_text)
+    valid_digest = bool(is_digest and role == "project_researcher" and not str(patch_text or "").strip())
+    if valid_digest:
+        s_diff = 1.0 if binary_test == 1 else 0.0
+        if binary_test == 1:
+            strength = max(strength, 1.0)
+    else:
+        s_diff = compute_s_diff(patch_text)
 
-    if s_diff == 0.0:
+    if s_diff == 0.0 and not valid_digest:
         return JudgeResult(
             proposal_id=proposal_id,
             role=role,
