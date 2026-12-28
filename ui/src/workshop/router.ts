@@ -15,6 +15,35 @@ import type { FloorFilterMode, RoleId, StationId, WorkshopWorkerState } from "./
 
 export const WALK_DURATION_MS = 2400;
 export const BUBBLE_DURATION_MS = 3000;
+export const SIM_STAGES: readonly BotStage[] = [
+  "pulling_inbox",
+  "worktree",
+  "running_tests",
+  "scoring",
+  "ready",
+  "idle",
+];
+export const SIM_MOVE_GAP_MS = 5000;
+export const SIM_SINGLE_BOT_STEP_MS = WALK_DURATION_MS + SIM_MOVE_GAP_MS; // 7400ms (2.4s walk + 5.0s work dwell)
+export const SIM_MAX_STAGGER_GROUPS = 3;
+
+export function getSimulateIntervalMs(eligibleCount: number): number {
+  return eligibleCount <= 1 ? SIM_SINGLE_BOT_STEP_MS : SIM_MOVE_GAP_MS;
+}
+
+export function computeSimulatedStage(
+  eligibleIndex: number,
+  eligibleCount: number,
+  tick: number,
+): BotStage {
+  if (eligibleCount <= 0 || eligibleIndex < 0 || tick < 0) return "idle";
+  const groups = Math.max(1, Math.min(eligibleCount, SIM_MAX_STAGGER_GROUPS));
+  const group = eligibleIndex % groups;
+  if (tick < group) return "idle";
+  const advances = Math.floor((tick - group) / groups);
+  const startOffset = Math.floor(eligibleIndex / groups) % 4;
+  return SIM_STAGES[(startOffset + advances) % SIM_STAGES.length];
+}
 
 const ACTIVE_NON_IDLE_STAGES = new Set<BotStage>([
   "pulling_inbox",

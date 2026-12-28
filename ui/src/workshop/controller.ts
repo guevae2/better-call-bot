@@ -12,7 +12,13 @@ import {
 } from "./geometry.ts";
 import { hitTestWorkshop } from "./hitTest.ts";
 import { HD_H, HD_SCALE, HD_W, renderWorkshopFrame, resolveBotAppearance } from "./renderer.ts";
-import { filterVisibleWorkshopBots, getStationWorkerCounts, isSprintFocusActive } from "./router.ts";
+import {
+  computeSimulatedStage,
+  filterVisibleWorkshopBots,
+  getSimulateIntervalMs,
+  getStationWorkerCounts,
+  isSprintFocusActive,
+} from "./router.ts";
 import type {
   FloorFilterMode,
   HitTarget,
@@ -143,6 +149,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   let simulateRunning = false;
   let simulateTick = 0;
   let simulateTimer: number | null = null;
+  let simulateIntervalMs = 0;
   let lastInspectorTrigger: HTMLElement | null = null;
   let lastInspectorFocusKey: string | null = null;
   let lastInspectorStationId: string | null = null;
@@ -211,7 +218,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       type: "button",
       className: "bcb-btn bcb-btn-sm",
       dataset: { focusKey: "workshop:simulate-toggle" },
-      attrs: { "aria-pressed": "false", title: "Preview bot movement on the floor (read-only)" },
+      attrs: { "aria-pressed": "false", title: "Preview staggered bot movement on the floor (5s gap, read-only)" },
     },
     "Simulate",
   );
@@ -1630,21 +1637,55 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }
   });
 
-  const SIM_STAGES: readonly string[] = ["pulling_inbox", "worktree", "running_tests", "scoring", "ready", "idle"];
-
   function stopSimulate(): void {
     simulateRunning = false;
+    simulateTick = 0;
+    simulateIntervalMs = 0;
     if (simulateTimer !== null) {
       window.clearInterval(simulateTimer);
       simulateTimer = null;
     }
   }
 
+  function scheduleSimulateTimer(eligibleCount: number): void {
+    const nextIntervalMs = getSimulateIntervalMs(eligibleCount);
+    if (simulateTimer !== null && simulateIntervalMs === nextIntervalMs) {
+      return;
+    }
+    if (simulateTimer !== null) {
+      window.clearInterval(simulateTimer);
+      simulateTimer = null;
+    }
+    simulateIntervalMs = nextIntervalMs;
+    simulateTimer = window.setInterval(() => {
+      if (controllerDisposed) {
+        stopSimulate();
+        return;
+      }
+      if (!lastBots.some(isSimEligible)) {
+        stopSimulate();
+        applyFloorFilterAndSync();
+        return;
+      }
+      simulateTick += 1;
+      applyFloorFilterAndSync();
+    }, nextIntervalMs);
+  }
+
   function applyFloorFilterAndSync(): void {
+    const eligibleCount = lastBots.reduce((acc, b) => acc + (isSimEligible(b) ? 1 : 0), 0);
+    if (simulateRunning) {
+      if (eligibleCount === 0) {
+        stopSimulate();
+      } else {
+        scheduleSimulateTimer(eligibleCount);
+      }
+    }
+    let eligibleIdx = 0;
     const sourceBots = simulateRunning
-      ? lastBots.map((b, idx) =>
+      ? lastBots.map((b) =>
           isSimEligible(b)
-            ? { ...b, stage: SIM_STAGES[(simulateTick + idx) % SIM_STAGES.length] as BotFleetItem["stage"] }
+            ? { ...b, stage: computeSimulatedStage(eligibleIdx++, eligibleCount, simulateTick) }
             : b,
         )
       : lastBots;
@@ -1700,24 +1741,13 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     if (simulateRunning) {
       stopSimulate();
     } else {
-      if (!lastBots.some(isSimEligible)) {
+      const eligibleCount = lastBots.reduce((acc, b) => acc + (isSimEligible(b) ? 1 : 0), 0);
+      if (eligibleCount === 0) {
         return;
       }
       simulateRunning = true;
-      simulateTick = 1;
-      simulateTimer = window.setInterval(() => {
-        if (controllerDisposed) {
-          stopSimulate();
-          return;
-        }
-        if (!lastBots.some(isSimEligible)) {
-          stopSimulate();
-          applyFloorFilterAndSync();
-          return;
-        }
-        simulateTick += 1;
-        applyFloorFilterAndSync();
-      }, 1500);
+      simulateTick = 0;
+      scheduleSimulateTimer(eligibleCount);
     }
     applyFloorFilterAndSync();
   });

@@ -44,8 +44,14 @@ import {
 } from "./src/workshop/renderer.ts";
 import {
   BUBBLE_DURATION_MS,
+  SIM_MAX_STAGGER_GROUPS,
+  SIM_MOVE_GAP_MS,
+  SIM_SINGLE_BOT_STEP_MS,
+  SIM_STAGES,
   WALK_DURATION_MS,
+  computeSimulatedStage,
   filterVisibleWorkshopBots,
+  getSimulateIntervalMs,
   isSprintFocusActive,
   mapBotToStation,
   mapRole,
@@ -2579,6 +2585,121 @@ test("FR-P17-DOM: Sample C Guided Command Rail, Sprint Stepper, Clean Now, Inbox
   } finally {
     globalThis.dispatchEvent(new shim.FakeEvent("pagehide"));
     await new Promise((r) => setTimeout(r, 25));
+    shim.restore();
+  }
+});
+
+test("Workshop Simulate pacing uses 5s staggered gaps and realistic per-station dwell", async () => {
+  // 1. Pure timing & stagger invariants
+  assert.equal(SIM_MOVE_GAP_MS, 5000);
+  assert.equal(SIM_SINGLE_BOT_STEP_MS, WALK_DURATION_MS + SIM_MOVE_GAP_MS);
+  assert.equal(SIM_SINGLE_BOT_STEP_MS, 7400);
+  assert.equal(SIM_MAX_STAGGER_GROUPS, 3);
+  assert.equal(getSimulateIntervalMs(1), 7400);
+  assert.equal(getSimulateIntervalMs(2), 5000);
+  assert.equal(getSimulateIntervalMs(7), 5000);
+
+  // Single bot advances +1 per tick starting on an active station (never skipping)
+  assert.equal(computeSimulatedStage(0, 1, 0), SIM_STAGES[0]);
+  assert.equal(computeSimulatedStage(0, 1, 1), SIM_STAGES[1]);
+  assert.equal(computeSimulatedStage(0, 1, 5), SIM_STAGES[5]);
+  assert.equal(computeSimulatedStage(0, 1, 6), SIM_STAGES[0]);
+
+  // N=2 and N=6: on tick 0 only Group 0 leaves idle; each subsequent 5s tick changes ONLY 1 staggered group
+  for (const n of [2, 6]) {
+    const groups = Math.min(n, SIM_MAX_STAGGER_GROUPS);
+    let prev = Array.from({ length: n }, (_, i) => computeSimulatedStage(i, n, 0));
+    for (let i = 0; i < n; i += 1) {
+      if (i % groups === 0) {
+        assert.notEqual(prev[i], "idle", `Group 0 bot ${i} must start moving on tick 0`);
+      } else {
+        assert.equal(prev[i], "idle", `Later group bot ${i} must wait at desk on tick 0`);
+      }
+    }
+    for (let tick = 1; tick <= 9; tick += 1) {
+      const next = Array.from({ length: n }, (_, i) => computeSimulatedStage(i, n, tick));
+      const activeGroup = tick % groups;
+      for (let i = 0; i < n; i += 1) {
+        if (i % groups === activeGroup) {
+          assert.notEqual(next[i], prev[i], `Active group bot ${i} must advance on tick ${tick}`);
+        } else {
+          assert.equal(next[i], prev[i], `Resting group bot ${i} must stay working on tick ${tick}`);
+        }
+      }
+      prev = next;
+    }
+  }
+
+  // 2. Runtime DOM test: 5000ms interval, STUCK untouched, staggered callouts, clean interval teardown
+  ensureTsLoaderHooks();
+  const shim = installNodeDomShim();
+  const origSetInterval = globalThis.window.setInterval;
+  const origClearInterval = globalThis.window.clearInterval;
+  const scheduled = [];
+  const cleared = [];
+  let nextTimerId = 100;
+  globalThis.window.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.window.clearInterval = (id) => {
+    cleared.push(id);
+  };
+  try {
+    const { createWorkshopController } = await import("./src/workshop/controller.ts");
+    const ctrl = createWorkshopController({
+      initialTheme: "dark",
+      initialWorkshopTheme: "studio",
+      onOpenMorningReview: () => {},
+      onOpenFleet: () => {},
+      onAddBotInFleet: () => {},
+    });
+    ctrl.syncSnapshot({
+      bots: [
+        { bot_key: "r::b0", name: "bot-zero", role: "bug_hunter", enabled: true, status: "ok", stage: "idle", runs_today: 0, last_run_at: null },
+        { bot_key: "r::b1", name: "bot-one", role: "security_hunter", enabled: true, status: "ok", stage: "idle", runs_today: 0, last_run_at: null },
+        { bot_key: "r::b2", name: "bot-two", role: "project_researcher", enabled: true, status: "ok", stage: "idle", runs_today: 0, last_run_at: null },
+        { bot_key: "r::stuck", name: "bot-stuck", role: "bug_hunter", enabled: true, status: "STUCK", stage: "stuck", runs_today: 2, last_run_at: null },
+      ],
+      proposals: [],
+      exceptions: [],
+    });
+
+    const simBtn = ctrl.element.querySelector('[data-focus-key="workshop:simulate-toggle"]');
+    assert.ok(simBtn);
+    simBtn.click();
+    assert.equal(simBtn.textContent, "Pause Sim");
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 5000, "Multi-bot Simulate must tick every 5000ms (not 1500ms)");
+
+    // Tick 0: only bot-zero (Group 0) moves off idle; bot-stuck stays stuck; bot-one & bot-two stay quiet
+    const calloutsTick0 = ctrl.element.querySelector(".bcb-workshop-callouts")?.textContent || "";
+    assert.match(calloutsTick0, /bot-zero/);
+    assert.match(calloutsTick0, /bot-stuck/);
+    assert.equal(/bot-one/.test(calloutsTick0), false, "bot-one must wait 5s before moving");
+    assert.equal(/bot-two/.test(calloutsTick0), false, "bot-two must wait 10s before moving");
+
+    // Tick 1 (+5s): bot-one activates while bot-zero remains working and bot-two still waits
+    scheduled[0].fn();
+    const calloutsTick1 = ctrl.element.querySelector(".bcb-workshop-callouts")?.textContent || "";
+    assert.match(calloutsTick1, /bot-zero/);
+    assert.match(calloutsTick1, /bot-one/);
+    assert.equal(/bot-two/.test(calloutsTick1), false, "bot-two must wait until tick 2 (+10s)");
+
+    // Clicking Pause Sim clears the interval cleanly
+    simBtn.click();
+    assert.equal(simBtn.textContent, "Simulate");
+    assert.deepEqual(cleared, [scheduled[0].id]);
+
+    // Restart and confirm dispose() also clears the timer
+    simBtn.click();
+    assert.equal(scheduled.length, 2);
+    ctrl.dispose();
+    assert.equal(cleared.includes(scheduled[1].id), true);
+  } finally {
+    globalThis.window.setInterval = origSetInterval;
+    globalThis.window.clearInterval = origClearInterval;
     shim.restore();
   }
 });
