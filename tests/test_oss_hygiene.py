@@ -83,12 +83,13 @@ def test_standard_open_source_files_and_metadata() -> None:
         assert path.read_text(encoding="utf-8").strip(), f"Empty open-source file: {rel}"
 
     license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
-    assert "MIT License" in license_text
+    assert "Apache License" in license_text
+    assert "Version 2.0, January 2004" in license_text
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
     assert project["version"] == __version__
-    assert project.get("license") == "MIT"
+    assert project.get("license") == "Apache-2.0"
     assert project.get("authors"), "pyproject.toml must declare [project].authors"
     assert project.get("keywords"), "pyproject.toml must declare [project].keywords"
     urls = project.get("urls", {})

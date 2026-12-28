@@ -87,4 +87,4 @@ bcb-mcp --data-dir ~/.local/share/better-call-bot
 - Architecture & security model (`G1`–`G18`): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - Master & phase specifications: [`SPEC.md`](SPEC.md) and [`docs/specs/README.md`](docs/specs/README.md)
 - Companion skills: [`skills/better-call-bot/SKILL.md`](skills/better-call-bot/SKILL.md) and [`skills/bcb/SKILL.md`](skills/bcb/SKILL.md)
-- Agent & contributor guides: [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md), and [`LICENSE`](LICENSE) (MIT)
+- Agent & contributor guides: [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md), and [`LICENSE`](LICENSE) (Apache-2.0)
