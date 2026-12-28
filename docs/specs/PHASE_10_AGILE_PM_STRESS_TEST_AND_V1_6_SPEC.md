@@ -9,10 +9,10 @@ Running the full agile pipeline (`research -> plan -> validate -> build -> audit
 ---
 
 ### 1. Assumptions
-- **BCB `v1.5.0` Engine Unmodified Baseline:** `/home/ed/Dev/better-call-bot` runs verified `v1.5.0` (`344/344` `pytest`, `11/11` `ui/test.mjs`, `bcb 1.5.0` global CLI wrapper, `7`-tool MCP contract intact).
+- **BCB `v1.5.0` Engine Unmodified Baseline:** `/path/to/better-call-bot` runs verified `v1.5.0` (`344/344` `pytest`, `11/11` `ui/test.mjs`, `bcb 1.5.0` global CLI wrapper, `7`-tool MCP contract intact).
 - **Host Execution Mode (`llm_backend: ide`):** Because BCB's headless `--from-inbox` dispatcher skips tasks containing `bot_execution_id` to prevent runaway autonomous loops, Phases 10A–10C execute via an IDE Swarm orchestrator (`project-manager`) calling `bcb stage`, `bcb worktree`, `bcb submit`, and `bcb status` against an initialized target Git repository.
 - **Git & Test Prerequisites:** The target repository has a clean `main` branch (`HEAD` commit exists, zero uncommitted edits outside `.bcb/` and `.bots/`), and its `.bcb/config.yaml` specifies an executable `oracle.test_command` (`["node", "--test"]`, `["pytest", "-q"]`, etc.).
-- **No Unapproved BCB Edits:** Zero runtime Python or UI code under `/home/ed/Dev/better-call-bot` is modified during Phases 10A–10C; `/home/ed/Dev/better-call-bot` receives only documentation/spec artifacts until Phase 10D is approved.
+- **No Unapproved BCB Edits:** Zero runtime Python or UI code under `/path/to/better-call-bot` is modified during Phases 10A–10C; `/path/to/better-call-bot` receives only documentation/spec artifacts until Phase 10D is approved.
 - **Open Inputs Required Before Run:** The exact target workspace path, target build feature, and trigger surface (`UI Summon` vs active IDE chat) remain pending user confirmation (see **Open Questions**).
 
 ---
@@ -26,9 +26,9 @@ Running the full agile pipeline (`research -> plan -> validate -> build -> audit
   - **Phase 10B (Live Agile PM Loop & Friction Telemetry):** Execute the 6-phase agile workflow using the IDE Swarm CLI bridge with shared single-worktree handoff, bounded loops (`MAX_SPEC_LOOPS = 2`, `MAX_AUDIT_LOOPS = 3`), live Workshop/Fleet telemetry, single Morning Review proposal submission, and JSONL friction logging.
   - **Phase 10C (Field Study Synthesis):** Aggregate telemetry into `docs/specs/V1_5_FIELD_STUDY_REPORT.md`, separating live-observed `v1.5.0` weaknesses from pre-existing UX findings and proposing quantified `v1.6.0` requirements.
 - **Out-of-Scope:**
-  - **Phase 10D (`v1.6.0` Implementation):** Any code edits inside `/home/ed/Dev/better-call-bot/src/` or `/home/ed/Dev/better-call-bot/ui/` (deferred behind explicit user approval after Phase 10C).
+  - **Phase 10D (`v1.6.0` Implementation):** Any code edits inside `/path/to/better-call-bot/src/` or `/path/to/better-call-bot/ui/` (deferred behind explicit user approval after Phase 10C).
   - **Headless Autonomous Bot-to-Bot Chaining:** Running `bcb run --from-inbox` between bots in `auto` mode.
-  - **Git Commits/Pushes in BCB Repo:** Committing or pushing `/home/ed/Dev/better-call-bot` without explicit user approval.
+  - **Git Commits/Pushes in BCB Repo:** Committing or pushing `/path/to/better-call-bot` without explicit user approval.
 
 ---
 
@@ -62,7 +62,7 @@ Running the full agile pipeline (`research -> plan -> validate -> build -> audit
 #### Phase 10C — Field Study Synthesis (`v1.5.0 -> v1.6.0`)
 13. Read all entries in `.bcb/sprint/<sprint-id>/v1_5_friction_log.jsonl` plus actual git/ledger outcomes from `.bcb/audit.jsonl` and `.bcb/bot-ledger.json`.
 14. Categorize each confirmed weakness by root cause (Workflow Orchestration, CLI/Gate Friction, Worktree Handoff, UI/Workshop Observability, Guard/Cooldown Coupling) and separate live-observed findings from pre-existing UX notes.
-15. Author and lint-validate `docs/specs/V1_5_FIELD_STUDY_REPORT.md` inside `/home/ed/Dev/better-call-bot/docs/specs/` ranking concrete `v1.6.0` requirement candidates by severity (`P0`/`P1`/`P2`).
+15. Author and lint-validate `docs/specs/V1_5_FIELD_STUDY_REPORT.md` inside `/path/to/better-call-bot/docs/specs/` ranking concrete `v1.6.0` requirement candidates by severity (`P0`/`P1`/`P2`).
 
 #### Phase 10D — Gate to `v1.6.0` Implementation
 16. Present the Sprint Deliverable (ready for human test) AND `V1_5_FIELD_STUDY_REPORT.md` to the user. Stop until the user approves which `v1.6.0` items proceed to a `PHASE_11_V1_6_SPEC.md` implementation sprint.
@@ -73,7 +73,7 @@ Running the full agile pipeline (`research -> plan -> validate -> build -> audit
 
 | ID | Priority | Requirement (RFC 2119) | Acceptance Criteria |
 |---|---|---|---|
-| `FR-P10-01` | P0 | Phases 10A–10C MUST execute against an unmodified `v1.5.0` `/home/ed/Dev/better-call-bot` codebase. | `git -C /home/ed/Dev/better-call-bot status --porcelain` shows zero modified source/UI/test files from pre-Phase-10A to post-Phase-10C (only `docs/specs/` files added). |
+| `FR-P10-01` | P0 | Phases 10A–10C MUST execute against an unmodified `v1.5.0` `/path/to/better-call-bot` codebase. | `git -C /path/to/better-call-bot status --porcelain` shows zero modified source/UI/test files from pre-Phase-10A to post-Phase-10C (only `docs/specs/` files added). |
 | `FR-P10-02` | P0 | Phase 10A MUST scaffold 6 valid declarative bot manifests (`project-manager`, `researcher`, `planner`, `builder`, `auditor`, `tester`) in `<TARGET_REPO>/.bots/*.md`. | Every manifest parses cleanly via `better_call_bot.spec.load_bot_spec()`, sets `mode: semi`, `llm_backend: ide`, `enabled: true`, and passes `validate_markdown_note()`. |
 | `FR-P10-03` | P0 | `project-manager` MUST dynamically inspect all `<TARGET_REPO>/.bots/*.md` files before delegating any step. | `01-research.md` or sprint init note records exact discovered bot filenames, `role`, `enabled` state, and mapped phase; disabled (`enabled: false`) bots are excluded from execution. |
 | `FR-P10-04` | P0 | The sprint MUST progress strictly through `research -> plan -> validate -> build -> audit -> test -> submit` writing numbered markdown records under `.bcb/sprint/<sprint-id>/`. | Files `01-research.md`, `02-plan.md`, `03-validation.md`, `04-build-r1.md`, `05-audit-r1.md`, `06-test-r1.md` exist with non-empty verified outputs before submission. |
@@ -84,7 +84,7 @@ Running the full agile pipeline (`research -> plan -> validate -> build -> audit
 | `FR-P10-09` | P0 | Upon a clean `audit` + `test` pass, `builder` MUST submit exactly 1 verified proposal via `bcb submit --regression-test <path> --json`. | `bcb submit` exits `0` returning `"ok": true`, `"s_test": 1`, `"red_to_green_verified": true`, `"rebase_status": "CLEAN"`, and `"q_score" >= 0.75`; proposal appears in Morning Review. |
 | `FR-P10-10` | P0 | Upon successful submission, `project-manager` MUST ping the user in chat with complete Morning Review and human-test details. | Final chat summary cites exact `proposal_id`, `q_score`, changed file list, test pass counts, and step-by-step Apply + human-test commands. |
 | `FR-P10-11` | P0 | Every `v1.5.0` CLI error, cooldown block, Gate rejection, stage expiry, worktree handoff snag, or UI/Workshop blind spot MUST be logged to `.bcb/sprint/<sprint-id>/v1_5_friction_log.jsonl`. | Every non-zero command, workaround, or UI gap has a matching valid JSONL object with all required Section 5 schema fields (`>= 1` entry or explicit zero-friction proof). |
-| `FR-P10-12` | P1 | Phase 10C MUST produce `/home/ed/Dev/better-call-bot/docs/specs/V1_5_FIELD_STUDY_REPORT.md` ranking empirical `v1.5.0` weaknesses and mapping each to a `v1.6.0` requirement candidate. | Report passes `validate_markdown_note()`, cites exact observed logs/exit codes from Phase 10B, and separates observed facts from pre-existing notes. |
+| `FR-P10-12` | P1 | Phase 10C MUST produce `/path/to/better-call-bot/docs/specs/V1_5_FIELD_STUDY_REPORT.md` ranking empirical `v1.5.0` weaknesses and mapping each to a `v1.6.0` requirement candidate. | Report passes `validate_markdown_note()`, cites exact observed logs/exit codes from Phase 10B, and separates observed facts from pre-existing notes. |
 
 ---
 
@@ -182,7 +182,7 @@ INIT
 
 | Requirement ID | Proof Method | Command / Step | Expected Result |
 |---|---|---|---|
-| `FR-P10-01` | Git cleanliness check on BCB repo | `git -C /home/ed/Dev/better-call-bot status --short` | Zero modified source/UI/test files across Phases 10A–10C (`?? docs/specs/...` only). |
+| `FR-P10-01` | Git cleanliness check on BCB repo | `git -C /path/to/better-call-bot status --short` | Zero modified source/UI/test files across Phases 10A–10C (`?? docs/specs/...` only). |
 | `FR-P10-02` | Spec parser + Markdown linter check | Python check calling `load_bot_spec()` and `validate_markdown_note()` on all 6 `.bots/*.md` files | All 6 specs return valid `BotSpec` with `mode == "semi"`, `llm_backend == "ide"`, `enabled is True`. |
 | `FR-P10-03` | Dynamic roster artifact inspection | Read `.bcb/sprint/<sprint-id>/00-roster.md` | Lists exact `.bots/*.md` filenames, `role`, `enabled` flag, and assigned pipeline phases. |
 | `FR-P10-04` | Sprint artifact completeness check | `ls -la <TARGET_REPO>/.bcb/sprint/<sprint-id>/` | `01-research.md`, `02-plan.md`, `03-validation.md`, `04-build-r1.md`, `05-audit-r*.md`, `06-test-r*.md` present and non-empty. |
@@ -205,6 +205,6 @@ INIT
 ---
 
 ### Open Questions (Required Before Phase 10A)
-1. **Target Workspace:** Should we run Phases 10A–10B inside **`/home/ed/Dev/flappy-3d-sandbox`** (building a new feature on the 3D Flappy Bird game alongside its existing bots) OR inside a **brand-new repository** (please name the folder path)?
+1. **Target Workspace:** Should we run Phases 10A–10B inside **`/path/to/flappy-3d-sandbox`** (building a new feature on the 3D Flappy Bird game alongside its existing bots) OR inside a **brand-new repository** (please name the folder path)?
 2. **Target Feature / App to Build:** What specific app or feature do you want `project-manager` + the agile team to research, plan, validate, build, audit, test, and deliver?
 3. **Orchestration Trigger Surface:** Should **`project-manager` run directly from this Antigravity chat** (where every `bcb stage` update still animates Workshop live every `2.5s`), OR do you prefer launching it by clicking **Summon in New Chat** on `project-manager` in the BCB UI?

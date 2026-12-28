@@ -1,7 +1,7 @@
 # Phase 12 (`v1.7.0`) Specification — Sprint Ergonomics, Fair Gate Scoring & Short Trigger
 
 **Status:** Active Build Specification (`feat/v1.7.0` atop `release/v1.6.0` @ `1b46450`)
-**Evidence Source:** Live `sprint-voxel-2d-01` field run on `v1.6.0` inside `/home/ed/Dev/flappy-3d-sandbox` (`builder-663df7df`, `Q=0.8674`)
+**Evidence Source:** Live `sprint-voxel-2d-01` field run on `v1.6.0` inside `/path/to/flappy-3d-sandbox` (`builder-663df7df`, `Q=0.8674`)
 **Hard Invariants Preserved:** Exact `7`-tool MCP lock (`open_bcb_dashboard` + `6` `APP_ONLY`), exact `5`-key `ui_state`, `$0.00/mo` baseline, G4 test immutability locked by default, `dashboard.html <= 480 KiB` soft / `500 KiB` hard cap.
 
 ---

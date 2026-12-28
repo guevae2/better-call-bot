@@ -234,38 +234,38 @@ export interface UserGuideSection {
 export const BCB_USER_GUIDE_SECTIONS: readonly UserGuideSection[] = [
   {
     id: "create",
-    title: "1. Two Ways to Create a Bot",
+    title: "1. Quick Start: Run Your First Sprint",
     bullets: [
-      "Bots-Profile UI: Open the Bots-Profile tab and click + Create New Bot, then pick a Quick-Start Template or fill the fields and confirm.",
-      "Antigravity Chat: Ask /bcb create a ... bot (or trigger the Project Manager), which discovers skills with bcb skills list and creates permanent or Temporary Sprint Specialists via bcb bot create.",
+      "Enable at least 1 bot in Bots (Bots-Profile), or click + Create New Bot using a Quick-Start Template.",
+      "Run /bcb <your goal> in chat to launch a concurrent multi-bot sprint with Watchdog checks and delta Wave 2 re-audits, or click Run Task on a single bot.",
+      "Inspect verified diffs in For Review (use j / k keys to navigate) and approve before anything merges into your branch.",
     ],
   },
   {
     id: "hierarchy",
-    title: "2. Defaults & Thinking Effort (3-Tier Priority)",
+    title: "2. Defaults, Thinking Effort & Handoff Mode",
     bullets: [
-      "1) Bot-Profile setting always wins when explicitly chosen inside Configure Bot.",
-      "2) Workspace 1. Defaults (Settings -> 1. Defaults) applies ONLY when a bot field stays on (Use Workspace Default) — it never overrides custom bots.",
-      "3) Role Fallback picks Gemini 4 Neon (High) for PM / Planner / Tester and Gemini 4 Hydrogen (High) for other roles when both are unset.",
-      "Auto-Clamping: If you select Max (64k) on Gemini 4 Hydrogen or Neon (limit XHigh 32k), BCB keeps your preference and safely runs at XHigh (32k) with an inline routing pill.",
+      "Priority Order: 1) Bot-Profile custom choice always wins -> 2) Settings 1. Defaults applies ONLY when a bot keeps (Use Workspace Default) -> 3) Role Fallback handles unset fields.",
+      "Auto-Clamping: Standardized Thinking Effort (Off through Max) safely clamps to each model's supported ceiling and displays an inline routing pill.",
+      "Handoff Context Mode (Settings -> 1. Defaults): Full File (default) writes uncut redacted handoffs under .bcb/runs/ so bots never lose context; switch to Balanced or Compact for tighter inline caps.",
     ],
   },
   {
     id: "teams",
-    title: "3. Teams, Skills & Auto-Retire",
+    title: "3. Department Pods, Skills & Safe Retirement",
     bullets: [
-      "Use Team filter pills in Bots-Profile to inspect Command, Research, Build, and Audit teams or click Trigger <Team> Team.",
-      "Skills are scanned progressively (metadata first, full SKILL.md only when matched) so bots only read what their task needs.",
-      "Temporary Specialists (--ephemeral) are automatically moved to .bots/retired/ when their sprint finishes — zero permanent deletes.",
+      "Bots-Profile organizes your fleet into collapsible department pod accordions (Command, Build, Audit, Research) with 1-click team triggers.",
+      "Progressive Skills: BCB scans SKILL.md metadata first and loads full instructions only when matched; temporary sprint specialists (--ephemeral) archive cleanly to .bots/retired/ on completion.",
+      "Safety Modes: Review First (For Review) is production-verified for IDE squads; unattended Full Auto (Beta) applies only after all 3 governance gates and G4 test-immutability checks pass.",
     ],
   },
   {
     id: "office",
-    title: "4. Open-Plan Studio Workshop, Team Pods & Auto-Squad",
+    title: "4. Open-Plan Workshop, Sprint Stepper & Watchdog",
     bullets: [
-      "Open-Plan 8x8 Studio (0 interior walls): Outer architectural back walls and colored floor rugs frame Inbox -> Work Terminal -> Test Lab -> Judge -> For Review plus the clickable Alert beacon.",
-      "3 Department Team Pods (12 primary desks): Command & Research, Build, and Audit pods dynamically draw desks only for visible bots; use Squad / All Bots and Spotlight toggles in the Workshop header.",
-      "Safety Override & Alert Recovery: STUCK bots always appear at the clickable Alert beacon (even outside a sprint squad) with Clear STUCK and 1-click Retry Stronger recovery.",
+      "Open-Plan 8x8 Studio: Watch bots walk across Inbox -> Work Terminal -> Test Lab -> Judge -> For Review and 3 Department Team Pods; use Squad / All Bots, Spotlight, and 5-second staggered Simulate.",
+      "Guided Command Rail: Track live phases in the Sprint Stepper, clean stale sandboxes with Clean Now, and click any bot or the Alert beacon for slide-over inspection, Clear STUCK, and Retry Stronger.",
+      "2-Layer Watchdog & Auto Visual Check: Enforces file ownership, read-only audits, diff churn limits, and automatic browser checks when .html files change (failing open safely if no browser runtime is installed).",
     ],
   },
 ];

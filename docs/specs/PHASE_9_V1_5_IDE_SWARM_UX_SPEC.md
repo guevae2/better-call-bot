@@ -1,7 +1,7 @@
 # Phase 9 (`v1.5.0`) Spec — Live IDE Swarm Bridge, Workspace Switcher, 1-Click Repo Init & Node Oracle
 
 **Status:** Executing (`v1.5.0`)
-**Scope:** Option 2 — 1-command `bcb` CLI pathing, IDE Swarm Bridge (`bcb stage`, `bcb worktree`, `bcb submit`), `node --test` Gate 2A oracle support, focus-safe live Workshop auto-polling, header Workspace Switcher + `recent_repos.json` + cold-boot repo persistence, 1-click `init_repo`, smooth Fleet enable-from-Configure redirect, live `stage_note` + elapsed timer + copyable Thread ID chip, Apply commit SHA / Undo receipt, and standalone Three.js 3D Flappy Bird sandbox (`/home/ed/Dev/flappy-3d-sandbox`).
+**Scope:** Option 2 — 1-command `bcb` CLI pathing, IDE Swarm Bridge (`bcb stage`, `bcb worktree`, `bcb submit`), `node --test` Gate 2A oracle support, focus-safe live Workshop auto-polling, header Workspace Switcher + `recent_repos.json` + cold-boot repo persistence, 1-click `init_repo`, smooth Fleet enable-from-Configure redirect, live `stage_note` + elapsed timer + copyable Thread ID chip, Apply commit SHA / Undo receipt, and standalone Three.js 3D Flappy Bird sandbox (`/path/to/flappy-3d-sandbox`).
 
 ---
 
@@ -27,13 +27,13 @@
 4. Focus-safe `6s` idle / `2.5s` active Workshop & Fleet polling + post-Summon immediate poll (`FR-P9-06`).
 5. `workspaces` discovery + `recent_repos.json` + header Workspace Switcher + `"Open path..."` drawer + cold-boot `selected_repo` follow (`FR-P9-07`, `FR-P9-08`).
 6. `init_repo` 2-step preview/confirm action (`FR-P9-09`), smooth Fleet toggle-to-Configure redirect (`FR-P9-10`), Apply commit SHA receipt, live `stage_note` + timer + Thread ID chip (`FR-P9-11`).
-7. Updated `SKILL.md` (`FR-P9-12`), `1.5.0` version parity (`FR-P9-14`), and standalone 3D Three.js Flappy Bird sandbox repo (`/home/ed/Dev/flappy-3d-sandbox`) (`FR-P9-15`).
+7. Updated `SKILL.md` (`FR-P9-12`), `1.5.0` version parity (`FR-P9-14`), and standalone 3D Three.js Flappy Bird sandbox repo (`/path/to/flappy-3d-sandbox`) (`FR-P9-15`).
 
 ### Out-of-Scope
 - Adding an 8th MCP tool or changing `state["ui_state"]`'s 5 keys.
 - Persistent background WebSocket/HTTP push daemons inside the MCP stdio server.
 - Bundling third-party 3D libraries inside `better-call-bot`'s `dashboard.html` artifact.
-- Running `git commit` or `git push` on `/home/ed/Dev/better-call-bot`.
+- Running `git commit` or `git push` on `/path/to/better-call-bot`.
 
 ---
 
@@ -83,7 +83,7 @@
 | **FR-P9-12** | P1 | `handleSummonBotInChat()` prompt and `skills/better-call-bot/SKILL.md` MUST instruct the 3-step `bcb stage` / `bcb worktree` / `bcb submit` bridge and pass `validate_markdown_note()`. | Zero forbidden tokens in `SKILL.md`; Summon prompt emits exact 3 commands. |
 | **FR-P9-13** | P1 | Shared `detect_default_test_command(repo)` MUST detect `node --test` vs `pytest -q` consistently for both `bcb init` and `init_repo`. | Node repo scaffolds `["node", "--test"]`; Python repo scaffolds `["pytest", "-q"]`. |
 | **FR-P9-14** | P1 | Package, plugin, lockfile, UI, and spec parity tests MUST match version `1.5.0`. | `bcb --version == 1.5.0`; `uv lock --check` exits `0`. |
-| **FR-P9-15** | P1 | Standalone sandbox `/home/ed/Dev/flappy-3d-sandbox` MUST contain a Three.js 3D Flappy Bird HTML game (`index.html`, `src/scene.js`, `src/game_logic.js`), `tests/game_logic.test.mjs` (`node --test` with 4 failing bug tests), XSS/JSON/perf targets for sibling bots, `.bcb/config.yaml`, and starter bots. | `node --test` baseline fails the 4 bug tests; headless Chrome renders 3D game with `0` console/page errors; BCB discovers and loads all 4 bots. |
+| **FR-P9-15** | P1 | Standalone sandbox `/path/to/flappy-3d-sandbox` MUST contain a Three.js 3D Flappy Bird HTML game (`index.html`, `src/scene.js`, `src/game_logic.js`), `tests/game_logic.test.mjs` (`node --test` with 4 failing bug tests), XSS/JSON/perf targets for sibling bots, `.bcb/config.yaml`, and starter bots. | `node --test` baseline fails the 4 bug tests; headless Chrome renders 3D game with `0` console/page errors; BCB discovers and loads all 4 bots. |
 
 ---
 
@@ -134,7 +134,7 @@
 | **FR-P9-12** | `test_skill_markdown_valid_frontmatter_and_linter` | `SKILL.md` valid & documents 3-step bridge |
 | **FR-P9-13** | `tests/test_phase9_ide_swarm_ux.py -k detect` | Node vs Python test command auto-detected |
 | **FR-P9-14** | `uv lock --check && uv run pytest -q` | All tests pass at `1.5.0` |
-| **FR-P9-15** | `cd /home/ed/Dev/flappy-3d-sandbox && node --test` + headless Chrome screenshot | 4 bug tests fail cleanly; 3D canvas renders `0` errors |
+| **FR-P9-15** | `cd /path/to/flappy-3d-sandbox && node --test` + headless Chrome screenshot | 4 bug tests fail cleanly; 3D canvas renders `0` errors |
 
 ---
 

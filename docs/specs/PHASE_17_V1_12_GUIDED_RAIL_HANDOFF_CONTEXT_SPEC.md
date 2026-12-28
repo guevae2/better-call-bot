@@ -7,11 +7,11 @@
 ## 1. Assumptions
 
 - Repository baseline is `better-call-bot` commit `8ab0c72` (`origin/feat/v1.11.0`): `414/414` pytest passing, `18/18` `ui/test.mjs` passing, `0` `SyntaxWarning`s under `-W error::SyntaxWarning`, `uv lock --check` clean.
-- Current single-file UI bundle [dashboard.html](file:///home/ed/Dev/better-call-bot/src/better_call_bot/static/dashboard.html) is `427,374 B` (`417.36 KiB`), leaving `64,146 B` (`62.64 KiB`) of headroom under the hard `491,520 B` (`480 KiB`) cap.
+- Current single-file UI bundle [dashboard.html](../../src/better_call_bot/static/dashboard.html) is `427,374 B` (`417.36 KiB`), leaving `64,146 B` (`62.64 KiB`) of headroom under the hard `491,520 B` (`480 KiB`) cap.
 - Exact locked contracts MUST remain unchanged: **`7` MCP tools** in `mcp_server.py` and **`5` `ui_state` keys** (`selected_repo`, `active_tab`, `expanded_id`, `filter_role`, `workshop_theme`) in `actions.py`.
 - Zero new mandatory runtime dependencies are permitted. Optional headless browser execution for `bcb watchdog visual-check` degrades fail-open when Playwright/Chromium is absent.
 - Ed approved **Sample C · Guided Command Rail** as the `v1.12.0` visual layout (preserving the `8×8` Open-Plan Workshop, Team Pods, Dark/Light themes, and existing `4` tab IDs: `workshop`, `morning_review`, `fleet`, `history`).
-- `/home/ed/Dev/pet-shelter-3d-sandbox` is outside scope and MUST NOT be modified.
+- `/path/to/pet-shelter-3d-sandbox` is outside scope and MUST NOT be modified.
 - Target OS support remains Linux/macOS (POSIX `O_NOFOLLOW | O_NONBLOCK`, `fcntl`) and Windows (`msvcrt.locking`).
 
 ---
@@ -40,7 +40,7 @@
 - **Out-of-scope:**
   - Adding an 8th MCP tool or a 6th `ui_state` key.
   - Mandatory browser/Playwright dependency in `pyproject.toml`.
-  - Modifying `/home/ed/Dev/pet-shelter-3d-sandbox` or pushing to `main`/`master`/`trunk`.
+  - Modifying `/path/to/pet-shelter-3d-sandbox` or pushing to `main`/`master`/`trunk`.
   - Redesigning the `8×8` pixel-art sprite decoder or changing the 4 Workshop color themes.
   - Multi-repo simultaneous sprint execution.
 

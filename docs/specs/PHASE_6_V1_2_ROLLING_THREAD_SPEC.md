@@ -1,7 +1,7 @@
 # Phase 6 Spec — Single Rolling Conversation Per Repo (`v1.2.0`)
 
 > **Status:** Approved (Validated Q1–Q4) (`v1.2.0` / **G15**)  
-> **Parent Index:** [Compiled Spec Index](file:///home/ed/Dev/better-call-bot/docs/specs/README.md)  
+> **Parent Index:** [Compiled Spec Index](README.md)  
 > **Baseline:** `guevae2/better-call-bot` `main` @ `7de0175` (`v1.1.1`, `250/250` `pytest` passing)
 
 ---

@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 5C Specification: Stage Telemetry, Animated Fleet UI & Zero-Secret Configuration (`v1.1.0`)
 
 - **Status:** Spec Ready — Target Release `v1.1.0`
-- **Depends On:** [PHASE_5B_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5B_SPEC.md) (`>= 164` cumulative tests green)
-- **Source Architecture:** [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-1-async-bus-fleet-ui-20261204-1646.md)
+- **Depends On:** [PHASE_5B_SPEC.md](PHASE_5B_SPEC.md) (`>= 164` cumulative tests green)
+- **Source Architecture:** `BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md` (archived planning brief)
 
 ---
 

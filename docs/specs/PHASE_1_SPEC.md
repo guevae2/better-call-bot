@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 1 Specification: Standalone Core, Atomic Locks, `ActionVerdict` & 3-Gate Engine (`v0.1.0`)
 
 - **Status:** Spec Ready — Target Release `v0.1.0`
-- **Source Architecture:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
-- **Master Spec:** [SPEC.md](file:///home/ed/Dev/better-call-bot/SPEC.md)
+- **Source Architecture:** `BCB plan - bcb-v1-architecture-20261204-1043.md` (archived planning brief)
+- **Master Spec:** [SPEC.md](../../SPEC.md)
 
 ---
 

@@ -1,7 +1,7 @@
 # Better Call Bot (`BCB`) — Compiled Parent Specification Index
 
 - **Master Spec:** [`SPEC.md`](../../SPEC.md)
-- **Current Verified Release:** `guevae2/better-call-bot` on `main`, tagged **`v1.12.0`** (`07be801`, PR #1 merged `2026-12-24`), **`452/452`** `pytest` passing + **`19/19`** `ui/test.mjs`, `dashboard.html` **`440,438 B` (`430.12 KiB <= 480 KiB`)**, exact **`7` MCP tools** (`12/12` `VALID_ACTIONS` parity), exact **`5` `ui_state` keys**, all **`7` `.bots/*.md`** shipped disabled (`enabled: false`), Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons.
+- **Current Verified Release:** `guevae2/better-call-bot` on `main`, tagged **`v1.12.1`** (open-source foundation, bundled plugin skills, first-5-minutes UX/jargon polish, and automated OSS hygiene gate), **`dashboard.html`** **`441,373 B` (`431.03 KiB <= 480 KiB`)**, exact **`7` MCP tools** (`12/12` `VALID_ACTIONS` parity), exact **`5` `ui_state` keys**, all **`7` `.bots/*.md`** shipped disabled (`enabled: false`), MIT licensed, Python `>=3.12,<3.14`, `uv`, `$0.00/mo` baseline, `0` cloud/auth SDKs, `0` resident daemons.
 - **Branch Topology:** Single canonical `main` branch (`release/v1.6.0` and `feat/v1.7.0`–`feat/v1.12.0` merged and deleted).
 
 ---
@@ -30,7 +30,8 @@
 | **Phase 14** | `v1.9.0` | [`PHASE_14_V1_9_UX_THINKING_SKILLS_INTELLIGENCE_SPEC.md`](PHASE_14_V1_9_UX_THINKING_SKILLS_INTELLIGENCE_SPEC.md) | Sample A UI, Office walls & Bot Desks, 6-level effort clamping, `skills.py` progressive `SKILL.md` + `--ephemeral` retirement, live intelligence test/index | `377 / 377` + `16/16` UI |
 | **Phase 15** | `v1.10.0` | *(Shipped directly in `orchestrator.py` + `tests/test_phase15_v1_10_orchestrator.py`)* | Proactive wave orchestrator (`bcb orchestrate`), Wave 0.5 Contract Freeze, strict `--bot-owns`, hardened `review --json` & skill cutoff | `388 / 388` + `16/16` UI |
 | **Phase 16** | `v1.11.0` | [`PHASE_16_V1_11_WORKSHOP_WATCHDOG_AUTORESCUE_SPEC.md`](PHASE_16_V1_11_WORKSHOP_WATCHDOG_AUTORESCUE_SPEC.md) | Option A `8×8` Open-Plan Workshop, Team Pods, Auto-Squad + `Spotlight`, `$0` `gates/watchdog.py`, `decide --kind align`, 1-shot Auto-Rescue, `G16` | `406 / 406` + `18/18` UI |
-| **Phase 17** | **`v1.12.0`** | [`PHASE_17_V1_12_GUIDED_RAIL_HANDOFF_CONTEXT_SPEC.md`](PHASE_17_V1_12_GUIDED_RAIL_HANDOFF_CONTEXT_SPEC.md) | Sample C Guided Command Rail, `full_file` `0o600` `dir_fd`+`O_NOFOLLOW` handoff, auto `.html` `visual-check`, two-pass ANSI/OSC redaction, AST invariant gate, pre-abort findings persistence, delta-aware Wave 2 re-audits, cross-auditor dedup, non-hijackable system-Chrome fallback, `tests/conftest.py` CI isolation, `G17`–`G18` | **`452 / 452` + `19/19` UI** |
+| **Phase 17** | `v1.12.0` | [`PHASE_17_V1_12_GUIDED_RAIL_HANDOFF_CONTEXT_SPEC.md`](PHASE_17_V1_12_GUIDED_RAIL_HANDOFF_CONTEXT_SPEC.md) | Sample C Guided Command Rail, `full_file` `0o600` `dir_fd`+`O_NOFOLLOW` handoff, auto `.html` `visual-check`, two-pass ANSI/OSC redaction, AST invariant gate, pre-abort findings persistence, delta-aware Wave 2 re-audits, cross-auditor dedup, non-hijackable system-Chrome fallback, `tests/conftest.py` CI isolation, `G17`–`G18` | `452 / 452` + `19/19` UI |
+| **OSS Wave 1** | **`v1.12.1`** | [`CHANGELOG.md`](../../CHANGELOG.md) | MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, clean-machine install docs, bundled non-symlink `plugin/better-call-bot/skills/`, UI jargon & `Simulate` hint polish, personal-path scrub, automated `tests/test_oss_hygiene.py` & CI `node ui/test.mjs` gate | **`pytest` + `20/20` UI** |
 
 ---
 
@@ -44,10 +45,10 @@
 
 ---
 
-## Verification Command Cheatsheet (`v1.12.0` Release Gate)
+## Verification Command Cheatsheet (`v1.12.1` Release Gate)
 
 ```bash
-# Full CI-parity verification on main (tagged v1.12.0 @ 07be801)
+# Full CI-parity verification on main (tagged v1.12.1)
 npm --prefix ui run typecheck \
   && node ui/build.mjs --check \
   && node ui/test.mjs \
@@ -56,4 +57,4 @@ npm --prefix ui run typecheck \
   && uv run --python 3.12 bcb doctor --repo .
 ```
 
-Historical phase specs under `docs/specs/` record the branch names and test counts at the time each spec was authored; `README.md`, `docs/ARCHITECTURE.md`, and this index reflect the merged `v1.12.0` state on `main`.
+Historical phase specs under `docs/specs/` record the branch names and test counts at the time each spec was authored; `README.md`, `docs/ARCHITECTURE.md`, and this index reflect the merged `v1.12.1` state on `main`.

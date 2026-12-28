@@ -37,6 +37,7 @@ jobs:
           npm --prefix ui ci
           npm --prefix ui run typecheck
           node ui/build.mjs --check
+          node ui/test.mjs
 
       - name: Run full test suite
         run: uv run --python 3.12 pytest -v

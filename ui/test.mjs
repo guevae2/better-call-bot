@@ -739,7 +739,7 @@ test("FR-P11-01..09: compact 1-word status, optimistic booting overlay, stream p
   assert.match(appSrc, /Copy Summon Prompt/);
   assert.match(appSrc, /renderSprintStrip/);
   assert.match(appSrc, /bcb-sprint-slot/);
-  assert.match(appSrc, /version: "1\.12\.0"/);
+  assert.match(appSrc, /version: "1\.12\.1"/);
   // Workshop onRunBot must NOT kick user to Bots-Profile tab
   const onRunBlock = appSrc.slice(appSrc.indexOf("onRunBot:"), appSrc.indexOf("onClearStuck:"));
   assert.equal(/switchTab\("fleet"\)/.test(onRunBlock), false, "Workshop onRunBot must stay inside Workshop");
@@ -2343,7 +2343,7 @@ test("FR-P17-DOM: Sample C Guided Command Rail, Sprint Stepper, Clean Now, Inbox
   assert.match(cssSrc, /\.bcb-c-rail/);
   assert.match(cssSrc, /\.bcb-slide-inspector\[hidden\]\s*\{\s*display:\s*none\s*!important/);
   assert.match(cssSrc, /\.bcb-inbox-item:focus-visible/);
-  assert.match(appSrc, /version: "1\.12\.0"/);
+  assert.match(appSrc, /version: "1\.12\.1"/);
 
   ensureTsLoaderHooks();
   const shim = installNodeDomShim();
@@ -2697,6 +2697,41 @@ test("Workshop Simulate pacing uses 5s staggered gaps and realistic per-station 
     assert.equal(scheduled.length, 2);
     ctrl.dispose();
     assert.equal(cleared.includes(scheduled[1].id), true);
+
+    // Clicking Simulate with 0 enabled bots shows a helpful inline hint instead of failing silently
+    const ctrlDisabled = createWorkshopController({
+      initialTheme: "dark",
+      initialWorkshopTheme: "studio",
+      onOpenMorningReview: () => {},
+      onOpenFleet: () => {},
+      onAddBotInFleet: () => {},
+    });
+    ctrlDisabled.syncSnapshot({
+      bots: [
+        { bot_key: "r::off", name: "bot-off", role: "bug_hunter", enabled: false, status: "ok", stage: "idle", runs_today: 0, last_run_at: null },
+      ],
+      proposals: [],
+      exceptions: [],
+    });
+    const offSimBtn = ctrlDisabled.element.querySelector('[data-focus-key="workshop:simulate-toggle"]');
+    offSimBtn.click();
+    const hintEl = ctrlDisabled.element.querySelector(".bcb-workshop-sim-hint");
+    assert.ok(hintEl);
+    assert.equal(hintEl.getAttribute("hidden"), null);
+    assert.match(hintEl.textContent || "", /Enable at least 1 bot/i);
+    ctrlDisabled.dispose();
+
+    // Hygiene & v1.12.1 UX copy checks on compiled dashboard.html
+    const compiledHtml = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "better_call_bot", "static", "dashboard.html"),
+      "utf-8",
+    );
+    assert.equal(compiledHtml.includes("/home/" + "ed"), false, "dashboard.html must not contain personal paths");
+    assert.ok(compiledHtml.includes("v1.12.1"), "dashboard.html must display v1.12.1");
+    assert.ok(compiledHtml.includes("Error Fingerprint"), "dashboard.html must use plain Error Fingerprint label");
+    assert.ok(compiledHtml.includes("pod accordions"), "User Guide must reflect Sample C pod accordions");
+    assert.ok(compiledHtml.includes("Sprint Stepper"), "User Guide must document Sprint Stepper");
+    assert.ok(compiledHtml.includes("/bcb"), "User Guide must document /bcb sprint trigger");
   } finally {
     globalThis.window.setInterval = origSetInterval;
     globalThis.window.clearInterval = origClearInterval;

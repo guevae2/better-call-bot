@@ -1,7 +1,7 @@
 # Phase 5D Spec — Antigravity Sidecar, Multi-Repo Watch & `agentapi` Wake Hardening (`v1.1.1`)
 
 > **Status:** Approved (Validated A1–A4) (`v1.1.1` / **G14**)  
-> **Parent Index:** [Compiled Spec Index](file:///home/ed/Dev/better-call-bot/docs/specs/README.md)  
+> **Parent Index:** [Compiled Spec Index](README.md)  
 > **Baseline:** `guevae2/better-call-bot` `main` @ `dc5e1aa` (`v1.1.0`, `221/221` `pytest` passing)
 
 ---

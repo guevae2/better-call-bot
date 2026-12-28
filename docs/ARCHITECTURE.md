@@ -1,4 +1,4 @@
-# Better Call Bot (`BCB`) — `v1.12.0` Architecture Guide
+# Better Call Bot (`BCB`) — `v1.12.1` Architecture Guide
 
 Better Call Bot (`BCB`) is a standalone, `$0.00/mo`-capable Git repository worker engine with deterministic 3-gate governance, a 2-layer Watchdog with bounded 1-shot Auto-Rescue, proactive concurrent squad orchestration, locked `git worktree` sandboxes, a native Sample C Guided Command Rail MCP App UI, and an optional `GoogleEcosystemAdapter`.
 
@@ -46,12 +46,12 @@ better-call-bot/
 │   ├── scheduler.py               # Non-destructive $0 templates (systemd, launchd, agy-schedule, GHA, sidecar, windows-task)
 │   ├── mcp_server.py              # stdio FastMCP App server (bcb-mcp, locked at 7 tools)
 │   ├── actions.py                 # For Review state, stage auto-heal, 2-step preview/confirm, upsert_bot/update_repo_config
-│   ├── static/dashboard.html      # Pre-built single-file UI (440,438 B / 430.12 KiB; <= 480 KiB soft / 500 KiB hard)
+│   ├── static/dashboard.html      # Pre-built single-file UI (441,373 B / 431.03 KiB; <= 480 KiB soft / 500 KiB hard)
 │   ├── storage/                   # locking.py, worktree.py, bundler.py
 │   ├── gates/                     # dispatch.py, oracle.py, judge.py, stop_policy.py, github_trigger.py, watchdog.py
 │   ├── workers/                   # llm_bridge.py, base.py, bug_hunter.py, security_hunter.py, project_researcher.py, recursive_improver.py
 │   └── adapters/                  # base.py (WorkspaceAdapter + StandaloneAdapter), ecosystem.py (GoogleEcosystemAdapter)
-├── plugin/better-call-bot/        # Portable Antigravity plugin bundle (10-key plugin.json + bin/{bcb,bcb-mcp})
+├── plugin/better-call-bot/        # Self-contained Antigravity plugin bundle (10-key plugin.json, bin/{bcb,bcb-mcp}, skills/)
 ├── skills/                        # Companion skills (better-call-bot/SKILL.md + bcb/SKILL.md)
 ├── tests/                         # conftest.py (hermetic CI env isolation), 452 pytest tests incl. AST invariant gate
 └── ui/                            # Vite + TypeScript source for static/dashboard.html (incl. src/workshop/, src/departments.ts)
@@ -107,14 +107,14 @@ Model and thinking effort resolve independently across `1) Bot-Profile > 2) Work
 
 ## 5. Sample C Guided Command Rail & Open-Plan Workshop (`ui://bcb/dashboard.html`)
 
-- **Transport & Surface (`mcp_server.py`):** `bcb-mcp` communicates exclusively over `stdio` JSON-RPC (`0` open TCP ports). It exposes **1** model-visible tool (`open_bcb_dashboard`, returning `<= 512 B` text fallback plus dual `com.google.antigravity/ui` entrypoints: `aux_pane` `"BCB Morning Review"` and `global` `"BCB Command Center"`) and **6** `APP_ONLY` tools (`visibility: ["app"]`):
+- **Transport & Surface (`mcp_server.py`):** `bcb-mcp` communicates exclusively over `stdio` JSON-RPC (`0` open TCP ports). It exposes **1** model-visible tool (`open_bcb_dashboard`, returning `<= 512 B` text fallback plus dual `com.google.antigravity/ui` entrypoints: `aux_pane` `"BCB For Review"` and `global` `"BCB Command Center"`) and **6** `APP_ONLY` tools (`visibility: ["app"]`):
   - `app_get_dashboard_state`
   - `app_preview_action` (`12/12` `VALID_ACTIONS` parity enforced)
   - `app_confirm_action`
   - `app_toggle_bot`
   - `app_save_ui_state` (locked at exact **`5` `ui_state` keys**)
   - `app_get_audit_log` (capped at `<= 200` rows)
-- **Sample C Layout & Safety:** `ui/build.mjs` compiles `ui/src/**` into a self-contained `static/dashboard.html` (`440,438 B` / `430.12 KiB`, `<= 480 KiB` soft / `500 KiB` hard ceiling, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, `prefers-reduced-motion`, sticky left command rail (`overflow-x: clip`), sprint stepper (`PLAN / BUILD / AUDIT / SUBMIT / Completed / Aborted`), orphan sandbox `Clean Now` 2-step banner, **For Review** inbox/detail split (`j`/`k` navigation), **Bots-Profile** pod accordions (empty pods disabled), global `? Guide` & `⚙ Settings`, shared `isBlockingOverlayOpen()` `Escape` guard, and `escapeSelectorValue()` focus restoration.
+- **Sample C Layout & Safety:** `ui/build.mjs` compiles `ui/src/**` into a self-contained `static/dashboard.html` (`441,373 B` / `431.03 KiB`, `<= 480 KiB` soft / `500 KiB` hard ceiling, `text/html;profile=mcp-app`) with omitted `_meta.ui.csp` (`default-src 'none'`), `0` `innerHTML`/`eval`/`localStorage`, `prefers-reduced-motion`, sticky left command rail (`overflow-x: clip`), sprint stepper (`PLAN / BUILD / AUDIT / SUBMIT / Completed / Aborted`), orphan sandbox `Clean Now` 2-step banner, **For Review** inbox/detail split (`j`/`k` navigation), **Bots-Profile** pod accordions (empty pods disabled), global `? Guide` & `⚙ Settings`, shared `isBlockingOverlayOpen()` `Escape` guard, and `escapeSelectorValue()` focus restoration.
 - **`8×8` Open-Plan Workshop (`ui/src/workshop/`):** Opens by default with `0` interior walls, `4` recessed zone rugs, `3` department **Team Desk Pods** (`12` primary desks, `>= 1.25`-tile spacing), `4` live-switchable Dark/Light HiDPI themes (`studio`, `skyship`, `island`, `cyber`), Auto-Squad visibility with `STUCK` Safety Override, `Squad / All Bots` & `Spotlight` header pills, collapsible Live Stream Panel (`25`-entry redacted `stage_log` ring buffer), clickable `Alert` station with vendor-neutral `Retry Stronger`, and a non-overlapping slide-over inspector (`line-height: 1.45`) with static dock below `stageEl`.
 - **Stage Telemetry & 2-Step Mutations (`stop_policy.py`, `actions.py`):** Tracks active lifecycle stages with `120 s` dead-lease auto-heal and `60 s` read-only `ready -> idle` decay. Every mutation routes through `app_preview_action` -> single-use `300 s` `approval_id` -> `app_confirm_action` with TOCTOU SHA-256 verification, zero-delete `.bcb/spec-history/old/` archival, and `0` credential fields in UI payloads (**G13**).
 

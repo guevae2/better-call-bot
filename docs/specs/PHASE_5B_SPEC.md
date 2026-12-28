@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 5B Specification: GitHub Issue / PR Trigger Gate & Workflow Renderer (`v1.1.0-beta`)
 
 - **Status:** Spec Ready — Target Release `v1.1.0-beta`
-- **Depends On:** [PHASE_5A_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_5A_SPEC.md) (`>= 152` cumulative tests green)
-- **Source Architecture:** [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-1-async-bus-fleet-ui-20261204-1646.md)
+- **Depends On:** [PHASE_5A_SPEC.md](PHASE_5A_SPEC.md) (`>= 152` cumulative tests green)
+- **Source Architecture:** `BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md` (archived planning brief)
 
 ---
 

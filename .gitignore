@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .bot-proposals/
+.bots/retired/
 .bcb/
 node_modules/
 .DS_Store

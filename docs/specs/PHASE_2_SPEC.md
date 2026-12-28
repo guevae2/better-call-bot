@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 2 Specification: Locked Worktree Sandboxes, 4 Core Workers, `$0` Schedulers & CLI (`v0.2.0`)
 
 - **Status:** Spec Ready — Target Release `v0.2.0`
-- **Depends On:** [PHASE_1_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_1_SPEC.md) (`v0.1.0` green)
-- **Source Architecture:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
+- **Depends On:** [PHASE_1_SPEC.md](PHASE_1_SPEC.md) (`v0.1.0` green)
+- **Source Architecture:** `BCB plan - bcb-v1-architecture-20261204-1043.md` (archived planning brief)
 
 ---
 
