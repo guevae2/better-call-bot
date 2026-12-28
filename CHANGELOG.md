@@ -5,7 +5,7 @@ All notable changes to **Better Call Bot (`BCB`)** are documented in this file.
 ## [1.12.1] — 2026-12-28
 
 ### Added
-- **Open-Source Foundation:** Added MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `AGENTS.md`, package metadata/URLs in `pyproject.toml`, and a clean-machine Linux/macOS install guide in `README.md`.
+- **Open-Source Foundation:** Added Apache-2.0 `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `AGENTS.md`, package metadata/URLs in `pyproject.toml`, and a clean-machine Linux/macOS install guide in `README.md`.
 - **Self-Contained Plugin Skills:** Bundled tracked copies of `skills/better-call-bot/SKILL.md` and `skills/bcb/SKILL.md` inside `plugin/better-call-bot/skills/` so copied plugin installs include `/bcb` automatically with zero manual symlinks.
 - **Automated Open-Source Hygiene Gate:** Added `tests/test_oss_hygiene.py` (enforcing zero personal paths, zero non-test secret prefixes, bundled skill parity, `.gitignore` rules, and lint-clean OSS docs) and added `node ui/test.mjs` to `.github/workflows/ci.yml`.
 - **Realistic Workshop `Simulate` Pacing:** Slowed Workshop `Simulate` from a 1.5s all-bots tick to 5-second staggered wave gaps (`5000 ms` multi-bot / `7400 ms` single-bot = `2.4 s` walk + `5.0 s` calm work dwell) with an inline hint when `0` bots are enabled.

@@ -7,7 +7,7 @@ name = "better-call-bot"
 version = "1.12.1"
 description = "Standalone, $0-friendly repository worker engine with 3-gate governance and For Review UI."
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 authors = [
     { name = "Better Call Bot Contributors" },
 ]
