@@ -9,9 +9,9 @@ The `v1.5.0` stress test revealed a tight coupling across three layers: `bot-led
 ---
 
 ### 1. Assumptions
-- **Baseline:** `/home/ed/Dev/better-call-bot` runs verified `v1.5.0` (`344/344` `pytest`, `11/11` `ui/test.mjs`, `dashboard.html` at `329,143` bytes <= `480 KiB` soft cap).
+- **Baseline:** `/path/to/better-call-bot` runs verified `v1.5.0` (`344/344` `pytest`, `11/11` `ui/test.mjs`, `dashboard.html` at `329,143` bytes <= `480 KiB` soft cap).
 - **Locked Public Contracts:** Exact `7`-tool MCP server (`open_bcb_dashboard` + `6` `APP_ONLY` tools) and exact `5`-key `ui_state` (`selected_repo`, `active_tab`, `expanded_id`, `filter_role`, `workshop_theme`) MUST remain unchanged.
-- **Empirical Inputs:** Design addresses all `7` weaknesses logged in [V1_5_FIELD_STUDY_REPORT.md](file:///home/ed/Dev/better-call-bot/docs/specs/V1_5_FIELD_STUDY_REPORT.md) plus the Workshop overhead-noise + collapsible Live Stream Panel design.
+- **Empirical Inputs:** Design addresses all `7` weaknesses logged in [V1_5_FIELD_STUDY_REPORT.md](V1_5_FIELD_STUDY_REPORT.md) plus the Workshop overhead-noise + collapsible Live Stream Panel design.
 - **Safety Boundaries Preserved:** Headless `dispatcher.py` continues skipping tasks carrying `bot_execution_id`; multi-bot pipelines operate explicitly via `bcb sprint` CLI + IDE Swarm orchestration with hard loop caps (`<= 5`, default `3`).
 - **CSP & Zero-Secret Client Rules:** `ui/src/` remains strictly free of `innerHTML`, `outerHTML`, `eval`, `localStorage`, and external URLs in `workshop/`.
 

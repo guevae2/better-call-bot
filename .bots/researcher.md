@@ -6,7 +6,7 @@ enabled: false
 version: "1.0.0"
 model_tier: tier_2_balanced
 llm_backend: ide
-goal: "Synthesize read-only technical digests, documentation summaries, and Morning Review drafts without modifying repository files."
+goal: "Synthesize read-only technical digests, documentation summaries, and For Review drafts without modifying repository files."
 trigger:
   type: manual
   watch_globs:

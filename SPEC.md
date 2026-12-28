@@ -2,13 +2,13 @@
 
 - **Status:** Approved Architecture (`bcb-v1-architecture-20261204-1043.md`) — Phased Spec Ready (`v0.1.0` -> `v1.0.0`)
 - **Target Baseline:** `guevae2/better-call-bot` (`main` at `a09e49a`, `tag: BCB`, `$0` standalone repository)
-- **Source Plan:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
-- **Compiled Spec Index:** [docs/specs/README.md](file:///home/ed/Dev/better-call-bot/docs/specs/README.md)
+- **Source Plan:** `BCB plan - bcb-v1-architecture-20261204-1043.md` (archived planning brief)
+- **Compiled Spec Index:** [docs/specs/README.md](docs/specs/README.md)
 - **Phase Specifications:**
-  - Phase 1 (`v0.1.0`): [PHASE_1_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_1_SPEC.md)
-  - Phase 2 (`v0.2.0`): [PHASE_2_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_2_SPEC.md)
-  - Phase 3 (`v0.3.0`): [PHASE_3_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_3_SPEC.md)
-  - Phase 4 (`v1.0.0`): [PHASE_4_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md)
+  - Phase 1 (`v0.1.0`): [PHASE_1_SPEC.md](docs/specs/PHASE_1_SPEC.md)
+  - Phase 2 (`v0.2.0`): [PHASE_2_SPEC.md](docs/specs/PHASE_2_SPEC.md)
+  - Phase 3 (`v0.3.0`): [PHASE_3_SPEC.md](docs/specs/PHASE_3_SPEC.md)
+  - Phase 4 (`v1.0.0`): [PHASE_4_SPEC.md](docs/specs/PHASE_4_SPEC.md)
 
 ---
 
@@ -41,7 +41,7 @@
 | **UI & Adapter** | `ui://bcb/dashboard.html` + `WorkspaceAdapter` | Single-file `< 250 KiB` bundle (omitted `_meta.ui.csp` -> `default-src 'none'`, `0` `innerHTML`); optional `GoogleEcosystemAdapter`. |
 
 ### In-Scope vs. Out-of-Scope
-- **In-Scope:** Phases 1–4 as specified in [PHASE_1_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_1_SPEC.md), [PHASE_2_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_2_SPEC.md), [PHASE_3_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_3_SPEC.md), and [PHASE_4_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md).
+- **In-Scope:** Phases 1–4 as specified in [PHASE_1_SPEC.md](docs/specs/PHASE_1_SPEC.md), [PHASE_2_SPEC.md](docs/specs/PHASE_2_SPEC.md), [PHASE_3_SPEC.md](docs/specs/PHASE_3_SPEC.md), and [PHASE_4_SPEC.md](docs/specs/PHASE_4_SPEC.md).
 - **Out-of-Scope:** 24/7 Colab/interactive cloud notebook daemons, consumer browser/IDE OAuth credential scraping, direct `main` commits, destructive deletions (`unlink`/`rmtree` outside temp worktrees), modifying `ecosystem-hub-mcp`'s 9 tools, or importing cloud/auth SDKs.
 
 ---
@@ -111,4 +111,4 @@
 
 1. **Single-Authority `ActionVerdict` + Normalized `Sig_failure` vs. Initial Overhead:** Enforcing immutable verdicts and normalizing paths/pointers in tracebacks adds strict Phase 1 schema plumbing, but eliminates downstream mode-drift bugs and false-negative retry loops.
 2. **Deterministic `Q` Gate (`< 50 ms`) vs. LLM Judge Calls:** Scoring proposals deterministically from observed oracle, AST diff, and `git blame` metrics eliminates extra token spend and latency while keeping Morning Review noise `< 10%`, reserving optional critique strictly for borderline `[0.70, 0.80)` scores.
-3. **Uncommitted Phase 1 Delta (`1011` -> `1043`):** Current uncommitted Phase 1 files in the repo reflect the earlier `1011` spec (`0..100` `judge.py` scale, missing `action_gate.py`, `.bcb/config.yaml` 4-tier mode resolver, and G4 test-immutability lock) and must be reconciled against [PHASE_1_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_1_SPEC.md) before Phase 2 implementation begins.
+3. **Uncommitted Phase 1 Delta (`1011` -> `1043`):** Current uncommitted Phase 1 files in the repo reflect the earlier `1011` spec (`0..100` `judge.py` scale, missing `action_gate.py`, `.bcb/config.yaml` 4-tier mode resolver, and G4 test-immutability lock) and must be reconciled against [PHASE_1_SPEC.md](docs/specs/PHASE_1_SPEC.md) before Phase 2 implementation begins.

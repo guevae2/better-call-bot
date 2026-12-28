@@ -1,9 +1,9 @@
 # Better Call Bot `v1.5.0` Empirical Field Study Report (`V1_5_FIELD_STUDY_REPORT`)
 
 - **Date:** 2026-12-06
-- **Target Testbed:** `/home/ed/Dev/flappy-3d-sandbox` (Three.js Flappy Bird + Voxel Brawl 3D, `10` active `.bots/*.md` manifests)
+- **Target Testbed:** `/path/to/flappy-3d-sandbox` (Three.js Flappy Bird + Voxel Brawl 3D, `10` active `.bots/*.md` manifests)
 - **Telemetry Source:** `.bcb/sprint/sprint-voxel-01/v1_5_friction_log.jsonl` (`sprint-voxel-01`: `research -> plan -> validate -> build -> audit -> test -> loop r2 -> submit`)
-- **Engine Baseline:** Unmodified `v1.5.0` (`FR-P10-01` verified: `0` source/UI/test edits in `/home/ed/Dev/better-call-bot`)
+- **Engine Baseline:** Unmodified `v1.5.0` (`FR-P10-01` verified: `0` source/UI/test edits in `/path/to/better-call-bot`)
 
 ---
 

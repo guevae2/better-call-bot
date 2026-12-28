@@ -968,7 +968,7 @@ function renderDrawerView(
       }), false, undefined, "department", "drawer:Department", helpCtx),
       fld(
         "Approval Mode",
-        sel(d.mode, [["semi", "Review First (For Review)"], ["auto", "Full Auto (Apply if checks pass)"]], busy, (v) => syncMB(v as BotMode, d.llm_backend)),
+        sel(d.mode, [["semi", "Review First (For Review)"], ["auto", "Full Auto (Beta \u2014 apply if checks pass)"]], busy, (v) => syncMB(v as BotMode, d.llm_backend)),
         false,
         el(
           "span",
@@ -1418,7 +1418,7 @@ function renderDrawerView(
     const pathInp = inp(d.path, busy, (v) => {
       d.path = v;
       openBtn.disabled = busy || !v.trim();
-    }, "text", mono, "/home/ed/Dev/my-project");
+    }, "text", mono, "/path/to/your-repo");
     fields = [
       fld(
         "Repository Path",
@@ -2484,7 +2484,7 @@ function formatCountdown(expiresAtMs: number): { text: string; expired: boolean 
 }
 
 export async function startDashboard(root: HTMLElement, testOverrides?: { app?: App }): Promise<void> {
-  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.12.0" }, {}, { autoResize: true });
+  const app = testOverrides?.app ?? new App({ name: "Better Call Bot", version: "1.12.1" }, {}, { autoResize: true });
   const rpc = new BoundedToolClient(app);
   let countdownTimer: number | null = null;
   let pollTimer: number | null = null;
@@ -4189,7 +4189,7 @@ export async function startDashboard(root: HTMLElement, testOverrides?: { app?: 
         "div",
         { className: "bcb-c-brand-row" },
         el("div", { className: "bcb-brand" }, el("span", { className: "bcb-brand-dot" }), "Better Call Bot"),
-        el("span", { className: "bcb-badge bcb-badge-neutral bcb-mono" }, "v1.12.0"),
+        el("span", { className: "bcb-badge bcb-badge-neutral bcb-mono" }, "v1.12.1"),
       ),
       el(
         "div",

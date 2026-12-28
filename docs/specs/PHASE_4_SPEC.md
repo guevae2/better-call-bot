@@ -1,15 +1,15 @@
 # Better Call Bot (`BCB`) — Phase 4 Specification: Optional `GoogleEcosystemAdapter` & `v1.0.0` Release Gate (`v1.0.0`)
 
 - **Status:** Spec Ready — Target Release `v1.0.0`
-- **Depends On:** [PHASE_3_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_3_SPEC.md) (`96/96` cumulative tests green)
-- **Source Architecture:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
+- **Depends On:** [PHASE_3_SPEC.md](PHASE_3_SPEC.md) (`96/96` cumulative tests green)
+- **Source Architecture:** `BCB plan - bcb-v1-architecture-20261204-1043.md` (archived planning brief)
 
 ---
 
 ## 1. Assumptions
 
 - Phases 1–3 (`v0.1.0`–`v0.3.0`) are complete and passing (`96/96` tests + `node ui/build.mjs --check`).
-- Standalone Git repositories may have zero `google-ecosystem` files (`.ecosystem.json`, `~/.config/google-ecosystem/projects.json`, Obsidian Vault, `ecosystem-hub-mcp`, or `notebook-mcp-proxy`) and MUST continue to operate with `100%` functionality via `StandaloneAdapter`.
+- Standalone Git repositories may have zero `google-ecosystem` files (`.ecosystem.json`, `~/.config/google-ecosystem/projects.json`, planning vault, `ecosystem-hub-mcp`, or `notebook-mcp-proxy`) and MUST continue to operate with `100%` functionality via `StandaloneAdapter`.
 - When `google-ecosystem` is co-installed, `ecosystem-hub-mcp` remains strictly frozen at its existing 9-tool contract and all Google ADC/OAuth credentials stay isolated inside `notebook-mcp-proxy` / `ecosystem-hub-mcp`.
 
 ---

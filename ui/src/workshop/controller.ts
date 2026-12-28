@@ -342,6 +342,11 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     streamPanelEl,
   );
 
+  const simHintEl = el("div", {
+    className: "bcb-confirm-detail bcb-workshop-sim-hint",
+    attrs: { role: "status", hidden: "hidden" },
+  });
+
   const rootEl = el(
     "section",
     { className: "bcb-workshop-shell", ariaLabel: "2.5D Isometric Workshop" },
@@ -349,6 +354,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     roomGuideEl,
     legendBarEl,
     stageWrapEl,
+    simHintEl,
   );
 
   function updateCanvasScale(redrawIfResized = true): void {
@@ -512,7 +518,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       el(
         "div",
         { className: "bcb-confirm-detail" },
-        "Add a worker spec in Bots-Profile to watch bots route across stations.",
+        "Create a bot in Bots-Profile to watch bots work across stations.",
       ),
       el(
         "button",
@@ -583,7 +589,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
       el(
         "div",
         { className: "bcb-workshop-kv" },
-        el("span", { className: "bcb-fl" }, "Raw Role"),
+        el("span", { className: "bcb-fl" }, "Role"),
         el("span", { className: "bcb-mono" }, w.rawRole),
         el("span", { className: "bcb-fl" }, "Station"),
         el("span", {}, st.label),
@@ -603,7 +609,7 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
         ),
         ...(showRecoveryRows
           ? [
-              el("span", { className: "bcb-fl" }, "Failure Sig"),
+              el("span", { className: "bcb-fl" }, "Error Fingerprint"),
               el("span", { className: "bcb-mono" }, lastFailureSig || "\u2014"),
               el("span", { className: "bcb-fl" }, "Rescue Attempted"),
               el(
@@ -1672,8 +1678,21 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
     }, nextIntervalMs);
   }
 
+  function setSimHint(msg: string | null): void {
+    if (!msg) {
+      simHintEl.textContent = "";
+      simHintEl.setAttribute("hidden", "hidden");
+    } else {
+      simHintEl.textContent = msg;
+      simHintEl.removeAttribute("hidden");
+    }
+  }
+
   function applyFloorFilterAndSync(): void {
     const eligibleCount = lastBots.reduce((acc, b) => acc + (isSimEligible(b) ? 1 : 0), 0);
+    if (eligibleCount > 0) {
+      setSimHint(null);
+    }
     if (simulateRunning) {
       if (eligibleCount === 0) {
         stopSimulate();
@@ -1740,11 +1759,14 @@ export function createWorkshopController(opts: WorkshopControllerOptions): Works
   simulateBtnEl.addEventListener("click", () => {
     if (simulateRunning) {
       stopSimulate();
+      setSimHint(null);
     } else {
       const eligibleCount = lastBots.reduce((acc, b) => acc + (isSimEligible(b) ? 1 : 0), 0);
       if (eligibleCount === 0) {
+        setSimHint("Enable at least 1 bot in Bots-Profile to preview movement.");
         return;
       }
+      setSimHint(null);
       simulateRunning = true;
       simulateTick = 0;
       scheduleSimulateTimer(eligibleCount);

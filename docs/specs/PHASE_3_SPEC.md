@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 3 Specification: Native Antigravity MCP App UI, Plugin Bundle & Skill (`v0.3.0`)
 
 - **Status:** Spec Ready — Target Release `v0.3.0`
-- **Depends On:** [PHASE_2_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_2_SPEC.md) (`68/68` cumulative tests green)
-- **Source Architecture:** [BCB plan - bcb-v1-architecture-20261204-1043.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-architecture-20261204-1043.md)
+- **Depends On:** [PHASE_2_SPEC.md](PHASE_2_SPEC.md) (`68/68` cumulative tests green)
+- **Source Architecture:** `BCB plan - bcb-v1-architecture-20261204-1043.md` (archived planning brief)
 
 ---
 

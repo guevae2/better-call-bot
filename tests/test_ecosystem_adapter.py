@@ -32,8 +32,19 @@ from better_call_bot.storage import bundler
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "better_call_bot"
-COINSTALL_HUB_PYTHON = Path("/home/ed/Dev/google_ecosystem/ecosystem-hub-mcp/.venv/bin/python")
-COINSTALL_HUB_SERVER = Path("/home/ed/Dev/google_ecosystem/ecosystem-hub-mcp/src/ecosystem_hub_mcp/server.py")
+_COINSTALL_HUB_DIR = (
+    Path(os.environ["BCB_COINSTALL_HUB_DIR"])
+    if os.environ.get("BCB_COINSTALL_HUB_DIR")
+    else None
+)
+COINSTALL_HUB_PYTHON = (
+    _COINSTALL_HUB_DIR / ".venv" / "bin" / "python" if _COINSTALL_HUB_DIR else None
+)
+COINSTALL_HUB_SERVER = (
+    _COINSTALL_HUB_DIR / "src" / "ecosystem_hub_mcp" / "server.py"
+    if _COINSTALL_HUB_DIR
+    else None
+)
 
 
 def _init_git_repo(repo: Path, files: dict[str, str] | None = None) -> str:
@@ -1053,7 +1064,12 @@ def test_isolation_live_coinstall_ecosystem_hub_mcp_locked_at_9_tools(tmp_path: 
     # BCB's own Python environment must never contain ecosystem_hub_mcp
     assert importlib.util.find_spec("ecosystem_hub_mcp") is None
 
-    if COINSTALL_HUB_PYTHON.is_file() and COINSTALL_HUB_SERVER.is_file():
+    if (
+        COINSTALL_HUB_PYTHON is not None
+        and COINSTALL_HUB_SERVER is not None
+        and COINSTALL_HUB_PYTHON.is_file()
+        and COINSTALL_HUB_SERVER.is_file()
+    ):
         probe = (
             "import asyncio, json; "
             "from ecosystem_hub_mcp.server import create_server; "

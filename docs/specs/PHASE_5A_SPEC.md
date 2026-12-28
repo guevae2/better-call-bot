@@ -1,8 +1,8 @@
 # Better Call Bot (`BCB`) — Phase 5A Specification: Async Inbox Dispatcher, Single-Claim CAS Lock & `snapshot.md` Loop-Back (`v1.1.0-alpha`)
 
 - **Status:** Spec Ready — Target Release `v1.1.0-alpha`
-- **Depends On:** [PHASE_4_SPEC.md](file:///home/ed/Dev/better-call-bot/docs/specs/PHASE_4_SPEC.md) (`v1.0.1` baseline at `3e97e50`, `134/134` cumulative tests green)
-- **Source Architecture:** [BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md](file:///home/ed/Documents/Obsidian%20Vault/_Handoff/BCB%20plan%20-%20bcb-v1-1-async-bus-fleet-ui-20261204-1646.md)
+- **Depends On:** [PHASE_4_SPEC.md](PHASE_4_SPEC.md) (`v1.0.1` baseline at `3e97e50`, `134/134` cumulative tests green)
+- **Source Architecture:** `BCB plan - bcb-v1-1-async-bus-fleet-ui-20261204-1646.md` (archived planning brief)
 
 ---
 
